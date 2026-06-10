@@ -1,0 +1,9 @@
+scikit-learn
+lightgbm
+xgboost
+shap
+tushare
+langgraph
+langchain
+langchain-openai
+openai

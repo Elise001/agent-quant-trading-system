@@ -1,0 +1,46 @@
+default_provider: deepseek
+provider_order:
+  - deepseek
+  - openai_compatible
+  - openai_compatible_0029
+
+providers:
+  deepseek:
+    provider: deepseek
+    base_url: "https://api.deepseek.com"
+    api_key: "${DEEPSEEK_API_KEY}"
+    model: "deepseek-v4-flash"
+    wire_api: "chat_completions"
+
+  openai_compatible:
+    provider: openai_compatible
+    base_url: "https://ai-pixel.online"
+    api_key: "${OPENAI_API_KEY}"
+    model: "gpt-5.5"
+    wire_api: "responses"
+    reasoning_effort: "high"
+
+  openai_compatible_0029:
+    provider: openai_compatible_0029
+    base_url: "https://api.0029.org"
+    api_key: "${OPENAI_0029_API_KEY}"
+    model: "gpt-5.5"
+    wire_api: "responses"
+    reasoning_effort: "high"
+
+  qwen:
+    provider: qwen
+    base_url: ""
+    api_key: "${QWEN_API_KEY}"
+    model: ""
+
+  local:
+    provider: local
+    base_url: "http://localhost:11434/v1"
+    api_key: ""
+    model: ""
+
+agent_defaults:
+  timeout_seconds: 60
+  max_retries: 2
+  prompt_version: "framework-0.1"

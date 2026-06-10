@@ -1,0 +1,26 @@
+version: "2026-06-04-initial"
+description: "UTF-8 local seed for initial industry-board and theme maintenance. Tushare industry fills industry_board; this file only supplies stable theme overrides/defaults."
+industry_theme_defaults:
+  银行: 金融
+  证券: 金融
+  保险: 金融
+  软件服务: 数字经济
+  互联网: 数字经济
+  通信设备: 通信
+  半导体: 半导体
+  元器件: 电子
+  电气设备: 新能源
+  汽车配件: 汽车
+  汽车整车: 汽车
+  医疗保健: 医药
+  化学制药: 医药
+  中成药: 医药
+  白酒: 消费
+  食品饮料: 消费
+symbols:
+  "000001":
+    industry_board: 银行
+    theme: 金融
+  "600000":
+    industry_board: 银行
+    theme: 金融
