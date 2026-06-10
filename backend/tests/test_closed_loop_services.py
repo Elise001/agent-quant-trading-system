@@ -42,6 +42,10 @@ from app.db.models import (
     SymbolUniverseRecord,
     TaskRunRecord,
     TradingSessionRunRecord,
+    WyckoffFunnelRunRecord,
+    WyckoffSignalEventRecord,
+    WyckoffSignalHealthDailyRecord,
+    WyckoffSignalPolicyShadowRunRecord,
 )
 from app.schemas.agent_result import AgentResult
 from app.schemas.decision import RiskArbitrationResult, SimulationSignal
@@ -119,6 +123,10 @@ def _db_session():
             EventSymbolImpactRecord.__table__,
             SectorThemeMappingRecord.__table__,
             SymbolUniverseRecord.__table__,
+            WyckoffFunnelRunRecord.__table__,
+            WyckoffSignalEventRecord.__table__,
+            WyckoffSignalHealthDailyRecord.__table__,
+            WyckoffSignalPolicyShadowRunRecord.__table__,
         ],
     )
     return sessionmaker(bind=engine)()

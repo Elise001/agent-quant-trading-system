@@ -18,6 +18,7 @@ from app.api import (
     routes_tasks,
     routes_trading_session,
     routes_universe,
+    routes_wyckoff,
 )
 from app.core.logging import configure_logging
 from app.core.network import disable_process_proxy_settings
@@ -54,6 +55,7 @@ def create_app() -> FastAPI:
     app.include_router(routes_signals.router)
     app.include_router(routes_config.router)
     app.include_router(routes_tasks.router)
+    app.include_router(routes_wyckoff.router)
     return app
 
 

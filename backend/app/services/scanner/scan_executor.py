@@ -27,6 +27,7 @@ from app.services.data_fetcher.batch_realtime import (
 from app.services.data_fetcher.quota import DataSourceQuotaExceeded
 from app.services.data_fetcher.quota_usage import DataSourceQuotaUsageService
 from app.services.daily_feature_window_service import DailyFeatureWindowService
+from app.services.wyckoff_funnel_service import WyckoffFunnelService
 
 
 @dataclass
@@ -52,6 +53,8 @@ class DailyLeaderScanExecutor:
     QUOTE_LIMIT = 6
     MYDATA_LIMIT = 6
     ASHAREHUB_LIMIT = 6
+    STRUCTURE_CANDIDATE_LIMIT = 10
+    FINAL_LEADER_LIMIT = 8
     TRADING_SESSION_DAILY_LIMITS = {
         "MAIRUI_MYDATA": 24,
         "ASHAREHUB": 60,
@@ -73,6 +76,7 @@ class DailyLeaderScanExecutor:
         self.mydata_fetcher = mydata_fetcher or MairuiBatchFetcher()
         self.asharehub_fetcher = asharehub_fetcher or AShareHubDeepFetcher()
         self.feature_window_service = DailyFeatureWindowService(db, history_providers=[])
+        self.wyckoff_funnel_service = WyckoffFunnelService(db)
         self.quota_service = quota_service or DataSourceQuotaUsageService(
             db,
             daily_limits=self.TRADING_SESSION_DAILY_LIMITS,
@@ -194,7 +198,14 @@ class DailyLeaderScanExecutor:
                         },
                     )
                 )
-        return candidates[: self.HOT_SECTOR_LIMIT * self.CANDIDATES_PER_SECTOR], trade_date
+        candidates.sort(
+            key=lambda item: (
+                self._structure_score_from_evidence(item.evidence),
+                item.local_score,
+            ),
+            reverse=True,
+        )
+        return candidates, trade_date
 
     def _replace_scan_items(self, job: ScanJobRecord, candidates: list[ScanCandidate], trade_date: date) -> None:
         self.db.execute(delete(ScanJobItemRecord).where(ScanJobItemRecord.scan_id == job.scan_id))
@@ -292,9 +303,33 @@ class DailyLeaderScanExecutor:
             item.symbol: item
             for item in self.db.scalars(select(ScanJobItemRecord).where(ScanJobItemRecord.scan_id == job.scan_id)).all()
         }
+        structured = sorted(
+            candidates,
+            key=lambda item: (
+                self._structure_score_from_evidence(item.evidence),
+                item.local_score,
+            ),
+            reverse=True,
+        )[: self.STRUCTURE_CANDIDATE_LIMIT]
+        scored = sorted(
+            ((candidate, *self._leader_score(candidate)) for candidate in structured),
+            key=lambda item: item[1],
+            reverse=True,
+        )[: self.FINAL_LEADER_LIMIT]
+        funnel_run = self.wyckoff_funnel_service.create_funnel_run(
+            trade_date=candidates[0].quote.trade_date if candidates else date.today(),
+            source_module="LEADER_SCAN",
+            candidates=[{"symbol": item.symbol} for item in candidates],
+            selected=[{"symbol": item[0].symbol, "score": item[1]} for item in scored],
+        )
+        selected_symbols = {item[0].symbol for item in scored}
+        for symbol, item in item_by_symbol.items():
+            if symbol not in selected_symbols:
+                item.status = BatchStatus.SKIPPED.value
+                item.error_message = "结构漏斗排序未进入最终候选。"
+                item.finished_at = beijing_now()
         leaders: list[LeaderCandidateRecord] = []
-        for candidate in candidates:
-            score, reason = self._leader_score(candidate)
+        for candidate, score, reason in scored:
             item = item_by_symbol.get(candidate.symbol)
             if item is not None:
                 item.status = BatchStatus.SUCCESS.value
@@ -312,6 +347,16 @@ class DailyLeaderScanExecutor:
                     reason_json=reason,
                     latest_run_id=item.run_id if item is not None else None,
                 )
+            )
+            raw = candidate.evidence.get("raw_data") if isinstance(candidate.evidence.get("raw_data"), dict) else {}
+            self.wyckoff_funnel_service.record_signal_events(
+                source_run_id=job.scan_id,
+                source_module="LEADER_SCAN",
+                symbol=candidate.symbol,
+                trade_date=candidate.quote.trade_date,
+                raw_data=raw,
+                funnel_run_id=funnel_run.run_id,
+                reference_price=candidate.quote.latest_price,
             )
         self.db.add_all(leaders)
         self.db.commit()
@@ -407,6 +452,8 @@ class DailyLeaderScanExecutor:
             if isinstance(candidate.evidence.get("wyckoff"), dict)
             else [],
             "signal_summary": candidate.evidence.get("signal_summary"),
+            "wyckoff_funnel": candidate.evidence.get("wyckoff_funnel"),
+            "market_regime": candidate.evidence.get("market_regime"),
             "errors": candidate.errors,
             "local_evidence": candidate.evidence,
         }
@@ -496,12 +543,21 @@ class DailyLeaderScanExecutor:
             normalized=normalized,
             persist=True,
         )
+        enriched = self.wyckoff_funnel_service.enrich_normalized(
+            symbol=record.symbol,
+            asset_type=AssetType(record.asset_type),
+            trade_date=trade_date,
+            normalized=enriched,
+        )
         raw = enriched.get("raw_data") if isinstance(enriched.get("raw_data"), dict) else {}
         return {
             "feature_window": raw.get("feature_window"),
             "wyckoff": raw.get("wyckoff"),
             "channel_profile": raw.get("channel_profile"),
             "signal_summary": raw.get("signal_summary"),
+            "wyckoff_funnel": raw.get("wyckoff_funnel"),
+            "market_regime": raw.get("market_regime"),
+            "raw_data": raw,
         }
 
     def _structure_score_from_evidence(self, evidence: dict[str, Any]) -> float:

@@ -21,6 +21,10 @@
 | `event_*` / `market_events` | 事件证据链 |
 | `market_data_jobs` / `market_data_job_items` | 行情刷新任务 |
 | `data_source_quota_usage` | 外部数据源预算记录 |
+| `wyckoff_funnel_runs` | 漏斗输入、市场水温与入池审计 |
+| `wyckoff_signal_events` | 结构信号生命周期与结果 |
+| `wyckoff_signal_health_daily` | 信号 × 通道 × 水温的日度健康度 |
+| `wyckoff_signal_policy_shadow_runs` | 静态/动态选股策略影子对照 |
 
 ## JSON 审计字段
 
@@ -30,10 +34,14 @@
 - `wyckoff`
 - `channel_profile`
 - `signal_summary`
+- `wyckoff_funnel`
+- `market_regime`
 
 ## 已删除结构
 
 `market_snapshots` 已无运行链路引用，迁移 `4b6c8d2e9f10_drop_unused_market_snapshots.py` 会删除该表。
+
+迁移 `5c7d9e1f2a30_wyckoff_signal_lifecycle.py` 创建结构漏斗和信号生命周期四张表。
 
 ## 迁移要求
 

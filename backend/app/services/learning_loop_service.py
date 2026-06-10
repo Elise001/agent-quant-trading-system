@@ -23,8 +23,10 @@ from app.db.models import (
 )
 from app.schemas.common import new_run_id
 from app.schemas.decision import DecisionResult
+from app.schemas.market_packet import MarketPacket
 from app.services.ml_model_service import MlModelTrainingService
 from app.services.rule_metrics_service import RuleMetricsService
+from app.services.wyckoff_lifecycle_service import WyckoffSignalLifecycleService
 
 DEFAULT_REVIEW_COST_RATE = 0.003
 
@@ -125,12 +127,18 @@ class LearningLoopService:
             "review_id": review.id,
         }
 
-    def track_recommendation(self, decision: DecisionResult) -> RecommendationPerformanceRecord:
+    def track_recommendation(
+        self,
+        decision: DecisionResult,
+        packet: MarketPacket | None = None,
+    ) -> RecommendationPerformanceRecord:
         existing = self.db.scalar(
             select(RecommendationPerformanceRecord).where(RecommendationPerformanceRecord.run_id == decision.run_id)
         )
         if existing is not None:
             return existing
+        packet_raw = packet.raw_data if packet and isinstance(packet.raw_data, dict) else {}
+        channel_profile = packet_raw.get("channel_profile") if isinstance(packet_raw.get("channel_profile"), dict) else {}
         record = RecommendationPerformanceRecord(
             run_id=decision.run_id,
             symbol=decision.symbol,
@@ -141,7 +149,15 @@ class LearningLoopService:
             source_phase=None,
             source_run_id=decision.run_id,
             source_ref_json={"run_id": decision.run_id},
-            recommendation_reason_json={"reason": decision.reason, "confidence": decision.confidence},
+            recommendation_reason_json={
+                "reason": decision.reason,
+                "confidence": decision.confidence,
+                "feature_window": packet_raw.get("feature_window"),
+                "wyckoff": packet_raw.get("wyckoff"),
+                "channel_profile": channel_profile or None,
+                "wyckoff_funnel": packet_raw.get("wyckoff_funnel"),
+                "structure_score": channel_profile.get("structure_score"),
+            },
             return_1d=None,
             return_3d=None,
             return_5d=None,
@@ -240,6 +256,7 @@ class LearningLoopService:
             backfill_result = self._run_tencent_full_refresh_backfill()
 
         performance_step = self.update_recommendation_performance(target_date, include_pending_before=True)
+        lifecycle_step = WyckoffSignalLifecycleService(self.db).update(target_date)
         performances = self.db.scalars(
             select(RecommendationPerformanceRecord)
             .where(RecommendationPerformanceRecord.archived_at.is_(None))
@@ -288,6 +305,7 @@ class LearningLoopService:
             attribution_breakdown=attribution_breakdown,
         )
         payload["performance_step"] = performance_step
+        payload["wyckoff_lifecycle"] = lifecycle_step
         return payload
 
     def generate_samples(self, trade_date: date) -> list[MlSampleRecord]:

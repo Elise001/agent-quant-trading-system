@@ -247,6 +247,103 @@ class LeaderCandidateRecord(Base, TimestampMixin):
     latest_run_id: Mapped[str | None] = mapped_column(String(64), index=True)
 
 
+class WyckoffFunnelRunRecord(Base, TimestampMixin):
+    __tablename__ = "wyckoff_funnel_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    trade_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
+    source_module: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    market_regime: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    universe_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    candidate_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    selected_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    input_summary_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    output_summary_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+    error_message: Mapped[str | None] = mapped_column(Text)
+
+
+class WyckoffSignalEventRecord(Base, TimestampMixin):
+    __tablename__ = "wyckoff_signal_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_run_id",
+            "symbol",
+            "signal_type",
+            "signal_date",
+            name="uq_wyckoff_signal_event_source_symbol_signal_date",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_run_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    funnel_run_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    source_module: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    source_phase: Mapped[str | None] = mapped_column(String(64), index=True)
+    symbol: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    asset_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    signal_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
+    signal_type: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    channel: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    thesis_bucket: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    market_regime: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="PENDING")
+    signal_score: Mapped[float] = mapped_column(Float, nullable=False)
+    structure_score: Mapped[float] = mapped_column(Float, nullable=False)
+    reference_price: Mapped[float | None] = mapped_column(Float)
+    stop_loss_price: Mapped[float | None] = mapped_column(Float)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    expired_at: Mapped[datetime | None] = mapped_column(DateTime)
+    evidence_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    outcome_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+
+
+class WyckoffSignalHealthDailyRecord(Base, TimestampMixin):
+    __tablename__ = "wyckoff_signal_health_daily"
+    __table_args__ = (
+        UniqueConstraint(
+            "trade_date",
+            "signal_type",
+            "channel",
+            "market_regime",
+            name="uq_wyckoff_signal_health_dimensions",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    trade_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
+    signal_type: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    channel: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    market_regime: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    sample_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    confirmed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    hit_rate: Mapped[float | None] = mapped_column(Float)
+    avg_return_1d: Mapped[float | None] = mapped_column(Float)
+    avg_return_3d: Mapped[float | None] = mapped_column(Float)
+    avg_return_5d: Mapped[float | None] = mapped_column(Float)
+    avg_mfe: Mapped[float | None] = mapped_column(Float)
+    avg_mae: Mapped[float | None] = mapped_column(Float)
+    metrics_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+
+
+class WyckoffSignalPolicyShadowRunRecord(Base, TimestampMixin):
+    __tablename__ = "wyckoff_signal_policy_shadow_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    trade_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
+    source_run_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    static_selection_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    dynamic_selection_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    added_symbols_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    removed_symbols_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    metrics_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+
+
 class MarketDataSourceHealthRecord(Base, TimestampMixin):
     __tablename__ = "market_data_source_health"
 

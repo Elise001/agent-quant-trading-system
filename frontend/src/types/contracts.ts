@@ -1196,3 +1196,60 @@ export interface SimpleBacktestResponse {
 export interface SignalsTodayResponse {
   items: SimulationSignal[];
 }
+
+export interface WyckoffSignalItem {
+  id: number;
+  source_run_id: string;
+  source_module: string;
+  source_phase?: string | null;
+  symbol: string;
+  signal_date: string;
+  signal_type: string;
+  channel: string;
+  thesis_bucket: string;
+  market_regime: string;
+  status: string;
+  signal_score: number;
+  structure_score: number;
+  reference_price?: number | null;
+  stop_loss_price?: number | null;
+}
+
+export interface WyckoffHealthItem {
+  trade_date: string;
+  signal_type: string;
+  channel: string;
+  market_regime: string;
+  sample_count: number;
+  confirmed_count: number;
+  failed_count: number;
+  hit_rate?: number | null;
+  avg_return_1d?: number | null;
+  avg_return_3d?: number | null;
+  avg_return_5d?: number | null;
+  avg_mfe?: number | null;
+  avg_mae?: number | null;
+}
+
+export interface WyckoffDashboard {
+  trade_date: string;
+  market_regime: Record<string, unknown>;
+  history_coverage: Record<string, unknown>;
+  latest_funnel?: Record<string, unknown> | null;
+  phase_status: Array<Record<string, unknown>>;
+  signals: WyckoffSignalItem[];
+  health: WyckoffHealthItem[];
+}
+
+export interface WyckoffSignalDetail extends WyckoffSignalItem {
+  evidence: Record<string, unknown>;
+  outcome: Record<string, unknown>;
+  bars: Array<{
+    date: string;
+    open?: number | null;
+    high?: number | null;
+    low?: number | null;
+    close?: number | null;
+    volume?: number | null;
+  }>;
+}

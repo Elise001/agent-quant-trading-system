@@ -20,6 +20,7 @@ from app.services.report_service import ReportService
 from app.services.risk_arbitration import RiskArbitrationService
 from app.services.rule_engine.engine import RuleEngine
 from app.services.simulation_signal_service import SimulationSignalService
+from app.services.wyckoff_funnel_service import WyckoffFunnelService
 
 
 class AnalysisOrchestrator:
@@ -37,6 +38,7 @@ class AnalysisOrchestrator:
         self.report_service = ReportService(db)
         self.learning_loop_service = LearningLoopService(db)
         self.ml_signal_service = MlSignalService(db)
+        self.wyckoff_funnel_service = WyckoffFunnelService(db)
 
     async def run_once(
         self,
@@ -65,6 +67,12 @@ class AnalysisOrchestrator:
                 date.fromisoformat(normalized.get("trade_date")) if normalized.get("trade_date") else trade_date
             )
             normalized = self.daily_feature_window_service.enrich_normalized(
+                symbol=symbol,
+                asset_type=asset_type,
+                trade_date=effective_trade_date,
+                normalized=normalized,
+            )
+            normalized = self.wyckoff_funnel_service.enrich_normalized(
                 symbol=symbol,
                 asset_type=asset_type,
                 trade_date=effective_trade_date,
@@ -113,7 +121,16 @@ class AnalysisOrchestrator:
                 arbitration=arbitration,
                 decision=decision,
             )
-            self.learning_loop_service.track_recommendation(decision)
+            self.learning_loop_service.track_recommendation(decision, packet)
+            self.wyckoff_funnel_service.record_signal_events(
+                source_run_id=current_run_id,
+                source_module="WORKBENCH",
+                symbol=symbol,
+                trade_date=effective_trade_date,
+                raw_data=packet.raw_data,
+                reference_price=packet.price.close,
+            )
+            self.audit_log_service.db.commit()
             self.audit_log_service.mark_task_success(run_id=current_run_id)
             return AnalysisResultBundle(
                 market_packet=packet,

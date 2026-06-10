@@ -9,6 +9,7 @@
 1. 批量分析链路
    - 本地行情宽表生成 Market Packet。
    - `DailyFeatureWindowService` 补历史日 K，计算结构特征和轻量 Wyckoff 信号。
+   - `WyckoffFunnelService` 执行市场水温、L0-L5 漏斗、RPS、结构通道与退出警告。
    - 规则引擎、Agent、多空辩论、风险仲裁和决策服务共同输出交易动作与交易计划。
 
 2. 交易阶段链路
@@ -20,6 +21,8 @@
    - 推荐表现进入 `recommendation_performance`。
    - 复盘按收益、命中率、结构通道、Wyckoff 信号、规则和 Agent 维度归因。
    - 候选规则只进入人工审核，不自动发布。
+
+前端 `/trading-desk` 提供结构交易台，集中展示市场水温、历史覆盖、信号池、K 线结构止损、交易阶段和信号健康度。
 
 ## 运行
 
@@ -35,7 +38,7 @@ uvicorn app.main:app --reload
 
 ```powershell
 cd frontend
-npm install
+pnpm install --frozen-lockfile
 npm run build
 npm run dev
 ```

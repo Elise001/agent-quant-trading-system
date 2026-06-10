@@ -42,7 +42,7 @@ class MarketPacketService:
     ) -> MarketPacket:
         enriched_data = self._with_rule_defaults(normalized_data)
         raw_payload = enriched_data.get("raw_data") if isinstance(enriched_data.get("raw_data"), dict) else {}
-        packet_raw_data = {**raw_payload, **{key: value for key, value in enriched_data.items() if key != "raw_data"}}
+        packet_raw_data = {**{key: value for key, value in enriched_data.items() if key != "raw_data"}, **raw_payload}
         data_freshness = build_data_freshness(enriched_data, trade_date)
         data_source = self._packet_data_source(enriched_data)
         return MarketPacket(

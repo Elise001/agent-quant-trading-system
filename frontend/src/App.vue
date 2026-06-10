@@ -3,6 +3,7 @@ import {
   Grid,
   HomeFilled,
   Operation,
+  TrendCharts,
   Star,
   Warning
 } from '@element-plus/icons-vue';
@@ -55,6 +56,10 @@ watch(themeMode, applyTheme);
         <RouterLink to="/sessions" class="nav-link">
           <el-icon><Grid /></el-icon>
           <span>{{ navText.sessions }}</span>
+        </RouterLink>
+        <RouterLink to="/trading-desk" class="nav-link">
+          <el-icon><TrendCharts /></el-icon>
+          <span>结构交易台</span>
         </RouterLink>
         <RouterLink to="/review" class="nav-link">
           <el-icon><Grid /></el-icon>

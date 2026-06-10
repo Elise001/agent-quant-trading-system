@@ -70,6 +70,14 @@
 
 返回推荐表现列表，包括交易阶段、交易动作、收益标签、命中状态和结构归因字段。
 
+## 结构交易台
+
+- `GET /api/wyckoff/dashboard`：市场水温、历史覆盖、最近漏斗、交易阶段、信号池和健康度。
+- `GET /api/wyckoff/signals`：查询结构信号生命周期。
+- `GET /api/wyckoff/signals/{id}`：返回信号证据、结果和 K 线序列。
+- `GET /api/wyckoff/history/coverage`：返回 20/60/120/200 日覆盖率。
+- `POST /api/wyckoff/history/backfill?limit=20&min_bars=120`：按本地、mootdx、BaoStock、TickFlow 顺序补历史日 K。
+
 ## 规则与实验
 
 - `GET /api/rules/metrics` 返回规则指标、因子指标和结构因子表现。

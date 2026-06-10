@@ -16,3 +16,14 @@
 - 扩展 `.gitignore`，覆盖日志、缓存、构建产物、虚拟环境、本地密钥、临时数据库和探针产物。
 - 初始化 git 仓库，新增 `.gitattributes` 固定文本换行策略，建立干净基线提交。
 - 收敛 AI 配置：GPT 默认只走 `openai_compatible_0029` / `https://api.0029.org`，删除旧 `AI_API_KEY`、旧 `OPENAI_API_KEY`、淘股吧账号配置入口。
+
+## 2026-06-11 A 股 Wyckoff 三链路升级
+
+- 新增市场水温、RPS20/60/120、L0-L5 漏斗、六类结构通道、EVR 与退出警告；沿用本项目约 3000 支沪深主板普通股股票池，不重复 ST/北交所/科创板过滤。
+- 批量分析在规则和 Agent 前写入 `market_regime / wyckoff_funnel / feature_window`，并保存真实结构信号事件。
+- 盘前链路按热点板块生成 15 支初选、结构复筛 Top 10、最终输出 6-8 支；竞价与盘中直接输出 `CONDITIONAL_BUY / HOLD / REJECT`。
+- 盘后新增信号生命周期与健康度，按信号、通道、市场水温统计命中率、1/3/5 日收益和回撤。
+- 新增四张表及 Alembic 迁移 `5c7d9e1f2a30`，运行库已升级并验证 schema 接入。
+- 新增 `/api/wyckoff/*` API 和前端 `/trading-desk` 结构交易台，包含日 K、信号价和结构止损。
+- 修复 BaoStock 历史日 K 原始日期无法写入 JSONB 的问题；真实回填 3 支股票共 957 根日 K，3 支均达到 200 日覆盖。
+- 验证：后端全量回归 `254 passed`；前端生产构建通过；桌面 1280px 与移动端 390px 浏览器检查无横向溢出、K 线正常渲染、控制台无错误。

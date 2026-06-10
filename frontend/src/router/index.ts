@@ -10,6 +10,7 @@ import SectorRotationView from '../views/SectorRotationView.vue';
 import SessionsView from '../views/SessionsView.vue';
 import SymbolDetailView from '../views/SymbolDetailView.vue';
 import TaskLogView from '../views/TaskLogView.vue';
+import TradingDeskView from '../views/TradingDeskView.vue';
 import UniverseView from '../views/UniverseView.vue';
 import WatchlistView from '../views/WatchlistView.vue';
 
@@ -24,6 +25,7 @@ export const router = createRouter({
     { path: '/rules', name: 'rules', component: RuleManagementView },
     { path: '/reports', redirect: { path: '/watchlist', query: { view: 'reports' } } },
     { path: '/sessions', name: 'sessions', component: SessionsView },
+    { path: '/trading-desk', name: 'trading-desk', component: TradingDeskView },
     { path: '/events', name: 'events', component: EventsView },
     { path: '/universe', name: 'universe', component: UniverseView },
     { path: '/lab', name: 'lab', component: LabView },

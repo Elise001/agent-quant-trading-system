@@ -258,6 +258,12 @@ class DailyFeatureWindowService:
         range_pct = ranges[-1] if ranges else None
         range_pct_ma20 = self._mean(ranges[-20:])
         price_position_60d = self._position(close, low_60, high_60)
+        high_250 = max(highs[-250:])
+        low_250 = min(lows[-250:])
+        true_ranges = []
+        for index, (high_value, low_value) in enumerate(zip(highs, lows, strict=False)):
+            previous_close = closes[index - 1] if index > 0 else closes[index]
+            true_ranges.append(max(high_value - low_value, abs(high_value - previous_close), abs(low_value - previous_close)))
         volume_ratio_20d = None if not volume_ma20 or volumes[-1] is None else volumes[-1] / volume_ma20
         amount_ratio_20d = None if not amount_ma20 or amounts[-1] is None else amounts[-1] / amount_ma20
         return {
@@ -271,7 +277,16 @@ class DailyFeatureWindowService:
             "low_20d": low_20,
             "high_60d": high_60,
             "low_60d": low_60,
+            "high_250d": high_250,
+            "low_250d": low_250,
             "price_position_60d": price_position_60d,
+            "price_position_250d": self._position(close, low_250, high_250),
+            "ma20": self._mean(closes[-20:]),
+            "ma50": self._mean(closes[-50:]) if sample_count >= 50 else None,
+            "ma120": self._mean(closes[-120:]) if sample_count >= 120 else None,
+            "ma200": self._mean(closes[-200:]) if sample_count >= 200 else None,
+            "atr14": self._mean(true_ranges[-14:]),
+            "atr20": self._mean(true_ranges[-20:]),
             "volume_ma5": volume_ma5,
             "volume_ma20": volume_ma20,
             "amount_ma5": amount_ma5,

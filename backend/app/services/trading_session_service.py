@@ -29,6 +29,7 @@ from app.services.learning_loop_service import LearningLoopService
 from app.services.scanner.scan_executor import DailyLeaderScanExecutor
 from app.services.scanner.scan_job_service import ScanJobService
 from app.services.sector_fund_flow_service import SectorFundFlowService
+from app.services.wyckoff_funnel_service import WyckoffFunnelService
 
 SESSION_PHASE_ORDER = [
     "PRE_MARKET",
@@ -85,6 +86,7 @@ class TradingSessionService:
             quota_service=self.quota_service,
         )
         self.sector_fund_flow_aliases = load_sector_fund_flow_aliases()
+        self.wyckoff_funnel_service = WyckoffFunnelService(db)
 
     def run_phase(self, phase: str, trade_date: date | None = None) -> dict[str, Any]:
         normalized_phase = phase.upper()
@@ -188,6 +190,25 @@ class TradingSessionService:
             trade_date=trade_date,
             rows=[row for row in rows if isinstance(row, dict)],
         )
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("symbol"):
+                continue
+            raw = {
+                "wyckoff_funnel": row.get("wyckoff_funnel") or {},
+                "wyckoff": row.get("wyckoff") or {},
+                "feature_window": row.get("feature_window") or {},
+                "channel_profile": row.get("channel_profile_data") or {},
+                "close": row.get("latest_price"),
+            }
+            self.wyckoff_funnel_service.record_signal_events(
+                source_run_id=f"{session_run_id}:{phase}"[:64],
+                source_module="TRADING_SESSION",
+                source_phase=phase,
+                symbol=str(row["symbol"]),
+                trade_date=trade_date,
+                raw_data=raw,
+                reference_price=self._number(row.get("latest_price")),
+            )
         return len(records)
 
     def latest(self, phase: str | None = None, trade_date: date | None = None) -> dict[str, Any]:
@@ -342,6 +363,7 @@ class TradingSessionService:
             item["recommendation_reasons"] = self._call_auction_reasons(item)
             item["buy_point"] = self._buy_point(item, phase=phase)
             item["source"] = "CALL_AUCTION_RECOMMENDATION"
+        recommendations = self._apply_realtime_decisions(recommendations, phase=phase)
         status = TaskStatus.SUCCESS.value if len(realtime_items) == len(symbols) else "PARTIAL_SUCCESS"
         return {
             "status": status if recommendations else "UNAVAILABLE",
@@ -410,6 +432,7 @@ class TradingSessionService:
         )
         quotes = payload.get("items") or []
         quotes = self._merge_realtime_quotes_with_leaders(quotes, leaders, phase=phase)
+        recommendations = self._apply_realtime_decisions(quotes, phase=phase)
         status = TaskStatus.SUCCESS.value if len(quotes) == len(symbols) else "PARTIAL_SUCCESS"
         return {
             "status": status,
@@ -437,7 +460,7 @@ class TradingSessionService:
             },
             "hot_sectors": [],
             "hot_stocks": [],
-            "actual_recommendations": leaders,
+            "actual_recommendations": recommendations,
             "batch_analysis": None,
             "realtime_snapshot": {"items": quotes},
             "risk_warnings": self._realtime_warnings(status, moneyflow_summary),
@@ -584,6 +607,39 @@ class TradingSessionService:
             merged["source"] = quote.get("source") or leader.get("source")
             merged_rows.append(merged)
         return merged_rows
+
+    def _apply_realtime_decisions(self, rows: list[dict[str, Any]], *, phase: str) -> list[dict[str, Any]]:
+        recommendations: list[dict[str, Any]] = []
+        for row in rows:
+            change = self._number(row.get("change_pct")) or 0.0
+            score = self._number(row.get("rank_score") or row.get("structure_score")) or 45.0
+            signal = str(row.get("wyckoff_signal") or "NONE")
+            warnings: list[str] = []
+            if change >= 7 or signal == "OVERHEATED":
+                decision = "HOLD"
+                warnings.append("实时高开或结构过热，禁止追价。")
+            elif change <= -3:
+                decision = "REJECT"
+                warnings.append("实时价格与前日结构先验冲突。")
+            elif score >= 72 and signal in {"SOS_LITE", "LPS_LITE", "SPRING_LITE", "EVR"}:
+                decision = "CONDITIONAL_BUY"
+            else:
+                decision = "HOLD"
+            row["decision"] = decision
+            row["decision_reason"] = "实时确认通过" if decision == "CONDITIONAL_BUY" else "等待结构与价格重新一致"
+            row["risk_warnings"] = warnings
+            row["recommendation_reasons"] = self._recommendation_reasons(row, row.get("reason"))
+            row["buy_point"] = self._buy_point(row, phase=phase)
+            if decision != "REJECT":
+                recommendations.append(row)
+        return sorted(
+            recommendations,
+            key=lambda item: (
+                item.get("decision") == "CONDITIONAL_BUY",
+                self._number(item.get("rank_score") or item.get("structure_score")) or 0.0,
+            ),
+            reverse=True,
+        )[:REALTIME_SYMBOL_LIMIT]
 
     def _snapshot_basis_date(self, snapshot: dict[str, Any], fallback: date) -> date:
         return self._date_value(snapshot.get("basis_trade_date")) or fallback
@@ -1067,7 +1123,7 @@ class TradingSessionService:
             "structure_score": quote.get("structure_score"),
             "signal_tags": quote.get("signal_tags") or [],
             "signal_summary": quote.get("signal_summary"),
-            "reason": "盘前热门候选，需经过实时阶段和风险收口后才能形成辅助建议。",
+            "reason": "盘前结构候选，实时确认后直接形成交易决策。",
             "source": source,
         }
         payload["recommendation_reasons"] = self._recommendation_reasons(payload, payload["reason"])
@@ -1142,6 +1198,8 @@ class TradingSessionService:
             "structure_score": self._number(channel.get("structure_score")),
             "signal_tags": wyckoff.get("signal_tags") if isinstance(wyckoff.get("signal_tags"), list) else [],
             "signal_summary": raw.get("signal_summary"),
+            "wyckoff_funnel": raw.get("wyckoff_funnel") if isinstance(raw.get("wyckoff_funnel"), dict) else None,
+            "market_regime": raw.get("market_regime") if isinstance(raw.get("market_regime"), dict) else None,
         }
 
     def _structure_text(self, payload: Any, key: str) -> str | None:
