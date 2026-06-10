@@ -84,9 +84,7 @@ class ModelRouter:
 
     PROVIDER_ALIASES = {
         "deepseek": "deepseek",
-        "gpt": "openai_compatible",
-        "pixel": "openai_compatible",
-        "openai_compatible": "openai_compatible",
+        "gpt": "openai_compatible_0029",
         "0029": "openai_compatible_0029",
         "gpt_0029": "openai_compatible_0029",
         "openai_compatible_0029": "openai_compatible_0029",
@@ -402,14 +400,14 @@ class ModelRouter:
         return text
 
     def _env_payload(self) -> dict[str, Any]:
-        provider = os.getenv("AI_PROVIDER") or os.getenv("OPENAI_PROVIDER") or "openai_compatible"
+        provider = os.getenv("AI_PROVIDER") or os.getenv("OPENAI_PROVIDER") or "openai_compatible_0029"
         return {
             "default_provider": provider,
             "providers": {
                 provider: {
                     "provider": provider,
-                    "base_url": os.getenv("AI_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "",
-                    "api_key": os.getenv("AI_API_KEY") or os.getenv("OPENAI_API_KEY") or "",
+                    "base_url": os.getenv("AI_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "https://api.0029.org",
+                    "api_key": os.getenv("OPENAI_0029_API_KEY") or "",
                     "model": os.getenv("AI_MODEL") or os.getenv("OPENAI_MODEL") or "",
                     "wire_api": os.getenv("AI_WIRE_API") or os.getenv("OPENAI_WIRE_API") or "responses",
                     "reasoning_effort": os.getenv("AI_REASONING_EFFORT") or None,

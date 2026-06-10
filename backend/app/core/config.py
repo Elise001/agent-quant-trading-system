@@ -27,8 +27,6 @@ class Settings(BaseSettings):
     mairui_license: str = Field(default="", alias="MAIRUI_LICENSE")
     disable_process_proxy: bool = Field(default=False, alias="DISABLE_PROCESS_PROXY")
     batch_data_source_mode: str = Field(default="free", alias="BATCH_DATA_SOURCE_MODE")
-    taoguba_username: str = Field(default="", alias="TAOGUBA_USERNAME")
-    taoguba_password: str = Field(default="", alias="TAOGUBA_PASSWORD")
     event_agent_enabled: bool = Field(default=True, alias="EVENT_AGENT_ENABLED")
     agent_run_only: str = Field(default="", alias="AGENT_RUN_ONLY")
 

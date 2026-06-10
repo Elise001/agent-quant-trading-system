@@ -63,7 +63,7 @@ crawler:
 
 
 def test_config_view_does_not_read_example_as_runtime_config(tmp_path: Path, monkeypatch):
-    for key in ["AI_PROVIDER", "AI_BASE_URL", "AI_API_KEY", "AI_MODEL", "OPENAI_API_KEY", "OPENAI_MODEL"]:
+    for key in ["AI_PROVIDER", "AI_BASE_URL", "OPENAI_0029_API_KEY", "AI_MODEL", "OPENAI_MODEL"]:
         monkeypatch.delenv(key, raising=False)
     (tmp_path / "rules.yaml").write_text('version: "0.1"\nrules: {}\n', encoding="utf-8")
     (tmp_path / "ai.yaml.example").write_text(
@@ -81,7 +81,7 @@ providers:
 
     payload = ConfigViewService(tmp_path).read_only_view()
 
-    assert payload["ai_provider"]["provider"] == "openai_compatible"
+    assert payload["ai_provider"]["provider"] == "openai_compatible_0029"
     assert payload["ai_provider"]["api_key_configured"] is False
     assert payload["ai_provider"]["enabled"] is False
     assert payload["ai_provider"]["status"] == "FALLBACK"
@@ -101,12 +101,12 @@ providers:
     )
     (tmp_path / "ai.yaml").write_text(
         """
-default_provider: openai_compatible
+default_provider: openai_compatible_0029
 providers:
-  openai_compatible:
-    provider: openai_compatible
-    base_url: "https://ai-pixel.online"
-    api_key: "${OPENAI_API_KEY}"
+  openai_compatible_0029:
+    provider: openai_compatible_0029
+    base_url: "https://api.0029.org"
+    api_key: "${OPENAI_0029_API_KEY}"
     model: "gpt-5.5"
     wire_api: "responses"
 """,
@@ -116,7 +116,7 @@ providers:
 
     payload = ConfigViewService(tmp_path).read_only_view()
 
-    assert payload["ai_provider"]["provider"] == "openai_compatible"
+    assert payload["ai_provider"]["provider"] == "openai_compatible_0029"
     assert payload["ai_provider"]["model"] == "gpt-5.5"
     assert payload["ai_provider"]["wire_api"] == "responses"
 

@@ -1,8 +1,7 @@
-default_provider: deepseek
+default_provider: openai_compatible_0029
 provider_order:
-  - deepseek
-  - openai_compatible
   - openai_compatible_0029
+  - deepseek
 
 providers:
   deepseek:
@@ -11,14 +10,6 @@ providers:
     api_key: "${DEEPSEEK_API_KEY}"
     model: "deepseek-v4-flash"
     wire_api: "chat_completions"
-
-  openai_compatible:
-    provider: openai_compatible
-    base_url: "https://ai-pixel.online"
-    api_key: "${OPENAI_API_KEY}"
-    model: "gpt-5.5"
-    wire_api: "responses"
-    reasoning_effort: "high"
 
   openai_compatible_0029:
     provider: openai_compatible_0029

@@ -38,15 +38,15 @@ agent_defaults:
 
 
 def test_model_router_loads_env_runtime_config_when_ai_yaml_missing(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("AI_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("AI_PROVIDER", "openai_compatible_0029")
     monkeypatch.setenv("AI_BASE_URL", "https://ai.example/v1")
-    monkeypatch.setenv("AI_API_KEY", "sk-env")
+    monkeypatch.setenv("OPENAI_0029_API_KEY", "sk-env")
     monkeypatch.setenv("AI_MODEL", "gpt-env")
     monkeypatch.setenv("AI_WIRE_API", "responses")
 
     config = ModelRouter(tmp_path / "ai.yaml").load_default_config()
 
-    assert config.provider == "openai_compatible"
+    assert config.provider == "openai_compatible_0029"
     assert config.base_url == "https://ai.example/v1"
     assert config.api_key == "sk-env"
     assert config.model == "gpt-env"
@@ -60,7 +60,6 @@ def test_model_router_agent_model_provider_selects_configured_provider(tmp_path:
 default_provider: deepseek
 provider_order:
   - deepseek
-  - openai_compatible
   - openai_compatible_0029
 providers:
   deepseek:
@@ -68,12 +67,6 @@ providers:
     base_url: "https://api.deepseek.com"
     api_key: "sk-deepseek"
     model: "deepseek-v4-flash"
-  openai_compatible:
-    provider: openai_compatible
-    base_url: "https://ai-pixel.online"
-    api_key: "sk-pixel"
-    model: "gpt-5.5"
-    wire_api: "responses"
   openai_compatible_0029:
     provider: openai_compatible_0029
     base_url: "https://api.0029.org"
@@ -92,7 +85,7 @@ providers:
     assert configs[0].model == "gpt-5.5"
 
 
-def test_model_router_agent_model_provider_supports_pixel_alias(tmp_path: Path, monkeypatch):
+def test_model_router_agent_model_provider_supports_gpt_alias(tmp_path: Path, monkeypatch):
     config = tmp_path / "ai.yaml"
     config.write_text(
         """
@@ -101,20 +94,20 @@ providers:
   deepseek:
     provider: deepseek
     model: "deepseek-v4-flash"
-  openai_compatible:
-    provider: openai_compatible
-    base_url: "https://ai-pixel.online"
-    api_key: "sk-pixel"
+  openai_compatible_0029:
+    provider: openai_compatible_0029
+    base_url: "https://api.0029.org"
+    api_key: "sk-0029"
     model: "gpt-5.5"
 """,
         encoding="utf-8",
     )
-    monkeypatch.setenv("AGENT_MODEL_PROVIDER", "pixel")
+    monkeypatch.setenv("AGENT_MODEL_PROVIDER", "gpt")
 
     config = ModelRouter(config).load_default_config()
 
-    assert config.provider == "openai_compatible"
-    assert config.base_url == "https://ai-pixel.online"
+    assert config.provider == "openai_compatible_0029"
+    assert config.base_url == "https://api.0029.org"
 
 
 def test_model_router_rejects_unknown_agent_model_provider(tmp_path: Path, monkeypatch):
@@ -219,11 +212,11 @@ async def test_model_router_supports_responses_wire_api(tmp_path: Path, monkeypa
     config = tmp_path / "ai.yaml"
     config.write_text(
         """
-default_provider: openai_compatible
+default_provider: openai_compatible_0029
 providers:
-  openai_compatible:
-    provider: openai_compatible
-    base_url: "https://ai-pixel.online"
+  openai_compatible_0029:
+    provider: openai_compatible_0029
+    base_url: "https://api.0029.org"
     api_key: "sk-test"
     model: "gpt-5.5"
     wire_api: "responses"
@@ -276,7 +269,7 @@ agent_defaults:
         context={"symbol": "000001"},
     )
 
-    assert calls[0]["url"] == "https://ai-pixel.online/v1/responses"
+    assert calls[0]["url"] == "https://api.0029.org/v1/responses"
     assert calls[0]["json"]["store"] is False
     assert payload["model"] == "gpt-5.5"
     assert payload["prompt_version"] == "responses-test"

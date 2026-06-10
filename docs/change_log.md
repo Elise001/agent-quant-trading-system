@@ -15,3 +15,4 @@
 - 清理运行库旧枚举审计、失败任务和空批次，并执行 Alembic head 删除运行库 `market_snapshots` 表。
 - 扩展 `.gitignore`，覆盖日志、缓存、构建产物、虚拟环境、本地密钥、临时数据库和探针产物。
 - 初始化 git 仓库，新增 `.gitattributes` 固定文本换行策略，建立干净基线提交。
+- 收敛 AI 配置：GPT 默认只走 `openai_compatible_0029` / `https://api.0029.org`，删除旧 `AI_API_KEY`、旧 `OPENAI_API_KEY`、淘股吧账号配置入口。
