@@ -17,6 +17,7 @@ from app.core.enums import AssetType, BatchStatus, ScanType, Timeframe
 from app.core.time import beijing_now
 from app.db.models import LeaderCandidateRecord, MarketDailyQuoteRecord, ScanJobItemRecord, ScanJobRecord
 from app.schemas.common import new_run_id
+from app.services.candidate_lifecycle_service import CandidateLifecycleService
 from app.services.daily_feature_window_service import DailyFeatureWindowService
 from app.services.data_fetcher.base import MarketDataFetcher
 from app.services.data_fetcher.batch_realtime import (
@@ -46,14 +47,14 @@ class ScanCandidate:
 
 
 class DailyLeaderScanExecutor:
-    HOT_SECTOR_LIMIT = 3
-    CANDIDATES_PER_SECTOR = 5
-    QUOTE_LIMIT = 6
-    MYDATA_LIMIT = 6
-    STRUCTURE_CANDIDATE_LIMIT = 10
-    FINAL_LEADER_LIMIT = 8
+    HOT_SECTOR_LIMIT = 6
+    CANDIDATES_PER_SECTOR = 10
+    QUOTE_LIMIT = 20
+    MYDATA_LIMIT = 30
+    STRUCTURE_CANDIDATE_LIMIT = 60
+    FINAL_LEADER_LIMIT = 20
     TRADING_SESSION_DAILY_LIMITS = {
-        "MAIRUI_MYDATA": 150,
+        "MAIRUI_MYDATA": 200,
     }
 
     def __init__(
@@ -71,6 +72,7 @@ class DailyLeaderScanExecutor:
         self.mydata_fetcher = mydata_fetcher or MairuiBatchFetcher()
         self.feature_window_service = DailyFeatureWindowService(db, history_providers=[])
         self.wyckoff_funnel_service = WyckoffFunnelService(db)
+        self.candidate_lifecycle_service = CandidateLifecycleService(db)
         self.quota_service = quota_service or DataSourceQuotaUsageService(
             db,
             daily_limits=self.TRADING_SESSION_DAILY_LIMITS,
@@ -300,6 +302,23 @@ class DailyLeaderScanExecutor:
             selected=[{"symbol": item[0].symbol, "score": item[1]} for item in scored],
         )
         selected_symbols = {item[0].symbol for item in scored}
+        lifecycle_rows = []
+        for candidate in candidates[:60]:
+            lifecycle_rows.append(
+                {
+                    "symbol": candidate.symbol,
+                    "rank_score": candidate.local_score,
+                    "candidate_tier": "STAGE" if candidate.symbol in selected_symbols else "OBSERVATION",
+                    "channel_profile": candidate.evidence.get("channel_profile"),
+                    "wyckoff_funnel": candidate.evidence.get("wyckoff_funnel") or {},
+                }
+            )
+        self.candidate_lifecycle_service.record_phase(
+            trade_date=candidates[0].quote.trade_date if candidates else date.today(),
+            phase="PRE_MARKET",
+            rows=lifecycle_rows,
+            source_run_id=job.scan_id,
+        )
         for symbol, item in item_by_symbol.items():
             if symbol not in selected_symbols:
                 item.status = BatchStatus.SKIPPED.value

@@ -325,6 +325,11 @@ class WyckoffSignalHealthDailyRecord(Base, TimestampMixin):
     avg_return_1d: Mapped[float | None] = mapped_column(Float)
     avg_return_3d: Mapped[float | None] = mapped_column(Float)
     avg_return_5d: Mapped[float | None] = mapped_column(Float)
+    avg_return_10d: Mapped[float | None] = mapped_column(Float)
+    avg_return_20d: Mapped[float | None] = mapped_column(Float)
+    median_return: Mapped[float | None] = mapped_column(Float)
+    big_win_rate: Mapped[float | None] = mapped_column(Float)
+    big_loss_rate: Mapped[float | None] = mapped_column(Float)
     avg_mfe: Mapped[float | None] = mapped_column(Float)
     avg_mae: Mapped[float | None] = mapped_column(Float)
     metrics_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
@@ -369,10 +374,66 @@ class DataSourceQuotaUsageRecord(Base, TimestampMixin):
     scope: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     job_id: Mapped[str | None] = mapped_column(String(64), index=True)
     batch_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    token_slot: Mapped[str | None] = mapped_column(String(32), index=True)
+    attempt_no: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     request_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text)
     metadata_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+
+
+class DataSourceTokenStateRecord(Base, TimestampMixin):
+    __tablename__ = "data_source_token_states"
+    __table_args__ = (
+        UniqueConstraint("source", "token_slot", name="uq_data_source_token_state_slot"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    token_slot: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="ACTIVE")
+    daily_limit: Mapped[int | None] = mapped_column(Integer)
+    daily_used: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    daily_window_date: Mapped[datetime | None] = mapped_column(Date)
+    minute_used: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    minute_window_started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_failed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    selection_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=beijing_now, nullable=False)
+
+
+class CandidateLifecycleRecord(Base, TimestampMixin):
+    __tablename__ = "candidate_lifecycles"
+    __table_args__ = (
+        UniqueConstraint("trade_date", "symbol", name="uq_candidate_lifecycle_trade_symbol"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    trade_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
+    symbol: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    asset_type: Mapped[str] = mapped_column(String(32), nullable=False, default="A_SHARE")
+    source_run_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    candidate_tier: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="OBSERVATION")
+    strategy_track: Mapped[str | None] = mapped_column(String(32), index=True)
+    funnel_layer_reached: Mapped[str | None] = mapped_column(String(16))
+    lifecycle_status: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="OBSERVING")
+    latest_phase: Mapped[str | None] = mapped_column(String(32), index=True)
+    trigger_price: Mapped[float | None] = mapped_column(Float)
+    cancel_price: Mapped[float | None] = mapped_column(Float)
+    risk_reward_ratio: Mapped[float | None] = mapped_column(Float)
+    policy_version: Mapped[str | None] = mapped_column(String(64))
+    shadow_diff_type: Mapped[str | None] = mapped_column(String(32))
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    invalidated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    expired_at: Mapped[datetime | None] = mapped_column(DateTime)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    evidence_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    phase_history_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=beijing_now, nullable=False)
 
 
 class MarketDataJobRecord(Base, TimestampMixin):
@@ -503,6 +564,10 @@ class RecommendationPerformanceRecord(Base, TimestampMixin):
     return_1d: Mapped[float | None] = mapped_column(Float)
     return_3d: Mapped[float | None] = mapped_column(Float)
     return_5d: Mapped[float | None] = mapped_column(Float)
+    return_10d: Mapped[float | None] = mapped_column(Float)
+    return_20d: Mapped[float | None] = mapped_column(Float)
+    mfe_pct: Mapped[float | None] = mapped_column(Float)
+    mae_pct: Mapped[float | None] = mapped_column(Float)
     benchmark_return_1d: Mapped[float | None] = mapped_column(Float)
     benchmark_return_3d: Mapped[float | None] = mapped_column(Float)
     benchmark_return_5d: Mapped[float | None] = mapped_column(Float)

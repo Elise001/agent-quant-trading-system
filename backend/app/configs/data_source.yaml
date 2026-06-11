@@ -36,9 +36,10 @@ sources:
     enabled: true
     category: paid_http
     role: batch_daily_moneyflow_and_session_enrichment
-    token_envs: ["MAIRUI_LICENSE", "MAIRUI_LICENSE_2", "MAIRUI_LICENSE_3"]
-    token_policy: sequential_failover
+    token_envs: ["MAIRUI_LICENSE", "MAIRUI_LICENSE_2", "MAIRUI_LICENSE_3", "MAIRUI_LICENSE_4"]
+    token_policy: quota_aware_round_robin
     daily_limit_per_token: 50
+    daily_limit_total: 200
     domains: ["daily_kline", "technical_indicators", "moneyflow"]
 
   tickflow:
@@ -46,8 +47,9 @@ sources:
     category: token_sdk
     role: realtime_quote_and_primary_daily_history
     base_url: "https://api.tickflow.org"
-    token_envs: ["TICKFLOW_TOKEN", "TICKFLOW_TOKEN_2"]
-    token_policy: sequential_failover
+    token_envs: ["TICKFLOW_TOKEN", "TICKFLOW_TOKEN_2", "TICKFLOW_TOKEN_3"]
+    token_policy: quota_aware_round_robin
+    shared_limit_per_minute: 30
     domains: ["realtime_quote", "daily_kline"]
     limitations: ["configured_plan_does_not_support_minute_kline"]
 

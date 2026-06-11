@@ -20,6 +20,7 @@ from app.db.models import (
     TradingSessionRunRecord,
 )
 from app.schemas.common import new_run_id
+from app.services.candidate_lifecycle_service import CandidateLifecycleService
 from app.services.data_fetcher.batch_realtime import MairuiBatchFetcher
 from app.services.data_fetcher.quota_usage import DataSourceQuotaUsageService
 from app.services.data_fetcher.tickflow_realtime import TickFlowRealtimeFetcher
@@ -61,9 +62,9 @@ PHASE_OUTPUT_LABELS = {
     "POST_MARKET": "盘后复盘和学习样本状态",
 }
 REALTIME_PHASES = {"CALL_AUCTION", "MIDDAY", "CLOSING"}
-LEADER_LIMIT = 6
-REALTIME_SYMBOL_LIMIT = 5
-CALL_AUCTION_UNIVERSE_LIMIT = 30
+LEADER_LIMIT = 20
+REALTIME_SYMBOL_LIMIT = 20
+CALL_AUCTION_UNIVERSE_LIMIT = 60
 CALL_AUCTION_RECOMMENDATION_LIMIT = 5
 
 
@@ -87,6 +88,7 @@ class TradingSessionService:
         )
         self.sector_fund_flow_aliases = load_sector_fund_flow_aliases()
         self.wyckoff_funnel_service = WyckoffFunnelService(db)
+        self.candidate_lifecycle_service = CandidateLifecycleService(db)
 
     def run_phase(self, phase: str, trade_date: date | None = None) -> dict[str, Any]:
         normalized_phase = phase.upper()
@@ -122,6 +124,16 @@ class TradingSessionService:
                 snapshot,
                 self._run_output(normalized_phase, target_date, snapshot),
             )
+            lifecycle_rows = output.get("actual_recommendations") or output.get("hot_stocks") or []
+            lifecycle_count = self.candidate_lifecycle_service.record_phase(
+                trade_date=target_date,
+                phase=normalized_phase,
+                rows=[row for row in lifecycle_rows if isinstance(row, dict)],
+                source_run_id=run_id,
+            )
+            if normalized_phase == "POST_MARKET":
+                lifecycle_count = self.candidate_lifecycle_service.review_all(target_date)
+            output.setdefault("child_runs", {})["candidate_lifecycle_count"] = lifecycle_count
             tracked_count = self._track_actual_recommendations(run_id, normalized_phase, target_date, output)
             if tracked_count:
                 output.setdefault("child_runs", {})
@@ -328,10 +340,11 @@ class TradingSessionService:
             )
         symbols = [str(item["symbol"]) for item in universe if item.get("symbol")]
         try:
-            payload = self.realtime_fetcher.fetch_quotes(symbols, trade_date=trade_date)
+            snapshots = [self.realtime_fetcher.fetch_quotes(symbols, trade_date=trade_date) for _ in range(3)]
+            payload = snapshots[-1]
         except Exception as exc:
             return self._unavailable_output(phase, snapshot, reason=f"TickFlow 实时行情不可用：{exc}")
-        request_count = int(payload.get("request_count") or 0)
+        request_count = sum(int(item.get("request_count") or 0) for item in snapshots)
         self.quota_service.record(
             source=TickFlowRealtimeFetcher.source_name,
             endpoint=TickFlowRealtimeFetcher.endpoint,
@@ -397,6 +410,7 @@ class TradingSessionService:
                 "basis_trade_date": basis_date.isoformat(),
             },
             "realtime_snapshot": {"items": realtime_items},
+            "realtime_snapshots": snapshots,
             "risk_warnings": self._realtime_warnings(status, moneyflow_summary),
             "next_actions": [],
             "unavailable_reason": None if recommendations else "集合竞价未形成有效推荐。",
@@ -410,10 +424,11 @@ class TradingSessionService:
             )
         symbols = [item["symbol"] for item in leaders[:REALTIME_SYMBOL_LIMIT]]
         try:
-            payload = self.realtime_fetcher.fetch_quotes(symbols, trade_date=trade_date)
+            snapshots = [self.realtime_fetcher.fetch_quotes(symbols, trade_date=trade_date) for _ in range(2)]
+            payload = snapshots[-1]
         except Exception as exc:
             return self._unavailable_output(phase, snapshot, reason=f"TickFlow 实时行情不可用：{exc}")
-        request_count = int(payload.get("request_count") or 0)
+        request_count = sum(int(item.get("request_count") or 0) for item in snapshots)
         self.quota_service.record(
             source=TickFlowRealtimeFetcher.source_name,
             endpoint=TickFlowRealtimeFetcher.endpoint,
@@ -460,6 +475,7 @@ class TradingSessionService:
             "hot_stocks": [],
             "actual_recommendations": recommendations,
             "realtime_snapshot": {"items": quotes},
+            "realtime_snapshots": snapshots,
             "risk_warnings": self._realtime_warnings(status, moneyflow_summary),
             "next_actions": self._next_actions(phase),
         }

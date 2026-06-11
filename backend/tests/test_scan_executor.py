@@ -10,6 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from app.core.enums import AssetType, BatchStatus, ScanType, Timeframe
 from app.db.models import (
     Base,
+    CandidateLifecycleRecord,
     DataSourceQuotaUsageRecord,
     LeaderCandidateRecord,
     MarketDailyQuoteRecord,
@@ -44,6 +45,7 @@ def _db_session():
             DataSourceQuotaUsageRecord.__table__,
             WyckoffFunnelRunRecord.__table__,
             WyckoffSignalEventRecord.__table__,
+            CandidateLifecycleRecord.__table__,
         ],
     )
     return sessionmaker(bind=engine)()
@@ -140,21 +142,21 @@ def test_leader_scan_uses_hot_sector_and_enrichment_budgets():
 
     assert result["status"] == BatchStatus.SUCCESS.value
     job = db.scalar(select(ScanJobRecord).where(ScanJobRecord.scan_id == response["scan_id"]))
-    assert job.total_items == 15
-    assert job.scope_json["leader_scan"]["hot_sector_limit"] == 3
-    assert job.scope_json["leader_scan"]["candidates_per_sector"] == 5
-    assert len(quote.calls) == 6
+    assert job.total_items == 35
+    assert job.scope_json["leader_scan"]["hot_sector_limit"] == 6
+    assert job.scope_json["leader_scan"]["candidates_per_sector"] == 10
+    assert len(quote.calls) == 20
     assert len(snapshot.calls) == 0
-    assert len(mydata.calls) == 6
+    assert len(mydata.calls) == 30
 
     items = db.scalars(select(ScanJobItemRecord).where(ScanJobItemRecord.scan_id == response["scan_id"])).all()
     leaders = db.scalars(
         select(LeaderCandidateRecord).where(LeaderCandidateRecord.scan_id == response["scan_id"])
     ).all()
-    assert len(items) == 15
-    assert len(leaders) == 8
-    assert {item.context_json["sector_rank"] for item in items} == {1, 2, 3}
-    assert max(item.context_json["sector_candidate_rank"] for item in items) == 5
+    assert len(items) == 35
+    assert len(leaders) == 20
+    assert {item.context_json["sector_rank"] for item in items} == {1, 2, 3, 4, 5}
+    assert max(item.context_json["sector_candidate_rank"] for item in items) == 7
     assert leaders[0].reason_json["moneyflow"]["main_net_inflow"] == 1000000.0
     assert leaders[0].reason_json["moneyflow"]["source"] == "MAIRUI_MYDATA"
     assert "feature_window" in leaders[0].reason_json

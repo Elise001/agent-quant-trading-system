@@ -15,6 +15,7 @@ from app.services.data_fetcher.mootdx_daily import MootdxDailyFetcher
 from app.services.data_fetcher.public_http_client import PublicHttpClient
 from app.services.data_fetcher.quota import DataSourceQuotaExceeded
 from app.services.data_fetcher.quota_usage import DataSourceQuotaUsageService
+from app.services.data_fetcher.token_scheduler import DataSourceTokenScheduler, TokenSlot
 
 
 class MairuiBatchFetcher(MarketDataFetcher):
@@ -25,22 +26,34 @@ class MairuiBatchFetcher(MarketDataFetcher):
         *,
         daily_fetcher: MairuiDailyFetcher | None = None,
         moneyflow_enricher: MairuiMoneyflowEnricher | None = None,
+        scheduler: DataSourceTokenScheduler | None = None,
     ):
         self.daily_fetcher = daily_fetcher
         self.moneyflow_enricher = moneyflow_enricher
         self.clients = MairuiMyDataClient.configured_clients()
+        self.scheduler = scheduler or DataSourceTokenScheduler(
+            self.source_name,
+            [TokenSlot(client.token_slot, client.license_key) for client in self.clients],
+            daily_limit_per_token=50,
+        )
 
     def fetch_daily(self, symbol: str, asset_type: AssetType, trade_date: date | None = None) -> dict[str, Any]:
         if self.daily_fetcher is not None:
             return self._fetch_with_pair(self.daily_fetcher, self.moneyflow_enricher, symbol, asset_type, trade_date)
 
         errors: list[str] = []
-        for client in self.clients:
+        clients_by_slot = {client.token_slot: client for client in self.clients}
+        for _attempt_no in range(1, len(self.clients) + 1):
+            lease = self.scheduler.acquire(request_count=2)
+            client = clients_by_slot[lease.slot]
             daily_fetcher = MairuiDailyFetcher(client)
             moneyflow_enricher = MairuiMoneyflowEnricher(client)
             try:
-                return self._fetch_with_pair(daily_fetcher, moneyflow_enricher, symbol, asset_type, trade_date)
+                payload = self._fetch_with_pair(daily_fetcher, moneyflow_enricher, symbol, asset_type, trade_date)
+                self.scheduler.report_success(lease)
+                return payload
             except Exception as exc:
+                self.scheduler.report_failure(lease, exc)
                 errors.append(f"{client.token_slot}: {exc}")
         if not self.clients:
             raise RuntimeError("MAIRUI_LICENSE is not configured")

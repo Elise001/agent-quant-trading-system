@@ -129,6 +129,11 @@ class WyckoffDashboardService:
             "avg_return_1d": row.avg_return_1d,
             "avg_return_3d": row.avg_return_3d,
             "avg_return_5d": row.avg_return_5d,
+            "avg_return_10d": row.avg_return_10d,
+            "avg_return_20d": row.avg_return_20d,
+            "median_return": row.median_return,
+            "big_win_rate": row.big_win_rate,
+            "big_loss_rate": row.big_loss_rate,
             "avg_mfe": row.avg_mfe,
             "avg_mae": row.avg_mae,
         }

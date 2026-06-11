@@ -11,14 +11,16 @@ from app.db.models import DataSourceQuotaUsageRecord
 from app.services.data_fetcher.quota import DataSourceQuotaExceeded
 
 DEFAULT_DAILY_LIMITS = {
-    "MAIRUI_MYDATA": 150,
-    "MAIRUI_MYDATA_MONEYFLOW": 150,
+    "MAIRUI_MYDATA": 200,
+    "MAIRUI_MYDATA_MONEYFLOW": 200,
     "MAIRUI_MYDATA:primary": 50,
     "MAIRUI_MYDATA:secondary": 50,
     "MAIRUI_MYDATA:tertiary": 50,
+    "MAIRUI_MYDATA:quaternary": 50,
     "MAIRUI_MYDATA_MONEYFLOW:primary": 50,
     "MAIRUI_MYDATA_MONEYFLOW:secondary": 50,
     "MAIRUI_MYDATA_MONEYFLOW:tertiary": 50,
+    "MAIRUI_MYDATA_MONEYFLOW:quaternary": 50,
     "MOOTDX_QUOTE": 100000,
     "TUSHARE": 8000,
     "BAOSTOCK": 100000,
@@ -72,6 +74,8 @@ class DataSourceQuotaUsageService:
         quota_date: date | None = None,
         job_id: str | None = None,
         batch_id: str | None = None,
+        token_slot: str | None = None,
+        attempt_no: int = 1,
         error_message: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
@@ -83,6 +87,8 @@ class DataSourceQuotaUsageService:
                 scope=scope,
                 job_id=job_id,
                 batch_id=batch_id,
+                token_slot=token_slot,
+                attempt_no=attempt_no,
                 request_count=request_count,
                 status=status,
                 error_message=error_message,

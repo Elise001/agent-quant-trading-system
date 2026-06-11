@@ -138,7 +138,7 @@ class BatchAnalysisService:
                     LocalMarketDataService(
                         self.db,
                         use_analysis_enrichment=True,
-                        force_remote=True,
+                        force_remote=False,
                         batch_id=batch_id,
                     )
                 )

@@ -7,7 +7,7 @@
 | 场景 | 当前顺序 |
 | --- | --- |
 | 全量行情刷新 | 本地股票池 -> Tencent 批量行情 |
-| 批量分析 | MyData -> `MOOTDX_QUOTE` -> BaoStock -> `MOOTDX` -> `TENCENT_QUOTE_SNAPSHOT` |
+| 批量分析 | 本地全市场宽表与结构漏斗 -> 最终候选 MyData -> `MOOTDX_QUOTE` -> BaoStock -> `MOOTDX` -> `TENCENT_QUOTE_SNAPSHOT` |
 | 日线结构窗口 | 本地 `market_daily_quotes` -> TickFlow -> mootdx -> BaoStock |
 | 日线回测 | TickFlow -> BaoStock -> mootdx |
 | 分钟回测 | mootdx -> Tushare |
@@ -17,8 +17,10 @@
 
 ## Token 策略
 
-- TickFlow 默认完整服务 `https://api.tickflow.org`，使用 `TICKFLOW_TOKEN`、`TICKFLOW_TOKEN_2` 顺序故障转移。
-- MyData 使用 `MAIRUI_LICENSE`、`MAIRUI_LICENSE_2`、`MAIRUI_LICENSE_3` 顺序故障转移。
+- TickFlow 默认完整服务 `https://api.tickflow.org`，使用三个 Token 等权轮询；实时与日线共享聚合 `30 次/分钟` 限额。
+- MyData 使用四个 Token 等权轮询，每个 Token `50 次/日`，聚合 `200 次/日`；同一标的日线与资金流绑定同一槽位并预留两次调用。
+- Token 调度状态写入 `data_source_token_states`，只保存槽位、额度和健康状态，不保存密钥。
+- `401/403` 禁用对应槽位，`429` 冷却到下一分钟，网络异常短暂冷却后换槽位；失败请求计入额度。
 - TickFlow Free 地址和独立 Free Provider 已删除。
 
 ## 历史窗口

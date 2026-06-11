@@ -4,10 +4,12 @@ from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.schemas.universe import (
     CategorySummaryResponse,
+    DataSourceHealthResponse,
     SectorThemeSymbolItem,
     SymbolUniverseResponse,
 )
 from app.services.universe.sector_theme_service import SectorThemeService
+from app.services.universe.source_health_service import SourceHealthService
 from app.services.universe.symbol_universe_service import SymbolUniverseService
 
 router = APIRouter(tags=["universe"])
@@ -27,6 +29,11 @@ def list_sectors(db: Session = DB_SESSION) -> dict:
 @router.get("/api/themes", response_model=CategorySummaryResponse)
 def list_themes(db: Session = DB_SESSION) -> dict:
     return SectorThemeService(db).list_themes()
+
+
+@router.get("/api/data-sources/health", response_model=DataSourceHealthResponse)
+def list_data_source_health(db: Session = DB_SESSION) -> dict:
+    return SourceHealthService(db).list_health()
 
 
 @router.get("/api/sectors/{sector}/symbols", response_model=dict[str, list[SectorThemeSymbolItem]])

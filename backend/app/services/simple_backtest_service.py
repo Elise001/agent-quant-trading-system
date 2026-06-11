@@ -13,7 +13,8 @@ from app.core.network import disable_process_proxy_settings
 from app.core.time import beijing_today
 from app.schemas.backtest import SimpleBacktestRequest, SimpleBacktestResponse
 from app.services.data_fetcher.quota import DataSourceQuotaExceeded, tushare_quota_limiter
-from app.services.data_fetcher.tickflow_realtime import configured_tickflow_tokens
+from app.services.data_fetcher.tickflow_realtime import configured_tickflow_tokens, tickflow_token_scheduler
+from app.services.data_fetcher.token_scheduler import DataSourceTokenScheduler
 
 DEFAULT_FEE_RATE_BPS = 12.0
 DEFAULT_SLIPPAGE_BPS = 8.0
@@ -62,8 +63,9 @@ class BacktestHistoryProvider(Protocol):
 class TickFlowBacktestHistoryProvider:
     source_name = "TICKFLOW"
 
-    def __init__(self, *, max_bars: int = 800):
+    def __init__(self, *, max_bars: int = 800, scheduler: DataSourceTokenScheduler | None = None):
         self.max_bars = max_bars
+        self.scheduler = scheduler
 
     def fetch(
         self,
@@ -82,10 +84,12 @@ class TickFlowBacktestHistoryProvider:
         except ImportError as exc:
             raise BacktestHistoryError("tickflow dependency is not installed", request_count=0) from exc
 
+        scheduler = self.scheduler or tickflow_token_scheduler()
         errors: list[str] = []
         request_count = 0
-        for slot, api_key in tokens:
-            client = tickflow.TickFlow(api_key=api_key, base_url=get_settings().tickflow_base_url)
+        for _attempt_no in range(1, len(tokens) + 1):
+            lease = scheduler.acquire()
+            client = tickflow.TickFlow(api_key=lease.token, base_url=get_settings().tickflow_base_url)
             try:
                 request_count += 1
                 payload = client.klines.get(
@@ -94,14 +98,16 @@ class TickFlowBacktestHistoryProvider:
                     count=self.max_bars,
                 )
                 bars = self._bars(payload, start_date=start_date, end_date=end_date)
+                scheduler.report_success(lease)
                 return BacktestHistoryResult(
                     source=self.source_name,
                     bars=bars,
                     request_count=request_count,
-                    notes=[f"数据源: TICKFLOW daily, token_slot={slot}, rows={len(bars)}"],
+                    notes=[f"数据源: TICKFLOW daily, token_slot={lease.slot}, rows={len(bars)}"],
                 )
             except Exception as exc:
-                errors.append(f"{slot}: {exc}")
+                scheduler.report_failure(lease, exc)
+                errors.append(f"{lease.slot}: {exc}")
             finally:
                 close = getattr(client, "close", None)
                 if callable(close):

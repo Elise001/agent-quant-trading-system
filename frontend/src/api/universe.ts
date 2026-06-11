@@ -1,6 +1,7 @@
 import { http } from './http';
 import type {
   CategorySummaryResponse,
+  DataSourceHealthResponse,
   SectorThemeSymbolsResponse,
   UniverseSymbolsResponse
 } from '../types/contracts';
@@ -9,6 +10,11 @@ export async function getUniverseSymbols(limit = 500) {
   const { data } = await http.get<UniverseSymbolsResponse>('/api/universe/symbols', {
     params: { limit }
   });
+  return data;
+}
+
+export async function getDataSourceHealth() {
+  const { data } = await http.get<DataSourceHealthResponse>('/api/data-sources/health');
   return data;
 }
 

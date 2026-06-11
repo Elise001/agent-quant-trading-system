@@ -1,5 +1,28 @@
 # 变更记录
 
+## 2026-06-11 盘前候选生命周期幂等写入
+
+- 修复 `/api/trading-session/PRE_MARKET/run` 在同一交易日同一股票重复进入候选生命周期时触发 `uq_candidate_lifecycle_trade_symbol` 唯一约束冲突的问题。
+- `CandidateLifecycleService.record_phase` 改为先按本批次 symbol 去重并预加载同日已有生命周期记录，再执行更新或插入；重复运行会更新阶段、证据、价格和历史，不再插入重复行。
+- 本次无数据库 model、迁移或运行库 schema 修改，继续保留 `candidate_lifecycles(trade_date, symbol)` 唯一约束。
+- 新增回归测试覆盖生产 `autoflush=False` 下同批重复 symbol 与同日后续阶段更新。
+
+## 2026-06-11 荐股闭环与多 Token 真轮询
+
+- MyData 从三个 Token 顺序故障切换改为四 Token 等权轮询；每槽位 50 次/日、聚合 200 次/日，同一标的日线与资金流固定在同一槽位并一次预留两次请求。
+- TickFlow 从两个 Token 顺序故障切换改为三个 Token 等权轮询；三个 Token 共享 30 次/分钟总额度，实时行情和日线 K 线使用同一数据库限流窗口。
+- 新增数据库驱动的 `DataSourceTokenScheduler`：跨 API/Celery 进程使用行锁选择槽位，失败请求计入额度；401/403 禁用、429 冷却至下一分钟、网络错误短暂冷却。
+- 新增 `data_source_token_states`，并为 `data_source_quota_usage` 增加 `token_slot`、`attempt_no`；任何表和日志均不保存密钥。
+- 新增 `candidate_lifecycles`，统一保存候选层级、策略轨道、漏斗层级、阶段状态、触发/取消价格、风险收益比、策略版本和阶段历史。
+- 盘前候选上限调整为 60 支观察池、20 支阶段池、5 支最终推荐；MyData 仅增强前 30 支候选，不参与全市场初筛。
+- 集合竞价保存三轮 TickFlow 快照，午间和收盘各保存两轮；候选状态统一流转为 `OBSERVING / CONFIRMED / INVALIDATED / EXPIRED / REVIEWED`，盘后只归因、不重新荐股。
+- 批量分析改为优先使用本地宽表，不再对每个输入标的强制远程抓取；日线回测与实时行情均接入统一 TickFlow 调度器。
+- 推荐绩效新增 10/20 日收益、MFE、MAE；信号健康度新增 10/20 日均值、中位收益、大涨率和大亏率，并修复原 3/5 日超额收益索引错位。
+- 新增 `/api/data-sources/health`，前端结构交易台增加 TickFlow/MyData 额度状态和 20 日收益、大涨率展示，长证据继续使用紧凑表格与按需查看。
+- Alembic 迁移 `6d8e1f3a9b20` 已应用，运行库表、字段、索引与 ORM 核验一致；股票池仍为 3018 条，日行情仍为 3962 条，迁移未丢失业务数据。
+- 新增 Token 各执行一次轻量真实验证：MyData 返回有效日线，TickFlow 返回有效实时行情；未调用 Tushare 等其他付费源。
+- 验证：后端全量回归 `255 passed`；前端 `vue-tsc + vite build` 通过；Token 容量测试验证 MyData 4×50 次/日与 TickFlow 聚合 30 次/分钟边界。
+
 ## 2026-06-11 无效占位与死代码清理
 
 - 删除全量刷新任务中固定为 `None` 且无人读取的 `wide_table_fetch`、`universe_sync` 字段。
@@ -30,6 +53,8 @@
 - 修复 Vite dev server 代理目标使用 `localhost` 时可能转发失败的问题，统一代理到 `127.0.0.1:8000`。
 - 修复本地启动脚本使用裸 `python` 导致命中 WindowsApps 占位符、后端未启动而前端代理全量 `ECONNREFUSED 127.0.0.1:8000` 的问题，脚本改为优先使用 `py -3.11 -m` 启动后端和 Celery。
 - 将 Python Redis 客户端约束为 `redis>=5,<6`，匹配本地 Redis 5.0，避免 redis-py 8 默认发送 Redis 6+ 的 `HELLO 3` 导致 Celery worker 无法连接。
+- 新增 `backend/scripts/repair_local_schema.py`、`backend/scripts/upgrade_local_database.py` 和根目录 `upgrade_local_database.bat`，用于幂等补齐运行库 schema、清理 `alembic_version` 只保留 `6d8e1f3a9b20`，并在双设备同步时执行 Alembic upgrade、repair、schema check、`alembic check`。
+- 双设备同步方式：设备 B 拉取代码后执行 `upgrade_local_database.bat`；该脚本只同步数据库结构，业务数据如需迁移应使用 `pg_dump/pg_restore`，不要复制 PostgreSQL data directory。
 - 验证：Alembic `current` 等于 `heads`，运行库 schema 校验通过，`alembic check` 通过，后端全量回归 `254 passed`。
 
 ## 2026-06-11 交易决策系统收敛

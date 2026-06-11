@@ -643,7 +643,7 @@ export interface DataSourceHealthItem {
   latency_ms?: number | null;
   error_message?: string | null;
   error_message_label?: string | null;
-  quota_state?: Record<string, unknown> | null;
+  quota_state?: DataSourceQuotaState | null;
   field_coverage?: Record<string, unknown> | null;
   updated_at?: string | null;
 }
@@ -1227,8 +1227,37 @@ export interface WyckoffHealthItem {
   avg_return_1d?: number | null;
   avg_return_3d?: number | null;
   avg_return_5d?: number | null;
+  avg_return_10d?: number | null;
+  avg_return_20d?: number | null;
+  median_return?: number | null;
+  big_win_rate?: number | null;
+  big_loss_rate?: number | null;
   avg_mfe?: number | null;
   avg_mae?: number | null;
+}
+
+export interface DataSourceTokenState {
+  token_slot: string;
+  status: string;
+  daily_limit?: number | null;
+  daily_used: number;
+  minute_used: number;
+  cooldown_until?: string | null;
+  consecutive_failures: number;
+}
+
+export interface DataSourceQuotaState {
+  daily_limit?: number | null;
+  daily_used?: number;
+  daily_remaining?: number | null;
+  minute_limit?: number | null;
+  minute_used?: number;
+  tokens?: DataSourceTokenState[];
+  [key: string]: unknown;
+}
+
+export interface DataSourceHealthResponse {
+  items: DataSourceHealthItem[];
 }
 
 export interface WyckoffDashboard {

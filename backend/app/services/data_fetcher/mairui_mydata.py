@@ -40,6 +40,7 @@ class MairuiMyDataClient:
             ("primary", settings.mairui_license),
             ("secondary", settings.mairui_license_2),
             ("tertiary", settings.mairui_license_3),
+            ("quaternary", settings.mairui_license_4),
         ]
         return [
             cls(license_key=license_key, token_slot=slot, timeout=timeout)

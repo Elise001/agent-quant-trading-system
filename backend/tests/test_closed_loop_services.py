@@ -14,6 +14,7 @@ from app.db.models import (
     AgentResultRecord,
     Base,
     CandidateRuleChangeRecord,
+    CandidateLifecycleRecord,
     DataSourceQuotaUsageRecord,
     DecisionRecord,
     EventAgentArtifactRecord,
@@ -61,6 +62,7 @@ from app.schemas.market_packet import (
 )
 from app.schemas.rule_result import RuleHit, RuleResult
 from app.services.agents.router import AgentRouter
+from app.services.candidate_lifecycle_service import CandidateLifecycleService
 from app.services.decision_service import DecisionService
 from app.services.event_crawlers.base import CrawlerBlockedError, clean_html_text
 from app.services.event_crawlers.default import (
@@ -126,6 +128,7 @@ def _db_session():
             WyckoffSignalEventRecord.__table__,
             WyckoffSignalHealthDailyRecord.__table__,
             WyckoffSignalPolicyShadowRunRecord.__table__,
+            CandidateLifecycleRecord.__table__,
         ],
     )
     return sessionmaker(bind=engine)()
@@ -570,8 +573,8 @@ def test_trading_session_realtime_phase_uses_tickflow_only():
     ).run_phase("CALL_AUCTION", date(2026, 5, 29))
 
     assert payload["status"] == "SUCCESS"
-    assert fetcher.calls == [(["000001"], date(2026, 5, 29))]
-    assert payload["output_summary"]["data_sources"]["tickflow"]["request_count"] == 1
+    assert fetcher.calls == [(["000001"], date(2026, 5, 29))] * 3
+    assert payload["output_summary"]["data_sources"]["tickflow"]["request_count"] == 3
     assert payload["output_summary"]["closure"]["produced_outputs"]["realtime_quote_count"] == 1
     assert payload["output_summary"]["module_links"]["symbols"][0]["path"] == "/symbols/000001"
     realtime = payload["output_summary"]["realtime_snapshot"]["items"][0]
@@ -625,6 +628,53 @@ def test_trading_session_recommendations_dedupe_by_session_phase_symbol():
     records = db.query(RecommendationPerformanceRecord).all()
     assert len(records) == 1
     assert records[0].source_run_id == "session-1:MIDDAY"
+
+
+def test_candidate_lifecycle_record_phase_is_idempotent_for_same_day_symbol_batch():
+    db = _db_session()
+    db.autoflush = False
+    service = CandidateLifecycleService(db)
+    trade_date = date(2026, 6, 11)
+
+    first_count = service.record_phase(
+        trade_date=trade_date,
+        phase="PRE_MARKET",
+        source_run_id="run-1",
+        rows=[
+            {"symbol": "600522", "latest_price": 54.48, "rank_score": 100},
+            {"symbol": "600522", "latest_price": 54.5, "rank_score": 99},
+            {"symbol": "002185", "latest_price": 17.64, "rank_score": 83.68},
+        ],
+    )
+    db.commit()
+
+    second_count = service.record_phase(
+        trade_date=trade_date,
+        phase="CALL_AUCTION",
+        source_run_id="run-2",
+        rows=[
+            {
+                "symbol": "600522",
+                "latest_price": 55.0,
+                "decision": "CONDITIONAL_BUY",
+                "buy_point": {"trigger_price": 55.2, "stop_loss": 53.0},
+            },
+        ],
+    )
+    db.commit()
+
+    records = db.scalars(select(CandidateLifecycleRecord).order_by(CandidateLifecycleRecord.symbol)).all()
+    lifecycle = {record.symbol: record for record in records}
+
+    assert first_count == 2
+    assert second_count == 1
+    assert len(records) == 2
+    assert lifecycle["600522"].latest_phase == "CALL_AUCTION"
+    assert lifecycle["600522"].lifecycle_status == "CONFIRMED"
+    assert lifecycle["600522"].source_run_id == "run-2"
+    assert lifecycle["600522"].trigger_price == 55.2
+    assert len(lifecycle["600522"].phase_history_json) == 2
+    assert {item["phase"] for item in lifecycle["600522"].phase_history_json} == {"PRE_MARKET", "CALL_AUCTION"}
 
 
 def test_recommendation_performance_defaults_source_module_for_legacy_writes():
@@ -711,7 +761,8 @@ def test_trading_session_call_auction_uses_previous_close_universe_of_30():
     assert payload["output_summary"]["selection_universe"]["size"] == 30
     assert len(fetcher.calls[0][0]) == 30
     assert fetcher.calls[0][1] == date(2026, 5, 29)
-    assert payload["output_summary"]["data_sources"]["tickflow"]["request_count"] == 6
+    assert payload["output_summary"]["data_sources"]["tickflow"]["request_count"] == 18
+    assert len(payload["output_summary"]["realtime_snapshots"]) == 3
     assert len(payload["output_summary"]["realtime_snapshot"]["items"]) == 30
     assert len(payload["output_summary"]["actual_recommendations"]) == 5
     assert payload["output_summary"]["actual_recommendations"][0]["moneyflow_trade_date"] == "2026-05-29"
@@ -769,11 +820,11 @@ def test_trading_session_realtime_phase_does_not_reuse_intraday_run():
     second = service.run_phase("CALL_AUCTION", date(2026, 5, 29))
 
     assert first["run_id"] != second["run_id"]
-    assert fetcher.calls == 2
+    assert fetcher.calls == 6
     assert db.query(TradingSessionRunRecord).filter(TradingSessionRunRecord.session_phase == "CALL_AUCTION").count() == 2
     latest = service.latest("CALL_AUCTION", date(2026, 5, 29))["items"][0]
     assert latest["run_id"] == second["run_id"]
-    assert latest["output_summary"]["realtime_snapshot"]["items"][0]["latest_price"] == 12
+    assert latest["output_summary"]["realtime_snapshot"]["items"][0]["latest_price"] == 16
 
 
 def test_trading_session_call_auction_recommendation_enriches_moneyflow_when_quote_missing():

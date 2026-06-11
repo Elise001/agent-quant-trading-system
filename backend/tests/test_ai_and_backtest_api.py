@@ -223,7 +223,28 @@ def test_tickflow_daily_provider_uses_full_service_and_second_token(monkeypatch)
         lambda: SimpleNamespace(tickflow_base_url="https://api.tickflow.org"),
     )
 
-    result = TickFlowBacktestHistoryProvider().fetch(
+    class FakeLease:
+        def __init__(self, slot, token):
+            self.slot = slot
+            self.token = token
+
+    class FakeScheduler:
+        def __init__(self):
+            self.index = 0
+
+        def acquire(self):
+            values = [("primary", "token-1"), ("secondary", "token-2")]
+            slot, token = values[self.index]
+            self.index += 1
+            return FakeLease(slot, token)
+
+        def report_success(self, lease):
+            pass
+
+        def report_failure(self, lease, error):
+            pass
+
+    result = TickFlowBacktestHistoryProvider(scheduler=FakeScheduler()).fetch(
         _request(ma_window=5),
         start_date=date(2026, 1, 1),
         end_date=date(2026, 1, 2),

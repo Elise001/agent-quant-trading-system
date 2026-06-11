@@ -420,14 +420,14 @@ class LearningLoopService:
                     MarketDailyQuoteRecord.trade_date >= record.trade_date,
                 )
                 .order_by(MarketDailyQuoteRecord.trade_date.asc())
-                .limit(6)
+                .limit(21)
             ).all()
             if len(quotes) < 2 or quotes[0].latest_price in (None, 0):
                 waiting += 1
                 record.metrics_json = {
                     **(record.metrics_json or {}),
                     "status": "MISSING_FUTURE_QUOTES",
-                    "message": "未来行情不足，暂不能计算 1/3/5 日表现。",
+                    "message": "未来行情不足，暂不能计算 1/3/5/10/20 日表现。",
                 }
                 continue
             base = float(quotes[0].latest_price)
@@ -438,13 +438,23 @@ class LearningLoopService:
             record.return_1d = returns[0] if len(returns) >= 1 else None
             record.return_3d = returns[2] if len(returns) >= 3 else None
             record.return_5d = returns[4] if len(returns) >= 5 else None
+            record.return_10d = returns[9] if len(returns) >= 10 else None
+            record.return_20d = returns[19] if len(returns) >= 20 else None
             valid_returns = [item for item in returns if item is not None]
             record.max_drawdown = min(valid_returns) if valid_returns else None
+            record.mfe_pct = max(valid_returns) if valid_returns else None
+            record.mae_pct = min(valid_returns) if valid_returns else None
             benchmark = self._benchmark_returns(record.trade_date, quotes)
+            horizon_returns = {
+                "1d": record.return_1d,
+                "3d": record.return_3d,
+                "5d": record.return_5d,
+                "10d": record.return_10d,
+                "20d": record.return_20d,
+            }
             excess = {
-                horizon: None if returns[index] is None else returns[index] - benchmark.get(horizon, 0.0)
-                for index, horizon in enumerate(("1d", "3d", "5d"))
-                if index < len(returns)
+                horizon: None if value is None else value - benchmark.get(horizon, 0.0)
+                for horizon, value in horizon_returns.items()
             }
             adjusted = {
                 horizon: None if value is None else value - DEFAULT_REVIEW_COST_RATE
@@ -475,6 +485,9 @@ class LearningLoopService:
                 "adjusted_excess_returns": adjusted,
                 "cost_rate": DEFAULT_REVIEW_COST_RATE,
                 "hit_policy": "adjusted_excess_return_positive",
+                "returns": horizon_returns,
+                "mfe_pct": record.mfe_pct,
+                "mae_pct": record.mae_pct,
             }
             updated += 1
         return {
@@ -877,7 +890,7 @@ class LearningLoopService:
         quotes: list[MarketDailyQuoteRecord],
     ) -> dict[str, float]:
         benchmarks: dict[str, float] = {}
-        for offset, horizon in ((1, "1d"), (3, "3d"), (5, "5d")):
+        for offset, horizon in ((1, "1d"), (3, "3d"), (5, "5d"), (10, "10d"), (20, "20d")):
             target = quotes[offset] if len(quotes) > offset else None
             if target is None:
                 continue

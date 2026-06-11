@@ -6,6 +6,7 @@ from typing import Any
 
 from app.core.config import get_settings
 from app.core.enums import AssetType
+from app.services.data_fetcher.token_scheduler import DataSourceTokenScheduler, TokenSlot
 
 
 class TickFlowRealtimeFetcher:
@@ -13,8 +14,9 @@ class TickFlowRealtimeFetcher:
     endpoint = "realtime_quotes"
     max_symbols_per_request = 5
 
-    def __init__(self, client_factory: Any | None = None):
+    def __init__(self, client_factory: Any | None = None, scheduler: DataSourceTokenScheduler | None = None):
         self.client_factory = client_factory
+        self.scheduler = scheduler or tickflow_token_scheduler()
 
     def fetch_quotes(self, symbols: list[str], *, trade_date: date | None = None) -> dict[str, Any]:
         if not symbols:
@@ -26,31 +28,40 @@ class TickFlowRealtimeFetcher:
         ]
         items: list[dict[str, Any]] = []
         raw_batches: list[dict[str, Any]] = []
-        token_slots = self._token_slots()
         for batch in batches:
             tickflow_symbols = [self._tickflow_symbol(symbol) for symbol in batch]
             attempts: list[dict[str, Any]] = []
             last_error: Exception | None = None
-            for slot, api_key in token_slots:
-                client = self._client(api_key)
+            for attempt_no in range(1, len(configured_tickflow_tokens()) + 1):
+                lease = self.scheduler.acquire()
+                client = self._client(lease.token)
                 try:
                     rows = client.quotes.get(symbols=tickflow_symbols)
                     normalized = [self._normalize_quote(row, requested_date=trade_date) for row in rows]
                     items.extend(normalized)
-                    attempts.append({"token_slot": slot, "status": "SUCCESS"})
+                    self.scheduler.report_success(lease)
+                    attempts.append({"token_slot": lease.slot, "attempt_no": attempt_no, "status": "SUCCESS"})
                     raw_batches.append(
                         {
                             "symbols": tickflow_symbols,
                             "count": len(rows),
                             "rows": rows,
-                            "tickflow_token_slot": slot,
+                            "tickflow_token_slot": lease.slot,
                             "token_attempts": attempts,
                         }
                     )
                     break
                 except Exception as exc:
                     last_error = exc
-                    attempts.append({"token_slot": slot, "status": "FAILED", "error": str(exc)[:180]})
+                    self.scheduler.report_failure(lease, exc)
+                    attempts.append(
+                        {
+                            "token_slot": lease.slot,
+                            "attempt_no": attempt_no,
+                            "status": "FAILED",
+                            "error": str(exc)[:180],
+                        }
+                    )
                 finally:
                     close = getattr(client, "close", None)
                     if callable(close):
@@ -61,7 +72,7 @@ class TickFlowRealtimeFetcher:
             "source": self.source_name,
             "endpoint": self.endpoint,
             "items": items,
-            "request_count": len(batches),
+            "request_count": sum(len(batch.get("token_attempts") or []) for batch in raw_batches),
             "raw_data": {"batches": raw_batches},
         }
 
@@ -141,5 +152,14 @@ def configured_tickflow_tokens() -> list[tuple[str, str]]:
     tokens = [
         ("primary", settings.tickflow_token or os.getenv("TICKFLOW_TOKEN", "")),
         ("secondary", settings.tickflow_token_2 or os.getenv("TICKFLOW_TOKEN_2", "")),
+        ("tertiary", settings.tickflow_token_3 or os.getenv("TICKFLOW_TOKEN_3", "")),
     ]
     return [(slot, token.strip()) for slot, token in tokens if token.strip()]
+
+
+def tickflow_token_scheduler() -> DataSourceTokenScheduler:
+    return DataSourceTokenScheduler(
+        "TICKFLOW",
+        [TokenSlot(slot, token) for slot, token in configured_tickflow_tokens()],
+        shared_minute_limit=30,
+    )
