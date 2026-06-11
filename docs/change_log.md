@@ -6,6 +6,7 @@
 - 补齐 `market_daily_quotes.moneyflow_source`、`market_daily_quotes.moneyflow_trade_date`、`recommendation_performance.hit_policy` 的 ORM 索引声明，使 SQLAlchemy model 与已执行迁移保持一致。
 - 修复交易阶段最新运行记录只按 `created_at` 排序导致同时间戳记录选择不稳定的问题，追加 `id` 倒序作为决胜排序。
 - 修复 Vite dev server 代理目标使用 `localhost` 时可能转发失败的问题，统一代理到 `127.0.0.1:8000`。
+- 修复本地启动脚本使用裸 `python` 导致命中 WindowsApps 占位符、后端未启动而前端代理全量 `ECONNREFUSED 127.0.0.1:8000` 的问题，脚本改为优先使用 `py -3.11 -m` 启动后端和 Celery。
 - 验证：Alembic `current` 等于 `heads`，运行库 schema 校验通过，`alembic check` 通过，后端全量回归 `254 passed`。
 
 ## 2026-06-11 交易决策系统收敛
