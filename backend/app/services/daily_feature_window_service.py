@@ -12,11 +12,10 @@ from app.db.models import MarketDailyQuoteRecord
 from app.schemas.backtest import SimpleBacktestRequest
 from app.services.simple_backtest_service import (
     BacktestBar,
-    BacktestHistoryError,
     BacktestHistoryProvider,
-    BacktestHistoryResult,
     BaoStockBacktestHistoryProvider,
     MootdxBacktestHistoryProvider,
+    TickFlowBacktestHistoryProvider,
 )
 
 MIN_HISTORY_BARS = 20
@@ -32,80 +31,6 @@ class DailyFeatureWindowResult:
     notes: list[str] | None = None
 
 
-class TickFlowFreeDailyKlineProvider:
-    source_name = "TICKFLOW_FREE"
-
-    def fetch(
-        self,
-        request: SimpleBacktestRequest,
-        *,
-        start_date: date,
-        end_date: date,
-    ) -> BacktestHistoryResult:
-        if request.timeframe != "1d":
-            raise BacktestHistoryError("TickFlow free provider only supports daily klines", request_count=0)
-        try:
-            import tickflow
-        except ImportError as exc:
-            raise BacktestHistoryError("tickflow dependency is not installed", request_count=0) from exc
-        client = tickflow.TickFlow.free(base_url="https://free-api.tickflow.org")
-        try:
-            rows = client.klines.get(symbol=self._symbol(request.symbol), period="1d", count=MAX_HISTORY_BARS)
-        except Exception as exc:
-            raise BacktestHistoryError(f"TickFlow free klines failed: {exc}") from exc
-        bars: list[BacktestBar] = []
-        for row in rows or []:
-            raw = row if isinstance(row, dict) else getattr(row, "__dict__", {})
-            point = self._date_value(raw.get("date") or raw.get("trade_date") or raw.get("time"))
-            close = self._number(raw.get("close") or raw.get("c"))
-            if point is None or close is None or point < start_date or point > end_date:
-                continue
-            bars.append(
-                BacktestBar(
-                    point=point,
-                    open=self._number(raw.get("open") or raw.get("o")),
-                    high=self._number(raw.get("high") or raw.get("h")),
-                    low=self._number(raw.get("low") or raw.get("l")),
-                    close=close,
-                    volume=self._number(raw.get("volume") or raw.get("vol") or raw.get("v")),
-                    amount=self._number(raw.get("amount") or raw.get("turnover")),
-                    raw_data={str(key): value for key, value in raw.items()},
-                )
-            )
-        bars.sort(key=lambda item: item.point)
-        return BacktestHistoryResult(
-            source=self.source_name,
-            bars=bars,
-            request_count=1,
-            notes=[f"数据源: TickFlow free klines, rows={len(bars)}"],
-        )
-
-    def _symbol(self, symbol: str) -> str:
-        if "." in symbol:
-            return symbol
-        suffix = "SH" if symbol.startswith(("5", "6", "9")) else "SZ"
-        return f"{symbol}.{suffix}"
-
-    def _date_value(self, value: Any) -> date | None:
-        if isinstance(value, date):
-            return value
-        if value:
-            text = str(value)
-            try:
-                return date.fromisoformat(text[:10])
-            except ValueError:
-                return None
-        return None
-
-    def _number(self, value: Any) -> float | None:
-        if value in (None, "", "-"):
-            return None
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
-
-
 class DailyFeatureWindowService:
     def __init__(
         self,
@@ -117,9 +42,9 @@ class DailyFeatureWindowService:
         self.db = db
         self.history_providers = (
             [
+                TickFlowBacktestHistoryProvider(max_bars=max_bars),
                 MootdxBacktestHistoryProvider(),
                 BaoStockBacktestHistoryProvider(),
-                TickFlowFreeDailyKlineProvider(),
             ]
             if history_providers is None
             else history_providers

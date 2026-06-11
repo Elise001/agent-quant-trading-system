@@ -200,7 +200,7 @@ def test_analysis_enrichment_refreshes_local_quote_when_technical_fields_missing
     service = LocalMarketDataService(
         db,
         fetcher=FetcherRouter(fetcher),
-        use_tushare_deep_enrichment=True,
+        use_analysis_enrichment=True,
     )
 
     payload = service.ensure_quote(symbol="000001", asset_type=AssetType.A_SHARE, trade_date=date(2026, 5, 28))
@@ -228,7 +228,7 @@ def test_analysis_enrichment_uses_primary_fetcher_for_missing_technical_fields()
     )
     db.commit()
 
-    service = LocalMarketDataService(db, fetcher=FetcherRouter(FakeFetcher()), use_tushare_deep_enrichment=True)
+    service = LocalMarketDataService(db, fetcher=FetcherRouter(FakeFetcher()), use_analysis_enrichment=True)
     payload = service.ensure_quote(symbol="603618", asset_type=AssetType.A_SHARE, trade_date=date(2026, 6, 1))
     record = db.scalar(select(MarketDailyQuoteRecord).where(MarketDailyQuoteRecord.symbol == "603618"))
 
@@ -270,7 +270,7 @@ def test_ensure_quote_deep_enrichment_updates_existing_local_quote():
         )
     )
     db.commit()
-    service = LocalMarketDataService(db, fetcher=FetcherRouter(FakeFetcher()), use_tushare_deep_enrichment=True)
+    service = LocalMarketDataService(db, fetcher=FetcherRouter(FakeFetcher()), use_analysis_enrichment=True)
 
     class FakeMoneyflowEnricher:
         def enrich(self, normalized, *, symbol, asset_type):
@@ -290,7 +290,7 @@ def test_ensure_quote_deep_enrichment_updates_existing_local_quote():
 
 def test_analysis_enrichment_prefers_public_moneyflow_before_fallback():
     db = _db_session()
-    service = LocalMarketDataService(db, fetcher=FetcherRouter(FakeFetcher()), use_tushare_deep_enrichment=True)
+    service = LocalMarketDataService(db, fetcher=FetcherRouter(FakeFetcher()), use_analysis_enrichment=True)
 
     class FakePublicMoneyflowEnricher:
         def enrich(self, normalized, *, symbol, asset_type):
@@ -318,7 +318,7 @@ def test_analysis_enrichment_prefers_public_moneyflow_before_fallback():
 def test_paid_batch_mode_uses_mairui_only_sources():
     db = _db_session()
 
-    service = LocalMarketDataService(db, use_tushare_deep_enrichment=True, batch_data_source_mode="mairui_only")
+    service = LocalMarketDataService(db, use_analysis_enrichment=True, batch_data_source_mode="mairui_only")
 
     assert isinstance(service.fetcher.fetcher, MairuiDailyFetcher)
     assert service.enrich_realtime_quotes is False
@@ -329,7 +329,7 @@ def test_paid_batch_mode_uses_mairui_only_sources():
 def test_default_batch_realtime_mode_uses_remote_chain_with_mairui():
     db = _db_session()
 
-    service = LocalMarketDataService(db, use_tushare_deep_enrichment=True, force_remote=True)
+    service = LocalMarketDataService(db, use_analysis_enrichment=True, force_remote=True)
 
     provider_names = [provider.__class__.__name__ for provider in service.fetcher.fetcher.providers]
     assert provider_names[:2] == ["MairuiBatchFetcher", "MootdxQuoteFetcher"]

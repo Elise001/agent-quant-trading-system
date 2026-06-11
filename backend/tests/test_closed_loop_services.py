@@ -1,13 +1,14 @@
 import asyncio
-import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from fastapi import HTTPException
 from sqlalchemy import create_engine, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
 
+from app.api.routes_learning import MlModelReviewRequest, publish_ml_model, review_ml_model
 from app.core.enums import AgentStatus, AssetType, DecisionType, RiskLevel, RuleStatus, Timeframe
 from app.db.models import (
     AgentResultRecord,
@@ -15,17 +16,18 @@ from app.db.models import (
     CandidateRuleChangeRecord,
     DataSourceQuotaUsageRecord,
     DecisionRecord,
-    EventSectorImpactRecord,
     EventAgentArtifactRecord,
     EventFetchJobRecord,
     EventFetchSourceItemRecord,
     EventRawEvidenceRecord,
+    EventSectorImpactRecord,
     EventSourceRecord,
     EventSymbolImpactRecord,
+    LeaderCandidateRecord,
     MarketDailyQuoteRecord,
     MarketEventRecord,
-    MlModelVersionRecord,
     MarketPacketRecord,
+    MlModelVersionRecord,
     MlSampleRecord,
     OfflineBacktestRunRecord,
     PostMarketReviewRecord,
@@ -33,12 +35,11 @@ from app.db.models import (
     ReportRecord,
     RiskArbitrationRecord,
     RuleResultRecord,
-    SectorFundFlowRecord,
-    SimulationSignalRecord,
-    LeaderCandidateRecord,
     ScanJobItemRecord,
     ScanJobRecord,
+    SectorFundFlowRecord,
     SectorThemeMappingRecord,
+    SimulationSignalRecord,
     SymbolUniverseRecord,
     TaskRunRecord,
     TradingSessionRunRecord,
@@ -59,8 +60,8 @@ from app.schemas.market_packet import (
     TechnicalSnapshot,
 )
 from app.schemas.rule_result import RuleHit, RuleResult
-from app.services.decision_service import DecisionService
 from app.services.agents.router import AgentRouter
+from app.services.decision_service import DecisionService
 from app.services.event_crawlers.base import CrawlerBlockedError, clean_html_text
 from app.services.event_crawlers.default import (
     CailiansheDeepNewsCrawler,
@@ -75,8 +76,6 @@ from app.services.event_research_service import EventResearchService
 from app.services.event_service import BaseEventProvider, EventCandidate, EventService, WebEventDiscoveryProvider
 from app.services.learning_loop_service import LearningLoopService
 from app.services.ml_model_service import MlModelTrainingService, MlSignalService
-from app.api.routes_learning import MlModelReviewRequest, publish_ml_model, review_ml_model
-from fastapi import HTTPException
 from app.services.report_service import ReportService
 from app.services.risk_arbitration import RiskArbitrationService
 from app.services.trading_session_service import TradingSessionService
@@ -1566,16 +1565,12 @@ def test_cls_deep_news_crawler_prefers_detail_body_over_title():
     assert len(calls) == 2
 
 
-def test_default_event_crawler_chain_excludes_removed_sources():
+def test_default_event_crawler_chain_uses_runtime_sources():
     names = [crawler.source_name for crawler in default_event_crawlers()]
     harvester_names = [harvester.source_name for harvester in default_event_harvesters()]
 
     assert names == ["jiuyangongshe_topics", "jin10_flash", "cls_deep_news", "cninfo_verification"]
     assert harvester_names == names
-    assert "asharehub_events" not in names
-    assert "xueqiu" not in names
-    assert "kaipanla" not in names
-    assert "wind" not in names
 
 
 def test_web_event_discovery_normalizes_industry_examples(monkeypatch):
@@ -1614,7 +1609,7 @@ def test_web_event_discovery_normalizes_industry_examples(monkeypatch):
     assert candidates[0].evidence_key
 
 
-def test_event_service_default_provider_chain_protects_paid_sources():
+def test_event_service_default_provider_chain_uses_runtime_sources():
     providers = EventService(db=_db_session())._providers()
     names = [provider.source_name for provider in providers]
     enabled = {provider.source_name: provider.enabled_by_default for provider in providers}
@@ -1625,10 +1620,6 @@ def test_event_service_default_provider_chain_protects_paid_sources():
     ]
     assert enabled["web_event_discovery"] is True
     assert enabled["cninfo"] is True
-    assert "eastmoney_public" not in names
-    assert "tushare_sector_events" not in names
-    assert "asharehub_events" not in names
-    assert "tonghuashun_hotspot" not in names
 
 
 def test_event_service_prioritizes_sector_hotspots_over_plain_stock_announcements():
@@ -1687,8 +1678,8 @@ def test_event_service_globally_prioritizes_hotspots_across_sources(monkeypatch)
             ]
 
     class HotspotProvider(BaseEventProvider):
-        source_name = "asharehub_events"
-        source_type = "THIRD_PARTY_API"
+        source_name = "web_event_discovery"
+        source_type = "PUBLIC_WEB"
         enabled_by_default = True
 
         def __init__(self, *, timeout: float = 8):
@@ -1751,50 +1742,14 @@ def test_event_service_keeps_mapped_stock_event_as_supplement_when_no_hotspot():
     assert prioritized[0].sector_impacts["半导体"] == "由个股事件映射到本地行业/题材/板块，仅作为补充证据。"
 
 
-def test_event_sources_hide_removed_sources_and_tolerate_empty_metadata():
-    db = _db_session()
-    db.add(
-        EventSourceRecord(
-            source_name="eastmoney_public",
-            source_type="PUBLIC_HTTP",
-            status="ERROR",
-            metadata_json=None,
-        )
-    )
-    db.add(
-        EventSourceRecord(
-            source_name="asharehub_events",
-            source_type="THIRD_PARTY_API",
-            status="ACTIVE",
-            metadata_json=None,
-        )
-    )
-    db.add(
-        EventSourceRecord(
-            source_name="tushare_sector_events",
-            source_type="THIRD_PARTY_API",
-            status="ACTIVE",
-            metadata_json=None,
-        )
-    )
-    db.commit()
-
-    payload = EventService(db).sources()
-    names = {item["source_name"] for item in payload["items"]}
-
-    assert "eastmoney_public" not in names
-    assert "tushare_sector_events" not in names
-    assert "asharehub_events" not in names
-
-
 def test_event_service_sanitizes_nan_raw_payload():
     db = _db_session()
 
     payload = EventService(db).ingest_event(
         {
             "title": "重要股东增减持披露集中出现",
-            "source_name": "asharehub_events",
-            "source_type": "THIRD_PARTY_API",
+            "source_name": "cninfo",
+            "source_type": "PUBLIC_WEB",
             "event_type": "HOLDER_TRADE",
             "raw_event": {"rows": [{"ann_date": float("nan"), "ts_code": "000001.SZ"}]},
         }

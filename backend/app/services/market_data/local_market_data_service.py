@@ -27,8 +27,7 @@ class LocalMarketDataService:
         db: Session,
         fetcher: FetcherRouter | None = None,
         *,
-        use_tushare_deep_enrichment: bool = False,
-        use_analysis_enrichment: bool | None = None,
+        use_analysis_enrichment: bool = False,
         batch_data_source_mode: str | None = None,
         force_remote: bool = False,
         batch_id: str | None = None,
@@ -39,10 +38,7 @@ class LocalMarketDataService:
         mairui_only = self.batch_data_source_mode == "mairui_only"
         self.force_remote = force_remote
         self.enrich_realtime_quotes = fetcher is None and not mairui_only
-        self.use_analysis_enrichment = (
-            use_analysis_enrichment if use_analysis_enrichment is not None else use_tushare_deep_enrichment
-        )
-        self.use_tushare_deep_enrichment = self.use_analysis_enrichment
+        self.use_analysis_enrichment = use_analysis_enrichment
         self.fetcher = fetcher or (
             FetcherRouter(MairuiDailyFetcher())
             if mairui_only

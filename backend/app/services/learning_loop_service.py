@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.time import beijing_now, beijing_today
 from app.db.models import (
+    AgentResultRecord,
     CandidateRuleChangeRecord,
     DecisionRecord,
     MarketDailyQuoteRecord,
@@ -18,7 +19,6 @@ from app.db.models import (
     OfflineBacktestRunRecord,
     PostMarketReviewRecord,
     RecommendationPerformanceRecord,
-    AgentResultRecord,
     RuleResultRecord,
 )
 from app.schemas.common import new_run_id
@@ -650,7 +650,6 @@ class LearningLoopService:
             key.replace("return", "hit"): (None if value is None else value > 0)
             for key, value in returns.items()
         }
-        metrics = performance.metrics_json if performance else {}
         adjusted = self._adjusted_returns(performance)
         adjusted_hits = {
             f"adjusted_hit_{horizon}": None if value is None else value > 0
@@ -1247,13 +1246,6 @@ class LearningLoopService:
                 "available": find_spec(module_name) is not None,
             }
             for module_name, metadata in dependencies.items()
-        }
-
-    def train_model_placeholder(self, samples: list[MlSampleRecord]) -> dict[str, Any]:
-        return {
-            "status": "PLACEHOLDER",
-            "sample_count": len(samples),
-            "message": "模型训练接口占位；当前只生成特征快照和候选规则。",
         }
 
     def generate_candidate_rule(

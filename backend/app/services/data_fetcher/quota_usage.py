@@ -11,10 +11,15 @@ from app.db.models import DataSourceQuotaUsageRecord
 from app.services.data_fetcher.quota import DataSourceQuotaExceeded
 
 DEFAULT_DAILY_LIMITS = {
-    "MAIRUI_MYDATA": 50,
-    "MAIRUI_MYDATA_MONEYFLOW": 50,
+    "MAIRUI_MYDATA": 150,
+    "MAIRUI_MYDATA_MONEYFLOW": 150,
+    "MAIRUI_MYDATA:primary": 50,
+    "MAIRUI_MYDATA:secondary": 50,
+    "MAIRUI_MYDATA:tertiary": 50,
+    "MAIRUI_MYDATA_MONEYFLOW:primary": 50,
+    "MAIRUI_MYDATA_MONEYFLOW:secondary": 50,
+    "MAIRUI_MYDATA_MONEYFLOW:tertiary": 50,
     "MOOTDX_QUOTE": 100000,
-    "ASHAREHUB": 100,
     "TUSHARE": 8000,
     "BAOSTOCK": 100000,
     "MOOTDX": 100000,

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import pickle
-from datetime import date
 from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path

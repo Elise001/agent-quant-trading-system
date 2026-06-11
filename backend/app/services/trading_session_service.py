@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.enums import AssetType, BatchStatus, ScanType, TaskStatus, Timeframe
+from app.core.enums import AssetType, ScanType, TaskStatus, Timeframe
 from app.core.time import beijing_now, beijing_today
 from app.db.models import (
     EventSectorImpactRecord,
@@ -20,10 +20,10 @@ from app.db.models import (
     TradingSessionRunRecord,
 )
 from app.schemas.common import new_run_id
-from app.services.data_fetcher.quota_usage import DataSourceQuotaUsageService
 from app.services.data_fetcher.batch_realtime import MairuiBatchFetcher
-from app.services.data_fetcher.tushare_sector_fund_flow import normalize_sector_fund_flow_name
+from app.services.data_fetcher.quota_usage import DataSourceQuotaUsageService
 from app.services.data_fetcher.tickflow_realtime import TickFlowRealtimeFetcher
+from app.services.data_fetcher.tushare_sector_fund_flow import normalize_sector_fund_flow_name
 from app.services.frontend_module_service import load_sector_fund_flow_aliases
 from app.services.learning_loop_service import LearningLoopService
 from app.services.scanner.scan_executor import DailyLeaderScanExecutor
@@ -310,7 +310,6 @@ class TradingSessionService:
             "data_sources": self._data_source_budget(scan_id=scan_id),
             "hot_sectors": sectors,
             "hot_stocks": leaders,
-            "batch_analysis": None,
             "realtime_snapshot": None,
             "risk_warnings": risk_warnings,
             "next_actions": [],
@@ -397,7 +396,6 @@ class TradingSessionService:
                 "source": "previous_close_hot_sector_expanded",
                 "basis_trade_date": basis_date.isoformat(),
             },
-            "batch_analysis": None,
             "realtime_snapshot": {"items": realtime_items},
             "risk_warnings": self._realtime_warnings(status, moneyflow_summary),
             "next_actions": [],
@@ -461,7 +459,6 @@ class TradingSessionService:
             "hot_sectors": [],
             "hot_stocks": [],
             "actual_recommendations": recommendations,
-            "batch_analysis": None,
             "realtime_snapshot": {"items": quotes},
             "risk_warnings": self._realtime_warnings(status, moneyflow_summary),
             "next_actions": self._next_actions(phase),
@@ -846,11 +843,9 @@ class TradingSessionService:
             "basis_trade_date": trade_date.isoformat(),
             "summary": "盘后复盘已生成。",
             "child_runs": {"review_id": review.get("review_id")},
-            "data_sources": {"external_realtime": {"request_count": 0}},
             "hot_sectors": [],
             "hot_stocks": [],
             "actual_recommendations": [],
-            "batch_analysis": None,
             "realtime_snapshot": None,
             "risk_warnings": review.get("missing_horizons", []),
             "next_actions": review.get("tomorrow_watch", []),
@@ -1268,7 +1263,6 @@ class TradingSessionService:
             "hot_sectors": [],
             "hot_stocks": [],
             "actual_recommendations": [],
-            "batch_analysis": None,
             "realtime_snapshot": None,
             "risk_warnings": [reason],
             "next_actions": [],
@@ -1283,7 +1277,6 @@ class TradingSessionService:
     def _data_source_budget(self, *, scan_id: str | None) -> dict[str, Any]:
         return {
             "mydata": {"daily_limit": 24, "planned_request_count": 12, "scope": "trading_session.pre_market"},
-            "asharehub": {"daily_limit": 60, "planned_request_count": 60, "scope": "trading_session.pre_market"},
             "tickflow": {"planned_request_count": 0, "scan_id": scan_id},
         }
 

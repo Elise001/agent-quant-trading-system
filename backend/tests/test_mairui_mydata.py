@@ -6,6 +6,7 @@ from app.services.data_fetcher.mairui_mydata import MairuiDailyFetcher, MairuiMo
 
 class FakeMairuiClient:
     license_key = "test-license"
+    token_slot = "test"
 
     def __init__(self, payload):
         self.payload = payload

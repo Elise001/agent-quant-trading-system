@@ -130,14 +130,12 @@ def test_leader_scan_uses_hot_sector_and_enrichment_budgets():
     quote = FakeFetcher("MOOTDX_QUOTE")
     snapshot = FakeFetcher("TENCENT_QUOTE_SNAPSHOT")
     mydata = FakeFetcher("MAIRUI_MYDATA", request_count=2)
-    asharehub = FakeFetcher("ASHAREHUB", request_count=10)
 
     result = DailyLeaderScanExecutor(
         db,
         quote_fetcher=quote,
         snapshot_fetcher=snapshot,
         mydata_fetcher=mydata,
-        asharehub_fetcher=asharehub,
     ).run(response["scan_id"])
 
     assert result["status"] == BatchStatus.SUCCESS.value
@@ -148,7 +146,6 @@ def test_leader_scan_uses_hot_sector_and_enrichment_budgets():
     assert len(quote.calls) == 6
     assert len(snapshot.calls) == 0
     assert len(mydata.calls) == 6
-    assert len(asharehub.calls) == 6
 
     items = db.scalars(select(ScanJobItemRecord).where(ScanJobItemRecord.scan_id == response["scan_id"])).all()
     leaders = db.scalars(
@@ -168,11 +165,7 @@ def test_leader_scan_uses_hot_sector_and_enrichment_budgets():
     mydata_usage = db.scalar(
         select(DataSourceQuotaUsageRecord).where(DataSourceQuotaUsageRecord.source == "MAIRUI_MYDATA")
     )
-    asharehub_usage = db.scalar(
-        select(DataSourceQuotaUsageRecord).where(DataSourceQuotaUsageRecord.source == "ASHAREHUB")
-    )
     assert mydata_usage.request_count == 2
-    assert asharehub_usage.request_count == 10
 
 
 def test_leader_discovery_ignores_symbols_unless_manual_mode():
@@ -191,36 +184,6 @@ def test_leader_discovery_ignores_symbols_unless_manual_mode():
     assert job.scope_json["manual_symbols"] == []
 
 
-def test_asharehub_failure_does_not_block_scan():
-    db = _db_session()
-    _seed_quotes(db)
-    response = ScanJobService(db).create_scan(
-        scan_type=ScanType.LEADER_DISCOVERY,
-        scope={},
-        symbols=[],
-        timeframe=Timeframe.DAY_1,
-        trade_date=None,
-    )
-
-    result = DailyLeaderScanExecutor(
-        db,
-        quote_fetcher=FakeFetcher("MOOTDX_QUOTE"),
-        snapshot_fetcher=FakeFetcher("TENCENT_QUOTE_SNAPSHOT"),
-        mydata_fetcher=FakeFetcher("MAIRUI_MYDATA", request_count=2),
-        asharehub_fetcher=FakeFetcher("ASHAREHUB", fail=True),
-    ).run(response["scan_id"])
-
-    assert result["status"] == BatchStatus.PARTIAL_SUCCESS.value
-    leaders = db.scalars(
-        select(LeaderCandidateRecord).where(LeaderCandidateRecord.scan_id == response["scan_id"])
-    ).all()
-    assert leaders
-    assert (
-        any("AShareHub" in error for error in leaders[0].reason_json["errors"])
-        or leaders[0].reason_json["coverage"]["asharehub"] is False
-    )
-
-
 def test_empty_local_quotes_fail_with_full_refresh_hint():
     db = _db_session()
     response = ScanJobService(db).create_scan(
@@ -236,7 +199,6 @@ def test_empty_local_quotes_fail_with_full_refresh_hint():
         quote_fetcher=FakeFetcher("MOOTDX_QUOTE"),
         snapshot_fetcher=FakeFetcher("TENCENT_QUOTE_SNAPSHOT"),
         mydata_fetcher=FakeFetcher("MAIRUI_MYDATA"),
-        asharehub_fetcher=FakeFetcher("ASHAREHUB"),
     ).run(response["scan_id"])
 
     job = db.scalar(select(ScanJobRecord).where(ScanJobRecord.scan_id == response["scan_id"]))

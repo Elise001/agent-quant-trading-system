@@ -24,20 +24,39 @@ class TickFlowRealtimeFetcher:
             unique_symbols[index : index + self.max_symbols_per_request]
             for index in range(0, len(unique_symbols), self.max_symbols_per_request)
         ]
-        client = self._client()
         items: list[dict[str, Any]] = []
         raw_batches: list[dict[str, Any]] = []
-        try:
-            for batch in batches:
-                tickflow_symbols = [self._tickflow_symbol(symbol) for symbol in batch]
-                rows = client.quotes.get(symbols=tickflow_symbols)
-                normalized = [self._normalize_quote(row, requested_date=trade_date) for row in rows]
-                items.extend(normalized)
-                raw_batches.append({"symbols": tickflow_symbols, "count": len(rows), "rows": rows})
-        finally:
-            close = getattr(client, "close", None)
-            if callable(close):
-                close()
+        token_slots = self._token_slots()
+        for batch in batches:
+            tickflow_symbols = [self._tickflow_symbol(symbol) for symbol in batch]
+            attempts: list[dict[str, Any]] = []
+            last_error: Exception | None = None
+            for slot, api_key in token_slots:
+                client = self._client(api_key)
+                try:
+                    rows = client.quotes.get(symbols=tickflow_symbols)
+                    normalized = [self._normalize_quote(row, requested_date=trade_date) for row in rows]
+                    items.extend(normalized)
+                    attempts.append({"token_slot": slot, "status": "SUCCESS"})
+                    raw_batches.append(
+                        {
+                            "symbols": tickflow_symbols,
+                            "count": len(rows),
+                            "rows": rows,
+                            "tickflow_token_slot": slot,
+                            "token_attempts": attempts,
+                        }
+                    )
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    attempts.append({"token_slot": slot, "status": "FAILED", "error": str(exc)[:180]})
+                finally:
+                    close = getattr(client, "close", None)
+                    if callable(close):
+                        close()
+            else:
+                raise RuntimeError(f"TickFlow realtime quote failed for {tickflow_symbols}: {last_error}")
         return {
             "source": self.source_name,
             "endpoint": self.endpoint,
@@ -46,10 +65,13 @@ class TickFlowRealtimeFetcher:
             "raw_data": {"batches": raw_batches},
         }
 
-    def _client(self) -> Any:
-        api_key = get_settings().tickflow_token or os.getenv("TICKFLOW_TOKEN", "")
-        if not api_key:
+    def _token_slots(self) -> list[tuple[str, str]]:
+        configured = configured_tickflow_tokens()
+        if not configured:
             raise RuntimeError("TICKFLOW_TOKEN is not configured")
+        return configured
+
+    def _client(self, api_key: str) -> Any:
         if self.client_factory is not None:
             return self.client_factory(api_key)
         import tickflow
@@ -112,3 +134,12 @@ class TickFlowRealtimeFetcher:
     def _date_from_timestamp(self, value: Any) -> str | None:
         text = self._datetime_from_timestamp(value)
         return text[:10] if text else None
+
+
+def configured_tickflow_tokens() -> list[tuple[str, str]]:
+    settings = get_settings()
+    tokens = [
+        ("primary", settings.tickflow_token or os.getenv("TICKFLOW_TOKEN", "")),
+        ("secondary", settings.tickflow_token_2 or os.getenv("TICKFLOW_TOKEN_2", "")),
+    ]
+    return [(slot, token.strip()) for slot, token in tokens if token.strip()]

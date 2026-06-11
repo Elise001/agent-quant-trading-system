@@ -83,7 +83,6 @@ class MarketDataRefreshWorker:
         success_count = 0
         failed_count = 0
         skipped_count = 0
-        self._sync_sector_theme_mappings_if_empty()
         try:
             quote_snapshots = self._fetch_quote_snapshots_for_items(items)
         except Exception as exc:
@@ -169,8 +168,6 @@ class MarketDataRefreshWorker:
         scope["basic_data_source"] = "symbol_universe"
         scope["basic_data_status"] = "REUSED"
         scope["quote_source"] = "TENCENT_BATCH_QUOTE"
-        scope["wide_table_fetch"] = None
-        scope["universe_sync"] = None
         job.scope_json = scope
         job.total_count = len(symbols)
         self.db.add_all(
@@ -277,9 +274,6 @@ class MarketDataRefreshWorker:
             return normalized
 
         raise RuntimeError("Full Refresh item is missing symbol_universe basic_snapshot; recreate the job.")
-
-    def _sync_sector_theme_mappings_if_empty(self) -> None:
-        return
 
     def _attach_mapping_coverage(self, job: MarketDataJobRecord) -> None:
         try:

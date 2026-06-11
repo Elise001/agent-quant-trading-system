@@ -23,14 +23,29 @@ class MairuiMyDataError(AppError):
 class MairuiMyDataClient:
     base_url = "https://api.mairuiapi.com"
 
-    def __init__(self, *, license_key: str | None = None, timeout: float = 15):
+    def __init__(self, *, license_key: str | None = None, token_slot: str = "primary", timeout: float = 15):
         self.license_key = (license_key if license_key is not None else get_settings().mairui_license).strip()
+        self.token_slot = token_slot
         self.timeout = timeout
         self.opener = (
             urllib.request.build_opener(urllib.request.ProxyHandler({}))
             if should_disable_process_proxy()
             else urllib.request.build_opener()
         )
+
+    @classmethod
+    def configured_clients(cls, *, timeout: float = 15) -> list["MairuiMyDataClient"]:
+        settings = get_settings()
+        tokens = [
+            ("primary", settings.mairui_license),
+            ("secondary", settings.mairui_license_2),
+            ("tertiary", settings.mairui_license_3),
+        ]
+        return [
+            cls(license_key=license_key, token_slot=slot, timeout=timeout)
+            for slot, license_key in tokens
+            if license_key.strip()
+        ]
 
     def get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
         if not self.license_key:
@@ -132,7 +147,7 @@ class MairuiDailyFetcher(MarketDataFetcher):
             "change_pct": self._number(row.get("change_pct")),
             "volume": self._number(row.get("volume")),
             "amount": self._number(row.get("amount")),
-            "raw_data": {"mairui_daily": raw_row},
+            "raw_data": {"mairui_daily": raw_row, "mydata_token_slot": self.client.token_slot},
         }
 
     def _market_suffix(self, symbol: str) -> str:
@@ -190,6 +205,7 @@ class MairuiMoneyflowEnricher:
         moneyflow_trade_date = self._trade_date_text(row.get("t"))
         raw_data["mairui_moneyflow"] = row
         raw_data["moneyflow_source"] = self.source_name
+        raw_data["mydata_token_slot"] = self.client.token_slot
 
         mappings = {
             "main_net_inflow": main_net,

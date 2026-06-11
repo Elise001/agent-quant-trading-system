@@ -38,12 +38,12 @@ providers:
     )
     (tmp_path / "data_source.yaml").write_text(
         """
-default_source: akshare
-fallback_order: [baostock, eastmoney_public]
+default_source: tencent_batch_quote
+fallback_order: [mydata, mootdx]
 cache:
   enabled: true
 sources:
-  akshare:
+  tencent_batch_quote:
     enabled: true
   baostock:
     enabled: true
@@ -57,8 +57,8 @@ crawler:
 
     assert payload["rules"]["enabled_groups"] == ["trend"]
     assert payload["ai_provider"]["api_key_masked"] != "sk-real-secret-value"
-    assert payload["data_source"]["primary"] == "akshare"
-    assert payload["data_source"]["fallback"] == ["baostock", "eastmoney_public"]
+    assert payload["data_source"]["primary"] == "tencent_batch_quote"
+    assert payload["data_source"]["fallback"] == ["mydata", "mootdx"]
     assert payload["ai_provider"]["enabled"] is True
 
 

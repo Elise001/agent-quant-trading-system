@@ -4,7 +4,7 @@ import hashlib
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from email.utils import parsedate_to_datetime
 from math import isfinite
 from typing import Any
@@ -13,7 +13,6 @@ import pandas as pd
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
 from app.core.time import beijing_now
 from app.db.models import (
     EventSectorImpactRecord,
@@ -24,7 +23,6 @@ from app.db.models import (
     SymbolUniverseRecord,
 )
 from app.schemas.common import new_run_id
-from app.services.data_fetcher.full_market_wide import AShareHubHttpClient
 from app.services.data_fetcher.public_http_client import PublicHttpClient
 
 EVENT_SOURCE_LABELS = {
@@ -37,9 +35,6 @@ EVENT_SOURCE_LABELS = {
     "cninfo_verification": "巨潮事实校验与排雷",
     "event_deep_research": "事件深度研判 Agent",
     "event_rule_fallback": "事件规则归并 fallback",
-    "asharehub_events": "AShareHub 市场事件源",
-    "tushare_sector_events": "Tushare 行业行情事件源",
-    "tonghuashun_hotspot": "同花顺热点候选源",
     "cninfo": "巨潮资讯公告兜底源",
     "MANUAL": "手动录入",
     "HISTORICAL_SECTOR_EVENT": "历史板块事件",
@@ -53,15 +48,6 @@ EVENT_STATUS_LABELS = {
 }
 
 EVENT_DIRECTION_LABELS = {"POSITIVE": "正向", "NEGATIVE": "负向", "NEUTRAL": "中性"}
-REMOVED_EVENT_SOURCES = {
-    "eastmoney_public",
-    "akshare",
-    "tushare_sector_events",
-    "asharehub_events",
-    "xueqiu",
-    "kaipanla",
-    "wind",
-}
 DEFAULT_EVENT_SOURCE_ROWS = (
     {
         "source_name": "jiuyangongshe_topics",
@@ -368,211 +354,6 @@ class WebEventDiscoveryProvider(BaseEventProvider):
         return (node.text or "").strip() if node is not None else ""
 
 
-class AShareHubMarketEventProvider(BaseEventProvider):
-    source_name = "asharehub_events"
-    source_type = "THIRD_PARTY_API"
-    enabled_by_default = True
-    url = "https://asharehub.com/zh/docs"
-    PAGE_SIZE = 200
-    MAX_PAGES_PER_ENDPOINT = 3
-
-    def fetch(self, limit: int) -> list[EventCandidate]:
-        del limit
-        api_key = get_settings().asharehub_api_key
-        if not api_key:
-            raise RuntimeError("ASHAREHUB_API_KEY is not configured")
-        client = AShareHubHttpClient(api_key)
-        candidates: list[EventCandidate] = []
-        for day in self._candidate_dates():
-            day_text = day.isoformat()
-            candidates.extend(self._top_list_events(client, day_text, 0))
-            candidates.extend(self._holder_trade_events(client, day_text, 0))
-            candidates.extend(self._forecast_events(client, day_text, 0))
-            if candidates:
-                break
-        return candidates
-
-    def _candidate_dates(self) -> list[date]:
-        today = beijing_now().date()
-        return [today - timedelta(days=offset) for offset in range(10)]
-
-    def _top_list_events(self, client: AShareHubHttpClient, day_text: str, limit: int) -> list[EventCandidate]:
-        del limit
-        frame = self._fetch_pages(client.top_list, start_date=day_text, end_date=day_text)
-        rows = [] if frame is None or frame.empty else frame.to_dict("records")
-        grouped: dict[str, list[dict[str, Any]]] = {}
-        for row in rows:
-            sector = self._sector_from_row(row)
-            grouped.setdefault(sector, []).append(row)
-        events: list[EventCandidate] = []
-        for sector, items in sorted(grouped.items(), key=lambda item: len(item[1]), reverse=True)[:5]:
-            if sector == "市场热点":
-                continue
-            events.append(
-                EventCandidate(
-                    title=f"{sector}板块龙虎榜活跃",
-                    summary=f"{day_text} 龙虎榜活跃个股 {len(items)} 只，优先作为板块交易热度证据。",
-                    source_name=self.source_name,
-                    source_type=self.source_type,
-                    source_url=self.url,
-                    event_type="SECTOR_MARKET_ACTIVITY",
-                    raw_event={"asharehub_top_list": items[:10], "trade_date": day_text},
-                    direction="POSITIVE",
-                    strength=min(80.0, 45.0 + len(items) * 5),
-                    sector_impacts={sector: "龙虎榜集中出现，代表短线资金关注度提升。"},
-                )
-            )
-        return events
-
-    def _holder_trade_events(self, client: AShareHubHttpClient, day_text: str, limit: int) -> list[EventCandidate]:
-        del limit
-        frame = self._fetch_pages(client.holder_trade, start_date=day_text, end_date=day_text)
-        rows = [] if frame is None or frame.empty else frame.to_dict("records")
-        if not rows:
-            return []
-        grouped: dict[str, list[dict[str, Any]]] = {}
-        for row in rows:
-            grouped.setdefault(self._sector_from_row(row), []).append(row)
-        events: list[EventCandidate] = []
-        for sector, items in sorted(grouped.items(), key=lambda item: len(item[1]), reverse=True)[:8]:
-            impacts = {} if sector == "市场热点" else {sector: "重要股东增减持披露集中出现，作为行业资金面事件补充。"}
-            events.append(
-                EventCandidate(
-                    title=f"{sector}重要股东增减持披露集中出现" if impacts else "重要股东增减持披露集中出现",
-                    summary=f"{day_text} AShareHub holder-trade 返回 {len(items)} 条，强度低于板块行情事件。",
-                    source_name=self.source_name,
-                    source_type=self.source_type,
-                    source_url=self.url,
-                    event_type="HOLDER_TRADE",
-                    raw_event={"asharehub_holder_trade": items[:20], "trade_date": day_text, "sector": sector},
-                    direction="NEUTRAL",
-                    strength=35.0,
-                    sector_impacts=impacts,
-                )
-            )
-        return events
-
-    def _forecast_events(self, client: AShareHubHttpClient, day_text: str, limit: int) -> list[EventCandidate]:
-        del limit
-        frame = self._fetch_pages(client.forecast, start_date=day_text, end_date=day_text)
-        rows = [] if frame is None or frame.empty else frame.to_dict("records")
-        if not rows:
-            return []
-        grouped: dict[str, list[dict[str, Any]]] = {}
-        for row in rows:
-            grouped.setdefault(self._sector_from_row(row), []).append(row)
-        events: list[EventCandidate] = []
-        for sector, items in sorted(grouped.items(), key=lambda item: len(item[1]), reverse=True)[:8]:
-            impacts = {} if sector == "市场热点" else {sector: "业绩预告披露集中出现，作为行业基本面事件补充。"}
-            events.append(
-                EventCandidate(
-                    title=f"{sector}业绩预告披露集中出现" if impacts else "业绩预告披露集中出现",
-                    summary=f"{day_text} AShareHub forecast 返回 {len(items)} 条，作为公司基本面事件证据。",
-                    source_name=self.source_name,
-                    source_type=self.source_type,
-                    source_url=self.url,
-                    event_type="EARNINGS_FORECAST",
-                    raw_event={"asharehub_forecast": items[:20], "trade_date": day_text, "sector": sector},
-                    direction="NEUTRAL",
-                    strength=40.0,
-                    sector_impacts=impacts,
-                )
-            )
-        return events
-
-    def _fetch_pages(self, fetch_page: Any, *, start_date: str, end_date: str) -> pd.DataFrame:
-        frames: list[pd.DataFrame] = []
-        for page in range(self.MAX_PAGES_PER_ENDPOINT):
-            try:
-                frame = fetch_page(
-                    start_date=start_date,
-                    end_date=end_date,
-                    limit=self.PAGE_SIZE,
-                    offset=page * self.PAGE_SIZE,
-                )
-            except Exception:
-                continue
-            if frame is None or frame.empty:
-                break
-            frames.append(frame)
-            if len(frame) < self.PAGE_SIZE:
-                break
-        if not frames:
-            return pd.DataFrame()
-        return pd.concat(frames, ignore_index=True)
-
-    def _sector_from_row(self, row: dict[str, Any]) -> str:
-        for key in ("industry", "sector", "concept", "exalter"):
-            value = row.get(key)
-            if value not in (None, ""):
-                return str(value).strip()[:32]
-        return "市场热点"
-
-
-class TonghuashunHotspotProvider(BaseEventProvider):
-    source_name = "tonghuashun_hotspot"
-    source_type = "PUBLIC_HTTP"
-    enabled_by_default = True
-    url = "https://basic.10jqka.com.cn/API/mine.html"
-
-    def fetch(self, limit: int) -> list[EventCandidate]:
-        try:
-            payload = self.client.get_json(self.url)
-        except Exception as exc:
-            raise RuntimeError(f"Tonghuashun hotspot fetch failed: {exc}") from exc
-        rows = self._extract_rows(payload)
-        events: list[EventCandidate] = []
-        for row in rows[:limit]:
-            title = self._row_title(row)
-            if not title:
-                continue
-            sector = self._row_sector(row) or title[:24]
-            events.append(
-                EventCandidate(
-                    title=f"{title}热度上升",
-                    summary="同花顺热点候选源返回的概念/板块热度线索，仅作为低优先级候选证据。",
-                    source_name=self.source_name,
-                    source_type=self.source_type,
-                    source_url=self.url,
-                    event_type="TONGHUASHUN_HOTSPOT",
-                    raw_event=row,
-                    direction="POSITIVE",
-                    strength=45.0,
-                    sector_impacts={sector: "同花顺热点候选源命中，需结合行情源确认。"},
-                )
-            )
-        return events
-
-    def _extract_rows(self, payload: Any) -> list[dict[str, Any]]:
-        if isinstance(payload, list):
-            return [item for item in payload if isinstance(item, dict)]
-        if not isinstance(payload, dict):
-            return []
-        for key in ("data", "list", "items", "result"):
-            value = payload.get(key)
-            if isinstance(value, list):
-                return [item for item in value if isinstance(item, dict)]
-            if isinstance(value, dict):
-                nested = self._extract_rows(value)
-                if nested:
-                    return nested
-        return []
-
-    def _row_title(self, row: dict[str, Any]) -> str:
-        for key in ("title", "name", "keyword", "concept", "plate", "sector"):
-            value = row.get(key)
-            if value not in (None, ""):
-                return str(value).strip()[:80]
-        return ""
-
-    def _row_sector(self, row: dict[str, Any]) -> str | None:
-        for key in ("sector", "plate", "concept", "industry", "name"):
-            value = row.get(key)
-            if value not in (None, ""):
-                return str(value).strip()[:32]
-        return None
-
-
 class CninfoAnnouncementProvider(BaseEventProvider):
     source_name = "cninfo"
     source_type = "PUBLIC_WEB"
@@ -817,28 +598,6 @@ class EventService:
                     "fetched_count": metadata.get("fetched_count", 0),
                 }
             )
-        manual_sources = self.db.scalars(select(EventSourceRecord).order_by(EventSourceRecord.source_name)).all()
-        known = {row["source_name"] for row in rows}
-        for record in manual_sources:
-            if record.source_name in REMOVED_EVENT_SOURCES:
-                continue
-            if record.source_name not in known:
-                metadata = record.metadata_json or {}
-                rows.append(
-                    {
-                        "source_name": record.source_name,
-                        "source_type": record.source_type,
-                        "enabled": record.status == "ACTIVE",
-                        "status": record.status,
-                        "source_label": EVENT_SOURCE_LABELS.get(record.source_name, record.source_name),
-                        "status_label": EVENT_STATUS_LABELS.get(record.status, record.status),
-                        "url": record.url,
-                        "last_run_at": metadata.get("last_run_at"),
-                        "last_error": metadata.get("last_error"),
-                        "last_error_label": event_error_label(metadata.get("last_error")),
-                        "fetched_count": metadata.get("fetched_count", 0),
-                    }
-                )
         return {"items": rows}
 
     def latest(self, limit: int = 50, event_scope: str = "ALL") -> dict[str, Any]:
@@ -1012,13 +771,7 @@ class EventService:
 
     def _mapped_sector_impacts(self, candidate: EventCandidate) -> dict[str, str]:
         raw = candidate.raw_event or {}
-        rows = []
-        for key in ("asharehub_top_list", "asharehub_holder_trade", "asharehub_forecast"):
-            value = raw.get(key)
-            if isinstance(value, list):
-                rows.extend(item for item in value if isinstance(item, dict))
-        if not rows:
-            rows = [raw]
+        rows = [raw]
         impacts: dict[str, str] = {}
         for row in rows[:20]:
             for symbol in self._symbols_from_raw(row):

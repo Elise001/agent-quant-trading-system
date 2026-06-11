@@ -49,3 +49,4 @@ npm run dev
 - [API 契约](docs/api_contract.md)
 - [数据库设计](docs/database_design.md)
 - [数据源](docs/data_source_catalog.md)
+- [已删除数据源备份](docs/removed_data_sources_backup.md)

@@ -164,10 +164,8 @@ def test_worker_uses_local_basic_data_before_loading_items():
 
     assert job.total_count == 1
     assert "universe_sync_pending" not in job.scope_json
-    assert job.scope_json["universe_sync"] is None
     assert job.scope_json["basic_data_status"] == "REUSED"
     assert job.scope_json["quote_source"] == "TENCENT_BATCH_QUOTE"
-    assert job.scope_json["wide_table_fetch"] is None
     assert [(item.symbol, item.asset_type) for item in items] == [("000001", AssetType.A_SHARE.value)]
     assert items[0].context_json["basic_snapshot"]["industry_board"] == "银行"
 
@@ -524,7 +522,6 @@ def test_full_refresh_uses_local_basic_data_without_wide_router():
 
     records = db.scalars(select(MarketDataJobItemRecord)).all()
     assert job.total_count == 2
-    assert job.scope_json["wide_table_fetch"] is None
     assert [(item.symbol, item.asset_type) for item in items] == [("000001", "A_SHARE"), ("600000", "A_SHARE")]
     assert len(records) == 2
 
@@ -669,77 +666,3 @@ def test_tushare_universe_provider_maps_stock_basic(monkeypatch):
     assert items[0].symbol == "000001"
     assert items[0].name == "平安银行"
     assert items[0].exchange == "SZ"
-
-
-def test_official_exchange_provider_maps_sse_and_szse(monkeypatch):
-    from app.services.universe.symbol_universe_sync_service import OfficialExchangeUniverseProvider
-
-    provider = OfficialExchangeUniverseProvider()
-    monkeypatch.setattr(
-        provider,
-        "_request_szse_page",
-        lambda page: [
-            {
-                "metadata": {"pagecount": 1},
-                "data": [
-                    {
-                        "agdm": "000001",
-                        "agjc": "<a><u>平安银行</u></a>",
-                        "sshymc": "J 金融业",
-                        "agssrq": "1991-04-03",
-                    }
-                ],
-            }
-        ],
-    )
-    monkeypatch.setattr(
-        provider,
-        "_request_sse_page",
-        lambda page: {
-            "pageHelp": {
-                "pageCount": 1,
-                "data": [
-                    {
-                        "SECURITY_CODE_A": "600000",
-                        "SECURITY_ABBR_A": "浦发银行",
-                        "COMPANY_CODE": "600000",
-                        "LISTING_DATE": "1999-11-10",
-                    }
-                ],
-            }
-        },
-    )
-
-    items = provider.fetch_symbols([AssetType.A_SHARE])
-
-    assert [(item.symbol, item.name, item.exchange) for item in items] == [
-        ("000001", "平安银行", "SZ"),
-        ("600000", "浦发银行", "SH"),
-    ]
-
-
-def test_cninfo_universe_provider_maps_stock_list():
-    from app.services.universe.symbol_universe_sync_service import CninfoUniverseProvider
-
-    class FakeClient:
-        def get_json(self, url, *, referer=None, params=None):
-            return {
-                "stockList": [
-                    {"code": "000001", "category": "A股", "orgId": "gssz0000001", "zwjc": "平安银行"},
-                    {"code": "600000", "category": "A股", "orgId": "gssh0600000", "zwjc": "浦发银行"},
-                    {"code": "000022", "category": "A股", "orgId": "gssz0000022", "zwjc": "深赤湾A"},
-                    {"code": "000043", "category": "A股", "orgId": "gssz0000043", "zwjc": "历史冲突样本"},
-                    {"code": "000099", "category": "A股", "orgId": "gssz0000099", "zwjc": "ST样本"},
-                    {"code": "000100", "category": "A股", "orgId": "gssz0000100", "zwjc": "样本债券"},
-                    {"code": "830000", "category": "A股", "orgId": "gfbj0830000", "zwjc": "北交样本"},
-                    {"code": "ABC", "category": "A股", "orgId": "bad", "zwjc": "invalid"},
-                    {"code": "000002", "category": "债券", "orgId": "gssz0000002", "zwjc": "not stock"},
-                ]
-            }
-
-    items = CninfoUniverseProvider(client=FakeClient()).fetch_symbols([AssetType.A_SHARE])
-
-    assert [(item.symbol, item.name, item.exchange) for item in items] == [
-        ("000001", "平安银行", "SZ"),
-        ("600000", "浦发银行", "SH"),
-    ]

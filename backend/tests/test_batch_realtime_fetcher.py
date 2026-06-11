@@ -1,6 +1,5 @@
 from datetime import date
 
-import pandas as pd
 from sqlalchemy import create_engine
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.compiler import compiles
@@ -10,14 +9,13 @@ from app.core.enums import AssetType
 from app.db.models import Base, DataSourceQuotaUsageRecord
 from app.services.data_fetcher.base import MarketDataFetcher
 from app.services.data_fetcher.batch_realtime import (
-    AShareHubDeepFetcher,
     BatchRealtimeFetcher,
     MootdxQuoteFetcher,
     TencentBatchQuoteFetcher,
     TencentQuoteSnapshotFallback,
 )
-from app.services.data_fetcher.tushare_daily import TushareDailyFetcher
 from app.services.data_fetcher.quota_usage import DataSourceQuotaUsageService
+from app.services.data_fetcher.tushare_daily import TushareDailyFetcher
 
 
 @compiles(JSONB, "sqlite")
@@ -88,77 +86,6 @@ class FakeSnapshotFallback(MarketDataFetcher):
             "raw_data": {"request_count": 1, "tencent_quote_snapshot": True},
             **self.payload,
         }
-
-
-class FakeAShareHubClient:
-    def __init__(self):
-        self.calls = []
-
-    def market_daily(self, **kwargs):
-        self.calls.append(("market_daily", kwargs))
-        return pd.DataFrame([{"trade_date": "2026-06-09", "close": 10, "pct_chg": 1.2, "vol": 100, "amount": 1000}])
-
-    def fundamentals(self, **kwargs):
-        self.calls.append(("fundamentals", kwargs))
-        return pd.DataFrame([{"total_mv": 100, "circ_mv": 80, "turnover_rate": 5, "volume_ratio": 2}])
-
-    def moneyflow(self, **kwargs):
-        self.calls.append(("moneyflow", kwargs))
-        return pd.DataFrame(
-            [
-                {"trade_date": "2026-06-05", "net_mf_amount": 1.0},
-                {"trade_date": "2026-06-08", "net_mf_amount": 2.0},
-            ]
-        )
-
-    def technical_factors(self, **kwargs):
-        self.calls.append(("technical_factors", kwargs))
-        return pd.DataFrame([{"trade_date": "2026-06-09", "ma5": 9, "ma10": 8, "ma20": 7, "rsi": 60, "macd": 0.1}])
-
-    def top_list(self, **kwargs):
-        self.calls.append(("top_list", kwargs))
-        return pd.DataFrame()
-
-    def shareholders(self, **kwargs):
-        self.calls.append(("shareholders", kwargs))
-        return pd.DataFrame()
-
-    def holder_trade(self, **kwargs):
-        self.calls.append(("holder_trade", kwargs))
-        return pd.DataFrame()
-
-    def financial_indicators(self, **kwargs):
-        self.calls.append(("financial_indicators", kwargs))
-        return pd.DataFrame()
-
-    def income(self, **kwargs):
-        self.calls.append(("income", kwargs))
-        return pd.DataFrame()
-
-    def forecast(self, **kwargs):
-        self.calls.append(("forecast", kwargs))
-        return pd.DataFrame()
-
-
-def test_asharehub_deep_fetcher_queries_moneyflow_from_previous_trade_day(monkeypatch):
-    client = FakeAShareHubClient()
-    monkeypatch.setenv("ASHAREHUB_API_KEY", "test-key")
-    from app.core.config import get_settings
-
-    get_settings.cache_clear()
-
-    payload = AShareHubDeepFetcher(client_factory=lambda api_key: client).fetch_daily(
-        "002613", AssetType.A_SHARE, date(2026, 6, 9)
-    )
-
-    moneyflow_call = next(kwargs for name, kwargs in client.calls if name == "moneyflow")
-    market_call = next(kwargs for name, kwargs in client.calls if name == "market_daily")
-    assert moneyflow_call["start_date"] == "2026-06-08"
-    assert moneyflow_call["end_date"] == "2026-06-09"
-    assert market_call["start_date"] == "2026-06-09"
-    assert payload["main_net_inflow"] == 20000.0
-    assert payload["moneyflow_trade_date"] == "2026-06-08"
-    get_settings.cache_clear()
 
 
 def test_mairui_batch_fetcher_returns_moneyflow_when_daily_empty():
@@ -462,7 +389,7 @@ def test_tencent_snapshot_date_mismatch_supplements_deep_fields_only():
     assert payload["turnover_rate"] == 6.5
 
 
-def test_default_batch_realtime_provider_chain_excludes_tushare_and_asharehub():
+def test_default_batch_realtime_provider_chain_uses_only_runtime_sources():
     providers = BatchRealtimeFetcher(snapshot_fallback=None).providers
 
     assert [provider.source_name for provider in providers] == [
@@ -472,7 +399,6 @@ def test_default_batch_realtime_provider_chain_excludes_tushare_and_asharehub():
         "MOOTDX",
     ]
     assert not any(isinstance(provider, TushareDailyFetcher) for provider in providers)
-    assert not any(isinstance(provider, AShareHubDeepFetcher) for provider in providers)
 
 
 def test_mootdx_quote_fetcher_maps_current_quote_and_order_book():

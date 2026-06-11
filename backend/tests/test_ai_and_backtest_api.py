@@ -1,5 +1,8 @@
+import sys
 from datetime import date, datetime, timedelta
+from types import SimpleNamespace
 
+import pandas as pd
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.dialects.postgresql import JSONB
@@ -16,7 +19,10 @@ from app.services.simple_backtest_service import (
     BacktestBar,
     BacktestHistoryError,
     BacktestHistoryResult,
+    MootdxBacktestHistoryProvider,
     SimpleBacktestService,
+    TickFlowBacktestHistoryProvider,
+    TushareBacktestHistoryProvider,
 )
 
 
@@ -115,9 +121,9 @@ def _request(
 
 def test_simple_backtest_endpoint_uses_remote_history_not_local_quotes(monkeypatch):
     db = _db_session()
-    fake = FakeBacktestProvider("TUSHARE", _daily_bars(30))
+    fake = FakeBacktestProvider("TICKFLOW", _daily_bars(30))
 
-    monkeypatch.setattr("app.services.simple_backtest_service.TushareBacktestHistoryProvider", lambda: fake)
+    monkeypatch.setattr("app.services.simple_backtest_service.TickFlowBacktestHistoryProvider", lambda: fake)
     monkeypatch.setattr("app.services.simple_backtest_service.BaoStockBacktestHistoryProvider", FakeBacktestProvider)
     monkeypatch.setattr("app.services.simple_backtest_service.MootdxBacktestHistoryProvider", FakeBacktestProvider)
 
@@ -131,7 +137,7 @@ def test_simple_backtest_endpoint_uses_remote_history_not_local_quotes(monkeypat
     assert payload["sample_count"] == 30
     assert payload["signal_count"] > 0
     assert payload["timeframe"] == "1d"
-    assert payload["data_source"] == "TUSHARE"
+    assert payload["data_source"] == "TICKFLOW"
     assert payload["request_count"] == 1
     assert payload["fee_rate_bps"] == 12.0
     assert payload["slippage_bps"] == 8.0
@@ -143,28 +149,132 @@ def test_simple_backtest_endpoint_uses_remote_history_not_local_quotes(monkeypat
     assert db.query(MarketDailyQuoteRecord).count() == 0
 
 
-def test_simple_backtest_daily_falls_back_from_tushare_to_baostock():
+def test_simple_backtest_daily_falls_back_from_tickflow_to_baostock():
     db = _db_session()
-    tushare = FakeBacktestProvider("TUSHARE", error="frequency limited")
+    tickflow = FakeBacktestProvider("TICKFLOW", error="daily unavailable")
     baostock = FakeBacktestProvider("BAOSTOCK", _daily_bars(30), request_count=2)
 
-    payload = SimpleBacktestService(db, daily_providers=[tushare, baostock]).run(_request(ma_window=5))
+    payload = SimpleBacktestService(db, daily_providers=[tickflow, baostock]).run(_request(ma_window=5))
 
     assert payload.data_source == "BAOSTOCK"
     assert payload.request_count == 3
     assert payload.sample_count == 30
     assert payload.fee_rate_bps == 12.0
     assert payload.slippage_bps == 8.0
-    assert any("TUSHARE failed" in note for note in payload.notes)
-    assert tushare.calls == 1
+    assert any("TICKFLOW failed" in note for note in payload.notes)
+    assert tickflow.calls == 1
     assert baostock.calls == 1
 
 
-def test_simple_backtest_minute_uses_tushare_stk_mins_provider():
-    db = _db_session()
-    minute = FakeBacktestProvider("TUSHARE", _minute_bars(31))
+def test_tushare_provider_rejects_daily_without_loading_paid_client(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.simple_backtest_service.get_settings",
+        lambda: (_ for _ in ()).throw(AssertionError("paid settings must not be read")),
+    )
 
-    payload = SimpleBacktestService(db, minute_provider=minute).run(
+    try:
+        TushareBacktestHistoryProvider().fetch(
+            _request(),
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 1, 2),
+        )
+    except BacktestHistoryError as exc:
+        assert exc.request_count == 0
+        assert "restricted to minute" in str(exc)
+    else:
+        raise AssertionError("daily Tushare backtest must be rejected")
+
+
+def test_tickflow_daily_provider_uses_full_service_and_second_token(monkeypatch):
+    calls = []
+
+    class FakeKlines:
+        def __init__(self, token):
+            self.token = token
+
+        def get(self, **kwargs):
+            calls.append((self.token, kwargs))
+            if self.token == "token-1":
+                raise RuntimeError("primary unavailable")
+            return {
+                "date": ["2026-01-01", "2026-01-02"],
+                "open": [10, 11],
+                "high": [11, 12],
+                "low": [9, 10],
+                "close": [10.5, 11.5],
+                "volume": [100, 120],
+            }
+
+    class FakeTickFlow:
+        def __init__(self, *, api_key, base_url):
+            assert base_url == "https://api.tickflow.org"
+            self.klines = FakeKlines(api_key)
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "tickflow", SimpleNamespace(TickFlow=FakeTickFlow))
+    monkeypatch.setattr(
+        "app.services.simple_backtest_service.configured_tickflow_tokens",
+        lambda: [("primary", "token-1"), ("secondary", "token-2")],
+    )
+    monkeypatch.setattr(
+        "app.services.simple_backtest_service.get_settings",
+        lambda: SimpleNamespace(tickflow_base_url="https://api.tickflow.org"),
+    )
+
+    result = TickFlowBacktestHistoryProvider().fetch(
+        _request(ma_window=5),
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 1, 2),
+    )
+
+    assert result.source == "TICKFLOW"
+    assert result.request_count == 2
+    assert [item[0] for item in calls] == ["token-1", "token-2"]
+    assert calls[1][1] == {"symbol": "000001.SZ", "period": "1d", "count": 800}
+    assert [bar.close for bar in result.bars] == [10.5, 11.5]
+
+
+def test_mootdx_minute_provider_uses_sdk_frequency_constant(monkeypatch):
+    calls = []
+
+    class FakeClient:
+        def bars(self, **kwargs):
+            calls.append(kwargs)
+            return pd.DataFrame(
+                {
+                    "datetime": ["2026-01-01 09:30:00", "2026-01-01 09:31:00"],
+                    "open": [10.0, 10.1],
+                    "high": [10.2, 10.3],
+                    "low": [9.9, 10.0],
+                    "close": [10.1, 10.2],
+                    "vol": [100, 120],
+                }
+            )
+
+    monkeypatch.setattr("mootdx.quotes.Quotes.factory", lambda **kwargs: FakeClient())
+    result = MootdxBacktestHistoryProvider().fetch(
+        _request(
+            timeframe="1min",
+            start_datetime=datetime(2026, 1, 1, 9, 30),
+            end_datetime=datetime(2026, 1, 1, 9, 31),
+            ma_window=5,
+        ),
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 1, 1),
+    )
+
+    assert result.source == "MOOTDX"
+    assert len(result.bars) == 2
+    assert calls == [{"symbol": "000001", "market": 0, "frequency": 8, "offset": 120}]
+
+
+def test_simple_backtest_minute_prefers_mootdx():
+    db = _db_session()
+    minute = FakeBacktestProvider("MOOTDX", _minute_bars(31))
+
+    payload = SimpleBacktestService(db, minute_providers=[minute]).run(
         _request(
             timeframe="1min",
             start_datetime=datetime(2026, 1, 1, 9, 30),
@@ -174,11 +284,32 @@ def test_simple_backtest_minute_uses_tushare_stk_mins_provider():
     )
 
     assert payload.timeframe == "1min"
-    assert payload.data_source == "TUSHARE"
+    assert payload.data_source == "MOOTDX"
     assert payload.sample_count == 31
     assert payload.start_datetime == datetime(2026, 1, 1, 9, 30)
     assert payload.end_datetime == datetime(2026, 1, 1, 10, 0)
     assert payload.benchmark_return_pct is not None
+
+
+def test_simple_backtest_minute_falls_back_to_tushare():
+    db = _db_session()
+    mootdx = FakeBacktestProvider("MOOTDX", error="minute history unavailable")
+    tushare = FakeBacktestProvider("TUSHARE", _minute_bars(31))
+
+    payload = SimpleBacktestService(db, minute_providers=[mootdx, tushare]).run(
+        _request(
+            timeframe="1min",
+            start_datetime=datetime(2026, 1, 1, 9, 30),
+            end_datetime=datetime(2026, 1, 1, 10, 0),
+            ma_window=5,
+        )
+    )
+
+    assert payload.data_source == "TUSHARE"
+    assert payload.sample_count == 31
+    assert any("MOOTDX failed" in note for note in payload.notes)
+    assert mootdx.calls == 1
+    assert tushare.calls == 1
 
 
 def test_simple_backtest_minute_requires_datetime_range():
@@ -194,7 +325,7 @@ def test_simple_backtest_minute_limit_error_returns_stable_response():
     db = _db_session()
     minute = FakeBacktestProvider("TUSHARE", error="stk_mins frequency limited")
 
-    payload = SimpleBacktestService(db, minute_provider=minute).run(
+    payload = SimpleBacktestService(db, minute_providers=[minute]).run(
         _request(
             timeframe="1min",
             start_datetime=datetime(2026, 1, 1, 9, 30),

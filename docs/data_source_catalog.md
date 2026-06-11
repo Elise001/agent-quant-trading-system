@@ -1,36 +1,32 @@
 # 数据源
 
-## 默认原则
+本页记录当前运行链路。已删除能力见 [已删除数据源备份](removed_data_sources_backup.md)。`backend/app/configs/data_source.yaml` 只维护配置页面使用的数据源清单，不参与 Provider 调度。
 
-- 日线历史优先本地 `market_daily_quotes`。
-- 免费历史兜底顺序：mootdx、BaoStock、TickFlow free。
-- 交易阶段实时触发使用 TickFlow 快照。
-- MyData、AShareHub 等增强源受预算控制，不因结构特征扩大调用额度。
+## 运行链路
 
-## 核心用途
-
-| 数据源 | 用途 |
+| 场景 | 当前顺序 |
 | --- | --- |
-| Tencent batch quote | 全量日线宽表刷新 |
-| mootdx | 免费历史 K 线兜底 |
-| BaoStock | 免费历史 K 线兜底 |
-| TickFlow free klines | 免费历史 K 线兜底 |
-| TickFlow realtime | 集合竞价、午间、收盘实时确认 |
-| MyData | 个股资金流增强 |
-| AShareHub | 个股深度字段增强 |
-| Tushare sector fund flow | 板块资金流 |
-| 公开事件源 | 政策、公告、行业事件证据 |
+| 全量行情刷新 | 本地股票池 -> Tencent 批量行情 |
+| 批量分析 | MyData -> `MOOTDX_QUOTE` -> BaoStock -> `MOOTDX` -> `TENCENT_QUOTE_SNAPSHOT` |
+| 日线结构窗口 | 本地 `market_daily_quotes` -> TickFlow -> mootdx -> BaoStock |
+| 日线回测 | TickFlow -> BaoStock -> mootdx |
+| 分钟回测 | mootdx -> Tushare |
+| 板块资金流 | AKShare -> Tushare |
+| 交易阶段实时确认 | TickFlow -> MyData |
+| 事件证据 | Bing News、韭研公社、金十、财联社、巨潮资讯 |
 
-## 历史特征窗口
+## Token 策略
 
-`DailyFeatureWindowService` 的历史窗口策略：
+- TickFlow 默认完整服务 `https://api.tickflow.org`，使用 `TICKFLOW_TOKEN`、`TICKFLOW_TOKEN_2` 顺序故障转移。
+- MyData 使用 `MAIRUI_LICENSE`、`MAIRUI_LICENSE_2`、`MAIRUI_LICENSE_3` 顺序故障转移。
+- TickFlow Free 地址和独立 Free Provider 已删除。
 
-- 最低可用：20 根日 K
-- 推荐窗口：120 根
-- 最多拉取：320 根
+## 历史窗口
 
-历史不足时返回 `INSUFFICIENT_HISTORY`，基础分析继续运行，但结构规则和 Agent 置信度降级。
+`DailyFeatureWindowService` 最低需要 20 根、推荐 120 根、最多拉取 320 根日 K。历史不足时返回 `INSUFFICIENT_HISTORY`，基础分析继续运行，结构规则和 Agent 置信度降级。
 
-## 预算
+## 回测边界
 
-交易阶段不扩大 MyData、AShareHub、TickFlow 调用额度。结构画像优先来自本地日线缓存。
+- 日线回测不再调用 Tushare。
+- 分钟回测先调用 mootdx；仅当 mootdx 失败或数据不足时才调用 Tushare。
+- TickFlow 当前配置方案不用于分钟 K 线。

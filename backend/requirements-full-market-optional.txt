@@ -1,6 +1,0 @@
-# Optional full-market data source SDKs.
-#
-# AShareHub is intentionally accessed through its REST API with requests in
-# app/services/data_fetcher/full_market_wide.py. Do not install asharehub 0.4.0
-# into the main backend environment: it requires httpx>=0.27.0, while mootdx
-# 0.11.7 requires httpx>=0.25.0,<0.26.0.

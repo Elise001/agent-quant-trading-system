@@ -8,11 +8,9 @@ from sqlalchemy.orm import Session
 
 from app.core.enums import AssetType
 from app.core.network import disable_process_proxy_settings
-from app.core.time import previous_a_share_trade_day
 from app.services.data_fetcher.baostock_daily import BaoStockDailyFetcher
 from app.services.data_fetcher.base import MarketDataFetcher
-from app.services.data_fetcher.full_market_wide import AShareHubHttpClient
-from app.services.data_fetcher.mairui_mydata import MairuiDailyFetcher, MairuiMoneyflowEnricher
+from app.services.data_fetcher.mairui_mydata import MairuiDailyFetcher, MairuiMoneyflowEnricher, MairuiMyDataClient
 from app.services.data_fetcher.mootdx_daily import MootdxDailyFetcher
 from app.services.data_fetcher.public_http_client import PublicHttpClient
 from app.services.data_fetcher.quota import DataSourceQuotaExceeded
@@ -28,12 +26,36 @@ class MairuiBatchFetcher(MarketDataFetcher):
         daily_fetcher: MairuiDailyFetcher | None = None,
         moneyflow_enricher: MairuiMoneyflowEnricher | None = None,
     ):
-        self.daily_fetcher = daily_fetcher or MairuiDailyFetcher()
-        self.moneyflow_enricher = moneyflow_enricher or MairuiMoneyflowEnricher(self.daily_fetcher.client)
+        self.daily_fetcher = daily_fetcher
+        self.moneyflow_enricher = moneyflow_enricher
+        self.clients = MairuiMyDataClient.configured_clients()
 
     def fetch_daily(self, symbol: str, asset_type: AssetType, trade_date: date | None = None) -> dict[str, Any]:
+        if self.daily_fetcher is not None:
+            return self._fetch_with_pair(self.daily_fetcher, self.moneyflow_enricher, symbol, asset_type, trade_date)
+
+        errors: list[str] = []
+        for client in self.clients:
+            daily_fetcher = MairuiDailyFetcher(client)
+            moneyflow_enricher = MairuiMoneyflowEnricher(client)
+            try:
+                return self._fetch_with_pair(daily_fetcher, moneyflow_enricher, symbol, asset_type, trade_date)
+            except Exception as exc:
+                errors.append(f"{client.token_slot}: {exc}")
+        if not self.clients:
+            raise RuntimeError("MAIRUI_LICENSE is not configured")
+        raise RuntimeError("; ".join(errors) or "MyData returned no usable payload")
+
+    def _fetch_with_pair(
+        self,
+        daily_fetcher: MairuiDailyFetcher,
+        moneyflow_enricher: MairuiMoneyflowEnricher | None,
+        symbol: str,
+        asset_type: AssetType,
+        trade_date: date | None,
+    ) -> dict[str, Any]:
         try:
-            payload = self.daily_fetcher.fetch_daily(symbol, asset_type, trade_date)
+            payload = daily_fetcher.fetch_daily(symbol, asset_type, trade_date)
         except Exception as exc:
             payload = {
                 "symbol": symbol,
@@ -43,9 +65,12 @@ class MairuiBatchFetcher(MarketDataFetcher):
                 "trade_date": trade_date.isoformat() if trade_date else None,
                 "raw_data": {"mairui_daily_error": str(exc)},
             }
-        payload = self.moneyflow_enricher.enrich(payload, symbol=symbol, asset_type=asset_type)
+        enricher = moneyflow_enricher or MairuiMoneyflowEnricher(daily_fetcher.client)
+        payload = enricher.enrich(payload, symbol=symbol, asset_type=asset_type)
         raw_data = dict(payload.get("raw_data") or {})
         raw_data["request_count"] = 2
+        client = getattr(daily_fetcher, "client", None)
+        raw_data.setdefault("mydata_token_slot", getattr(client, "token_slot", "injected"))
         payload["raw_data"] = raw_data
         if payload.get("main_net_inflow") is None and raw_data.get("mairui_daily_error"):
             raise RuntimeError(raw_data["mairui_daily_error"])
@@ -431,147 +456,6 @@ class TencentBatchQuoteFetcher:
         return None if value is None else value * 100000000
 
 
-class AShareHubDeepFetcher(MarketDataFetcher):
-    source_name = "ASHAREHUB"
-
-    def __init__(self, client_factory: Any | None = None):
-        self.client_factory = client_factory
-
-    def fetch_daily(self, symbol: str, asset_type: AssetType, trade_date: date | None = None) -> dict[str, Any]:
-        if asset_type != AssetType.A_SHARE:
-            raise RuntimeError("AShareHub deep fetcher currently supports A-share symbols only")
-        from app.core.config import get_settings
-
-        api_key = get_settings().asharehub_api_key
-        if not api_key:
-            raise RuntimeError("ASHAREHUB_API_KEY is not configured")
-        day = (trade_date or date.today()).isoformat()
-        moneyflow_start_day = previous_a_share_trade_day(trade_date or date.today()).isoformat()
-        ts_code = self._ts_code(symbol)
-        client = self.client_factory(api_key) if self.client_factory else AShareHubHttpClient(api_key)
-        raw_data: dict[str, Any] = {}
-        request_count = 0
-        errors: dict[str, str] = {}
-        for name, method in (
-            ("asharehub_market_daily", client.market_daily),
-            ("asharehub_fundamentals", client.fundamentals),
-            ("asharehub_moneyflow", client.moneyflow),
-            ("asharehub_technical_factors", client.technical_factors),
-            ("asharehub_top_list", client.top_list),
-            ("asharehub_shareholders", client.shareholders),
-            ("asharehub_holder_trade", client.holder_trade),
-            ("asharehub_financial_indicators", client.financial_indicators),
-            ("asharehub_income", client.income),
-            ("asharehub_forecast", client.forecast),
-        ):
-            try:
-                start_day = moneyflow_start_day if name == "asharehub_moneyflow" else day
-                frame = method(ts_code=ts_code, start_date=start_day, end_date=day, limit=5, offset=0)
-                request_count += 1
-            except Exception as exc:
-                errors[name] = str(exc)
-                continue
-            if frame is not None and not frame.empty:
-                raw_data[name] = [self._json_safe_record(row) for row in frame.to_dict("records")]
-        if not raw_data:
-            raise RuntimeError(f"AShareHub returned no deep data: {symbol}")
-        market = self._first(raw_data.get("asharehub_market_daily"))
-        fundamentals = self._first(raw_data.get("asharehub_fundamentals"))
-        moneyflow = self._latest_by_trade_date(raw_data.get("asharehub_moneyflow"))
-        technical = self._first(raw_data.get("asharehub_technical_factors"))
-        raw_data["request_count"] = max(request_count, 1)
-        if errors:
-            raw_data["asharehub_errors"] = errors
-        payload = {
-            "symbol": symbol,
-            "asset_type": asset_type.value,
-            "timeframe": "1d",
-            "source": self.source_name,
-            "trade_date": self._trade_date_text((market or technical or {}).get("trade_date")) or day,
-            "open": self._number((market or {}).get("open")),
-            "high": self._number((market or {}).get("high")),
-            "low": self._number((market or {}).get("low")),
-            "close": self._number((market or {}).get("close")),
-            "change_pct": self._number((market or {}).get("pct_chg")),
-            "volume": self._number((market or {}).get("vol")),
-            "amount": self._number((market or {}).get("amount")),
-            "market_cap": self._amount_wan_to_yuan((fundamentals or {}).get("total_mv")),
-            "float_market_cap": self._amount_wan_to_yuan((fundamentals or {}).get("circ_mv")),
-            "turnover_rate": self._number((fundamentals or {}).get("turnover_rate")),
-            "volume_ratio": self._number((fundamentals or {}).get("volume_ratio")),
-            "pe_dynamic": self._number((fundamentals or {}).get("pe_ttm") or (fundamentals or {}).get("pe")),
-            "pb": self._number((fundamentals or {}).get("pb")),
-            "main_net_inflow": self._amount_wan_to_yuan((moneyflow or {}).get("net_mf_amount")),
-            "moneyflow_trade_date": self._trade_date_text((moneyflow or {}).get("trade_date")),
-            "ma5": self._number((technical or {}).get("ma5")),
-            "ma10": self._number((technical or {}).get("ma10")),
-            "ma20": self._number((technical or {}).get("ma20")),
-            "rsi": self._number((technical or {}).get("rsi")),
-            "macd": self._number((technical or {}).get("macd")),
-            "raw_data": raw_data,
-        }
-        return payload
-
-    def _ts_code(self, symbol: str) -> str:
-        return f"{symbol}.SH" if symbol.startswith(("5", "6", "9")) else f"{symbol}.SZ"
-
-    def _first(self, rows: Any) -> dict[str, Any]:
-        return rows[0] if isinstance(rows, list) and rows else {}
-
-    def _latest_by_trade_date(self, rows: Any) -> dict[str, Any]:
-        if not isinstance(rows, list) or not rows:
-            return {}
-        return max(
-            (row for row in rows if isinstance(row, dict)),
-            key=lambda row: self._trade_date_text(row.get("trade_date")) or "",
-            default={},
-        )
-
-    def _number(self, value: Any) -> float | None:
-        if value in (None, "", "-"):
-            return None
-        try:
-            if pd.isna(value):
-                return None
-        except TypeError:
-            pass
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
-
-    def _amount_wan_to_yuan(self, value: Any) -> float | None:
-        amount = self._number(value)
-        return None if amount is None else amount * 10000
-
-    def _trade_date_text(self, value: Any) -> str | None:
-        if value in (None, ""):
-            return None
-        text = str(value).strip()
-        if len(text) >= 10 and text[4] == "-" and text[7] == "-":
-            return text[:10]
-        if len(text) >= 8 and text[:8].isdigit():
-            return f"{text[:4]}-{text[4:6]}-{text[6:8]}"
-        return None
-
-    def _json_safe_record(self, record: dict[str, Any]) -> dict[str, Any]:
-        return {str(key): self._json_safe(value) for key, value in record.items()}
-
-    def _json_safe(self, value: Any) -> Any:
-        if value is None:
-            return None
-        try:
-            if pd.isna(value):
-                return None
-        except (TypeError, ValueError):
-            pass
-        if isinstance(value, date):
-            return value.isoformat()
-        if hasattr(value, "item"):
-            return value.item()
-        return value
-
-
 class BatchRealtimeFetcher(MarketDataFetcher):
     source_name = "BATCH_REALTIME"
 
@@ -618,7 +502,12 @@ class BatchRealtimeFetcher(MarketDataFetcher):
                 continue
             request_count = self._request_count(payload)
             attempts.append({"source": source, "status": "SUCCESS", "request_count": request_count})
-            self._record_quota(source=source, endpoint="daily", request_count=request_count, status="SUCCESS")
+            self._record_quota(
+                source=self._quota_source(source, payload),
+                endpoint="daily",
+                request_count=request_count,
+                status="SUCCESS",
+            )
             merged = self._merge(merged, payload)
             if self._is_sufficient_before_snapshot(merged, trade_date):
                 break
@@ -999,6 +888,15 @@ class BatchRealtimeFetcher(MarketDataFetcher):
             return max(1, int(value))
         except (TypeError, ValueError):
             return 1
+
+    def _quota_source(self, source: str, payload: dict[str, Any]) -> str:
+        if source != "MAIRUI_MYDATA":
+            return source
+        raw_data = payload.get("raw_data") if isinstance(payload.get("raw_data"), dict) else {}
+        slot = raw_data.get("mydata_token_slot")
+        if slot in {"primary", "secondary", "tertiary"}:
+            return f"{source}:{slot}"
+        return source
 
     def _number(self, value: Any) -> float | None:
         if value in (None, "", "-"):

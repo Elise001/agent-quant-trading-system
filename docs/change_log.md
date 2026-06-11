@@ -1,5 +1,27 @@
 # 变更记录
 
+## 2026-06-11 无效占位与死代码清理
+
+- 删除全量刷新任务中固定为 `None` 且无人读取的 `wide_table_fetch`、`universe_sync` 字段。
+- 删除每次被调用但函数体为空的板块映射同步方法。
+- 删除旧 `use_tushare_deep_enrichment` 参数和属性，统一使用真实语义 `use_analysis_enrichment`。
+- 删除未被调用的模型训练 placeholder、五阶段固定为空的 `batch_analysis` 和盘后固定零值的外部实时源描述。
+- 删除无人读取的 `data_source.yaml.runtime_chains`；真实 Provider 顺序继续由运行时代码定义，YAML 仅供配置查看。
+- 删除复盘服务中的未使用变量，以及 ML、板块资金流服务中的未使用日期导入。
+- 本次没有数据库 model、迁移或运行库 schema 修改。
+- 验证：后端 Ruff 未使用代码检查通过、编译通过、全量回归 `251 passed`；前端生产构建通过。
+
+## 2026-06-11 数据源运行链路收敛
+
+- 删除 TickFlow Free 地址与独立 Free Provider，默认统一使用 `https://api.tickflow.org`；两个 token 按主、备顺序故障转移。
+- MyData 保持三个 token 顺序故障转移，补齐配置样例和测试桩。
+- 日线结构链路改为本地缓存 -> TickFlow -> mootdx -> BaoStock；日线回测改为 TickFlow -> BaoStock -> mootdx，并删除 Tushare Provider 内的日线实现。
+- 分钟回测改为 mootdx -> Tushare，并按已安装 mootdx SDK 的 `KLINE_1MIN=8`、`KLINE_DAILY=4` 常量调用。
+- 删除 AShareHub 行情/事件分支、Full Market Wide Fetcher、公开股票池旧 Provider、失效同步脚本、XTick 与无引用配置。
+- 重写 `data_source.yaml` 和数据源目录，使机器配置与运行时代码一致；删除能力和恢复条件备份到 `removed_data_sources_backup.md`。
+- 本次无数据库 model、迁移或运行库 schema 修改。
+- 验证仅使用 Mock、本地 SDK 和静态检查，不调用 Tushare、TickFlow、MyData 等真实付费接口；后端全量回归 `251 passed`。
+
 ## 2026-06-11 本地数据库升级到最新 schema
 
 - 将本地 PostgreSQL 运行库从 Alembic `f8a7c6d5e4b3` 升级到 head `5c7d9e1f2a30`。

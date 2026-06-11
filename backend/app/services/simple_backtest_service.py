@@ -13,6 +13,7 @@ from app.core.network import disable_process_proxy_settings
 from app.core.time import beijing_today
 from app.schemas.backtest import SimpleBacktestRequest, SimpleBacktestResponse
 from app.services.data_fetcher.quota import DataSourceQuotaExceeded, tushare_quota_limiter
+from app.services.data_fetcher.tickflow_realtime import configured_tickflow_tokens
 
 DEFAULT_FEE_RATE_BPS = 12.0
 DEFAULT_SLIPPAGE_BPS = 8.0
@@ -58,6 +59,132 @@ class BacktestHistoryProvider(Protocol):
         raise NotImplementedError
 
 
+class TickFlowBacktestHistoryProvider:
+    source_name = "TICKFLOW"
+
+    def __init__(self, *, max_bars: int = 800):
+        self.max_bars = max_bars
+
+    def fetch(
+        self,
+        request: SimpleBacktestRequest,
+        *,
+        start_date: date,
+        end_date: date,
+    ) -> BacktestHistoryResult:
+        if request.timeframe != "1d":
+            raise BacktestHistoryError("TickFlow provider only supports daily backtests", request_count=0)
+        tokens = configured_tickflow_tokens()
+        if not tokens:
+            raise BacktestHistoryError("TICKFLOW_TOKEN is not configured", request_count=0)
+        try:
+            import tickflow
+        except ImportError as exc:
+            raise BacktestHistoryError("tickflow dependency is not installed", request_count=0) from exc
+
+        errors: list[str] = []
+        request_count = 0
+        for slot, api_key in tokens:
+            client = tickflow.TickFlow(api_key=api_key, base_url=get_settings().tickflow_base_url)
+            try:
+                request_count += 1
+                payload = client.klines.get(
+                    symbol=self._symbol(request.symbol),
+                    period="1d",
+                    count=self.max_bars,
+                )
+                bars = self._bars(payload, start_date=start_date, end_date=end_date)
+                return BacktestHistoryResult(
+                    source=self.source_name,
+                    bars=bars,
+                    request_count=request_count,
+                    notes=[f"数据源: TICKFLOW daily, token_slot={slot}, rows={len(bars)}"],
+                )
+            except Exception as exc:
+                errors.append(f"{slot}: {exc}")
+            finally:
+                close = getattr(client, "close", None)
+                if callable(close):
+                    close()
+        raise BacktestHistoryError(
+            f"TickFlow daily fetch failed: {'; '.join(errors)}",
+            request_count=request_count,
+        )
+
+    def _bars(self, payload: Any, *, start_date: date, end_date: date) -> list[BacktestBar]:
+        bars: list[BacktestBar] = []
+        for row in self._records(payload):
+            point = self._date_value(
+                row.get("date") or row.get("trade_date") or row.get("time") or row.get("timestamp")
+            )
+            close = self._number(row.get("close") or row.get("c"))
+            if point is None or close is None or point < start_date or point > end_date:
+                continue
+            bars.append(
+                BacktestBar(
+                    point=point,
+                    open=self._number(row.get("open") or row.get("o")),
+                    high=self._number(row.get("high") or row.get("h")),
+                    low=self._number(row.get("low") or row.get("l")),
+                    close=close,
+                    volume=self._number(row.get("volume") or row.get("vol") or row.get("v")),
+                    amount=self._number(row.get("amount") or row.get("turnover")),
+                    raw_data={str(key): self._json_safe(value) for key, value in row.items()},
+                )
+            )
+        return sorted(bars, key=lambda item: item.point)
+
+    def _records(self, payload: Any) -> list[dict[str, Any]]:
+        if isinstance(payload, list):
+            return [row for row in payload if isinstance(row, dict)]
+        if isinstance(payload, dict):
+            columns = {key: value for key, value in payload.items() if isinstance(value, list)}
+            size = min((len(value) for value in columns.values()), default=0)
+            return [{key: value[index] for key, value in columns.items()} for index in range(size)]
+        if hasattr(payload, "to_dict"):
+            return payload.to_dict("records")
+        return []
+
+    def _symbol(self, symbol: str) -> str:
+        normalized = symbol.upper().replace("_", ".")
+        if normalized.endswith((".SH", ".SZ", ".BJ")):
+            return normalized
+        if normalized.startswith(("SH", "SZ", "BJ")):
+            return f"{normalized[2:]}.{normalized[:2]}"
+        suffix = "SH" if symbol.startswith(("5", "6", "9")) else "SZ"
+        return f"{symbol}.{suffix}"
+
+    def _date_value(self, value: Any) -> date | None:
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        if isinstance(value, (int, float)):
+            try:
+                return datetime.fromtimestamp(float(value) / 1000).date()
+            except (OSError, OverflowError, ValueError):
+                return None
+        if value:
+            try:
+                return date.fromisoformat(str(value)[:10])
+            except ValueError:
+                return None
+        return None
+
+    def _number(self, value: Any) -> float | None:
+        if value in (None, "", "-"):
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _json_safe(self, value: Any) -> Any:
+        if hasattr(value, "item"):
+            return value.item()
+        return value
+
+
 class TushareBacktestHistoryProvider:
     source_name = "TUSHARE"
 
@@ -68,6 +195,11 @@ class TushareBacktestHistoryProvider:
         start_date: date,
         end_date: date,
     ) -> BacktestHistoryResult:
+        if request.timeframe != "1min":
+            raise BacktestHistoryError(
+                "Tushare provider is restricted to minute backtest fallback",
+                request_count=0,
+            )
         disable_process_proxy_settings()
         token = get_settings().tushare_token
         if not token:
@@ -77,45 +209,7 @@ class TushareBacktestHistoryProvider:
         except ImportError as exc:
             raise BacktestHistoryError("tushare dependency is not installed", request_count=0) from exc
 
-        pro = ts.pro_api(token)
-        if request.timeframe == "1min":
-            return self._fetch_minute(pro, request)
-        return self._fetch_daily(pro, request, start_date=start_date, end_date=end_date)
-
-    def _fetch_daily(
-        self,
-        pro: Any,
-        request: SimpleBacktestRequest,
-        *,
-        start_date: date,
-        end_date: date,
-    ) -> BacktestHistoryResult:
-        ts_code = self._ts_code(request.symbol, request.asset_type)
-        params = {
-            "ts_code": ts_code,
-            "start_date": start_date.strftime("%Y%m%d"),
-            "end_date": end_date.strftime("%Y%m%d"),
-        }
-        try:
-            tushare_quota_limiter.acquire()
-            if request.asset_type == AssetType.A_SHARE:
-                frame = pro.daily(**params)
-            else:
-                raise BacktestHistoryError(f"Tushare does not support asset type: {request.asset_type}")
-        except DataSourceQuotaExceeded as exc:
-            raise BacktestHistoryError(f"Tushare quota guard blocked request: {exc}") from exc
-        except BacktestHistoryError:
-            raise
-        except Exception as exc:
-            raise BacktestHistoryError(f"Tushare daily fetch failed: {exc}") from exc
-
-        bars = self._bars_from_daily_frame(frame)
-        return BacktestHistoryResult(
-            source=self.source_name,
-            bars=bars,
-            request_count=1,
-            notes=[f"数据源: TUSHARE daily, request_count=1, rows={len(bars)}"],
-        )
+        return self._fetch_minute(ts.pro_api(token), request)
 
     def _fetch_minute(self, pro: Any, request: SimpleBacktestRequest) -> BacktestHistoryResult:
         if request.asset_type != AssetType.A_SHARE:
@@ -145,31 +239,6 @@ class TushareBacktestHistoryProvider:
             request_count=1,
             notes=[f"数据源: TUSHARE stk_mins, request_count=1, rows={len(bars)}"],
         )
-
-    def _bars_from_daily_frame(self, frame: Any) -> list[BacktestBar]:
-        if frame is None or frame.empty:
-            return []
-        rows = []
-        dated = frame.copy()
-        dated["trade_date"] = pd.to_datetime(dated["trade_date"], format="%Y%m%d").dt.date
-        for record in dated.sort_values("trade_date").to_dict("records"):
-            close = self._number(record.get("close"))
-            if close is None:
-                continue
-            rows.append(
-                BacktestBar(
-                    point=record["trade_date"],
-                    open=self._number(record.get("open")),
-                    high=self._number(record.get("high")),
-                    low=self._number(record.get("low")),
-                    close=close,
-                    volume=self._number(record.get("vol")),
-                    amount=self._number(record.get("amount")),
-                    change_pct=self._number(record.get("pct_chg")),
-                    raw_data=self._json_safe_record(record),
-                )
-            )
-        return rows
 
     def _bars_from_minute_frame(self, frame: Any) -> list[BacktestBar]:
         if frame is None or frame.empty:
@@ -351,32 +420,35 @@ class MootdxBacktestHistoryProvider:
         start_date: date,
         end_date: date,
     ) -> BacktestHistoryResult:
-        if request.timeframe != "1d":
-            raise BacktestHistoryError("mootdx fallback only supports daily simple backtests", request_count=0)
+        if request.timeframe not in {"1d", "1min"}:
+            raise BacktestHistoryError(f"mootdx does not support timeframe: {request.timeframe}", request_count=0)
         disable_process_proxy_settings()
         try:
+            from mootdx.consts import KLINE_1MIN, KLINE_DAILY
             from mootdx.quotes import Quotes
         except ImportError as exc:
             raise BacktestHistoryError("mootdx dependency is not installed", request_count=0) from exc
 
-        count = max(120, request.ma_window * 3, (end_date - start_date).days + 10)
+        count = min(800, max(120, request.ma_window * 3, (end_date - start_date).days + 10))
+        frequency = KLINE_1MIN if request.timeframe == "1min" else KLINE_DAILY
+        frequency_label = "1min" if request.timeframe == "1min" else "daily"
         try:
             client = Quotes.factory(market="std")
             frame = client.bars(
                 symbol=request.symbol,
                 market=self._market(request.symbol, request.asset_type),
-                category=4,
-                count=count,
+                frequency=frequency,
+                offset=count,
             )
         except Exception as exc:
             raise BacktestHistoryError(f"mootdx bars fetch failed: {exc}") from exc
 
-        bars = self._bars_from_frame(frame, start_date=start_date, end_date=end_date)
+        bars = self._bars_from_frame(frame, request=request, start_date=start_date, end_date=end_date)
         return BacktestHistoryResult(
             source=self.source_name,
             bars=bars,
             request_count=1,
-            notes=[f"数据源: MOOTDX bars, request_count=1, rows={len(bars)}, count={count}"],
+            notes=[f"数据源: MOOTDX {frequency_label}, request_count=1, rows={len(bars)}, count={count}"],
         )
 
     def _market(self, symbol: str, asset_type: AssetType) -> int:
@@ -385,15 +457,36 @@ class MootdxBacktestHistoryProvider:
             return 1
         return 0
 
-    def _bars_from_frame(self, frame: Any, *, start_date: date, end_date: date) -> list[BacktestBar]:
+    def _bars_from_frame(
+        self,
+        frame: Any,
+        *,
+        request: SimpleBacktestRequest,
+        start_date: date,
+        end_date: date,
+    ) -> list[BacktestBar]:
         if frame is None or frame.empty:
             return []
         dated = frame.copy()
         date_column = "datetime" if "datetime" in dated.columns else None
         if date_column is None:
             return []
-        dated[date_column] = pd.to_datetime(dated[date_column]).dt.date
-        dated = dated[(dated[date_column] >= start_date) & (dated[date_column] <= end_date)]
+        dated[date_column] = pd.to_datetime(dated[date_column])
+        if request.timeframe == "1min":
+            if request.start_datetime is None or request.end_datetime is None:
+                raise BacktestHistoryError(
+                    "start_datetime and end_datetime are required for 1min backtest",
+                    request_count=0,
+                )
+            dated = dated[
+                (dated[date_column] >= request.start_datetime)
+                & (dated[date_column] <= request.end_datetime)
+            ]
+        else:
+            dated = dated[
+                (dated[date_column].dt.date >= start_date)
+                & (dated[date_column].dt.date <= end_date)
+            ]
         rows = []
         for record in dated.sort_values(date_column).to_dict("records"):
             close = self._number(record.get("close"))
@@ -401,7 +494,13 @@ class MootdxBacktestHistoryProvider:
                 continue
             rows.append(
                 BacktestBar(
-                    point=record[date_column],
+                    point=(
+                        record[date_column].to_pydatetime()
+                        if request.timeframe == "1min" and hasattr(record[date_column], "to_pydatetime")
+                        else record[date_column].date()
+                        if request.timeframe == "1d" and hasattr(record[date_column], "date")
+                        else record[date_column]
+                    ),
                     open=self._number(record.get("open")),
                     high=self._number(record.get("high")),
                     low=self._number(record.get("low")),
@@ -447,15 +546,18 @@ class SimpleBacktestService:
         db: Session,
         *,
         daily_providers: list[BacktestHistoryProvider] | None = None,
-        minute_provider: BacktestHistoryProvider | None = None,
+        minute_providers: list[BacktestHistoryProvider] | None = None,
     ):
         self.db = db
         self.daily_providers = daily_providers or [
-            TushareBacktestHistoryProvider(),
+            TickFlowBacktestHistoryProvider(),
             BaoStockBacktestHistoryProvider(),
             MootdxBacktestHistoryProvider(),
         ]
-        self.minute_provider = minute_provider or TushareBacktestHistoryProvider()
+        self.minute_providers = minute_providers or [
+            MootdxBacktestHistoryProvider(),
+            TushareBacktestHistoryProvider(),
+        ]
 
     def run(self, request: SimpleBacktestRequest) -> SimpleBacktestResponse:
         start_date, end_date = self._date_window(request)
@@ -527,7 +629,7 @@ class SimpleBacktestService:
         start_date: date,
         end_date: date,
     ) -> BacktestHistoryResult:
-        providers = [self.minute_provider] if request.timeframe == "1min" else self.daily_providers
+        providers = self.minute_providers if request.timeframe == "1min" else self.daily_providers
         total_request_count = 0
         notes: list[str] = []
         best_result: BacktestHistoryResult | None = None

@@ -25,7 +25,6 @@ class MarketDataJobService:
             "execution_mode": "celery_task",
             "task_name": "market_data.run_full_refresh",
             "frequency": "daily_tencent_batch_quote",
-            "universe_sync": None,
         }
         job = MarketDataJobRecord(
             job_id=job_id,

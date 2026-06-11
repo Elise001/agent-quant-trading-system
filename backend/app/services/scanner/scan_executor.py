@@ -17,16 +17,15 @@ from app.core.enums import AssetType, BatchStatus, ScanType, Timeframe
 from app.core.time import beijing_now
 from app.db.models import LeaderCandidateRecord, MarketDailyQuoteRecord, ScanJobItemRecord, ScanJobRecord
 from app.schemas.common import new_run_id
+from app.services.daily_feature_window_service import DailyFeatureWindowService
 from app.services.data_fetcher.base import MarketDataFetcher
 from app.services.data_fetcher.batch_realtime import (
-    AShareHubDeepFetcher,
     MairuiBatchFetcher,
     MootdxQuoteFetcher,
     TencentQuoteSnapshotFallback,
 )
 from app.services.data_fetcher.quota import DataSourceQuotaExceeded
 from app.services.data_fetcher.quota_usage import DataSourceQuotaUsageService
-from app.services.daily_feature_window_service import DailyFeatureWindowService
 from app.services.wyckoff_funnel_service import WyckoffFunnelService
 
 
@@ -43,7 +42,6 @@ class ScanCandidate:
     evidence: dict[str, Any] = field(default_factory=dict)
     quote_payload: dict[str, Any] | None = None
     mydata_payload: dict[str, Any] | None = None
-    asharehub_payload: dict[str, Any] | None = None
     errors: list[str] = field(default_factory=list)
 
 
@@ -52,12 +50,10 @@ class DailyLeaderScanExecutor:
     CANDIDATES_PER_SECTOR = 5
     QUOTE_LIMIT = 6
     MYDATA_LIMIT = 6
-    ASHAREHUB_LIMIT = 6
     STRUCTURE_CANDIDATE_LIMIT = 10
     FINAL_LEADER_LIMIT = 8
     TRADING_SESSION_DAILY_LIMITS = {
-        "MAIRUI_MYDATA": 24,
-        "ASHAREHUB": 60,
+        "MAIRUI_MYDATA": 150,
     }
 
     def __init__(
@@ -67,14 +63,12 @@ class DailyLeaderScanExecutor:
         quote_fetcher: MarketDataFetcher | None = None,
         snapshot_fetcher: MarketDataFetcher | None = None,
         mydata_fetcher: MarketDataFetcher | None = None,
-        asharehub_fetcher: MarketDataFetcher | None = None,
         quota_service: DataSourceQuotaUsageService | None = None,
     ):
         self.db = db
         self.quote_fetcher = quote_fetcher or MootdxQuoteFetcher()
         self.snapshot_fetcher = snapshot_fetcher or TencentQuoteSnapshotFallback()
         self.mydata_fetcher = mydata_fetcher or MairuiBatchFetcher()
-        self.asharehub_fetcher = asharehub_fetcher or AShareHubDeepFetcher()
         self.feature_window_service = DailyFeatureWindowService(db, history_providers=[])
         self.wyckoff_funnel_service = WyckoffFunnelService(db)
         self.quota_service = quota_service or DataSourceQuotaUsageService(
@@ -102,7 +96,6 @@ class DailyLeaderScanExecutor:
             self._replace_scan_items(job, candidates, trade_date)
             self._run_quote_validation(job, candidates, trade_date)
             self._run_mydata_enrichment(job, candidates, trade_date)
-            self._run_asharehub_enrichment(job, candidates, trade_date)
             leaders = self._write_leaders(job, candidates)
         except Exception as exc:
             self.db.rollback()
@@ -133,7 +126,6 @@ class DailyLeaderScanExecutor:
             "hot_sector_limit": self.HOT_SECTOR_LIMIT,
             "candidates_per_sector": self.CANDIDATES_PER_SECTOR,
             "mydata_limit": self.MYDATA_LIMIT,
-            "asharehub_limit": self.ASHAREHUB_LIMIT,
         }
         job.scope_json = scope
         self.db.commit()
@@ -239,7 +231,6 @@ class DailyLeaderScanExecutor:
                 "mootdx_quote": self.QUOTE_LIMIT,
                 "tencent_snapshot": self.QUOTE_LIMIT,
                 "mydata_request_count": self.MYDATA_LIMIT * 2,
-                "asharehub_request_count": self.ASHAREHUB_LIMIT * 10,
             },
         }
         job.scope_json = scope
@@ -282,20 +273,6 @@ class DailyLeaderScanExecutor:
             candidate.mydata_payload = payload
             if payload is None:
                 candidate.errors.append("MyData enrichment failed")
-
-    def _run_asharehub_enrichment(self, job: ScanJobRecord, candidates: list[ScanCandidate], trade_date: date) -> None:
-        for candidate in sorted(candidates, key=lambda item: item.local_score, reverse=True)[: self.ASHAREHUB_LIMIT]:
-            payload = self._fetch_with_quota(
-                self.asharehub_fetcher,
-                candidate.symbol,
-                candidate.asset_type,
-                trade_date,
-                job=job,
-                endpoint="deep_enrichment",
-            )
-            candidate.asharehub_payload = payload
-            if payload is None:
-                candidate.errors.append("AShareHub enrichment skipped or failed")
 
     def _write_leaders(self, job: ScanJobRecord, candidates: list[ScanCandidate]) -> list[LeaderCandidateRecord]:
         self.db.execute(delete(LeaderCandidateRecord).where(LeaderCandidateRecord.scan_id == job.scan_id))
@@ -342,7 +319,7 @@ class DailyLeaderScanExecutor:
                     symbol=candidate.symbol,
                     asset_type=candidate.asset_type.value,
                     sector=candidate.sector,
-                    theme=self._string_from_payload(candidate.asharehub_payload, "concept"),
+                    theme=candidate.quote.concept,
                     rank_score=score,
                     reason_json=reason,
                     latest_run_id=item.run_id if item is not None else None,
@@ -373,7 +350,7 @@ class DailyLeaderScanExecutor:
         endpoint: str,
     ) -> dict[str, Any] | None:
         source = str(getattr(fetcher, "source_name", fetcher.__class__.__name__))
-        expected_request_count = {"MAIRUI_MYDATA": 2, "ASHAREHUB": 10}.get(source, 1)
+        expected_request_count = {"MAIRUI_MYDATA": 2}.get(source, 1)
         try:
             self.quota_service.ensure_available(source, request_count=expected_request_count, quota_date=trade_date)
         except DataSourceQuotaExceeded:
@@ -393,8 +370,9 @@ class DailyLeaderScanExecutor:
             )
             return None
         request_count = self._request_count(payload)
+        record_source = self._quota_source(source, payload)
         self.quota_service.record(
-            source=source,
+            source=record_source,
             endpoint=endpoint,
             scope="leader_scan",
             request_count=request_count,
@@ -409,14 +387,12 @@ class DailyLeaderScanExecutor:
         activity = self._clamp((self._number(candidate.quote.turnover_amount) or 0) / 100000000 * 10)
         structure_score = self._structure_score_from_evidence(candidate.evidence)
         mydata = self._mydata_score(candidate.mydata_payload)
-        deep = self._asharehub_score(candidate.asharehub_payload)
         penalty = 15.0 if candidate.errors else 0.0
         score = self._clamp(
             local * 0.24
             + activity * 0.12
-            + structure_score * 0.22
+            + structure_score * 0.34
             + mydata * 0.22
-            + deep * 0.12
             + (100 - penalty) * 0.08
         )
         if self._wyckoff_signal_from_evidence(candidate.evidence) == "OVERHEATED":
@@ -430,18 +406,15 @@ class DailyLeaderScanExecutor:
                 "activity": round(activity, 4),
                 "structure": round(structure_score, 4),
                 "mydata": round(mydata, 4),
-                "asharehub": round(deep, 4),
                 "quality": round(100 - penalty, 4),
             },
             "sources": {
                 "quote": self._source(candidate.quote_payload),
                 "mydata": self._source(candidate.mydata_payload),
-                "asharehub": self._source(candidate.asharehub_payload),
             },
             "coverage": {
                 "quote": self._has_quote_fields(candidate.quote_payload or {}),
                 "mydata": candidate.mydata_payload is not None,
-                "asharehub": candidate.asharehub_payload is not None,
             },
             "moneyflow": self._moneyflow_evidence(candidate),
             "channel_profile": candidate.evidence.get("channel_profile"),
@@ -467,13 +440,6 @@ class DailyLeaderScanExecutor:
                 "source": self._source(candidate.mydata_payload) or "MAIRUI_MYDATA",
                 "trade_date": (candidate.mydata_payload or {}).get("moneyflow_trade_date")
                 or (candidate.mydata_payload or {}).get("trade_date"),
-            }
-        asharehub_flow = self._number((candidate.asharehub_payload or {}).get("main_net_inflow"))
-        if asharehub_flow is not None:
-            return {
-                "main_net_inflow": asharehub_flow,
-                "source": self._source(candidate.asharehub_payload) or "ASHAREHUB",
-                "trade_date": (candidate.asharehub_payload or {}).get("trade_date"),
             }
         return {
             "main_net_inflow": candidate.quote.main_net_inflow,
@@ -579,16 +545,6 @@ class DailyLeaderScanExecutor:
             + max((self._number(payload.get("main_net_inflow")) or 0) / 100000000 * 20, -20)
         )
 
-    def _asharehub_score(self, payload: dict[str, Any] | None) -> float:
-        if not payload:
-            return 0.0
-        return self._clamp(
-            45
-            + (self._number(payload.get("turnover_rate")) or 0) * 2
-            + (self._number(payload.get("volume_ratio")) or 1) * 6
-            + max((self._number(payload.get("main_net_inflow")) or 0) / 100000000 * 20, -20)
-        )
-
     def _quote_evidence(self, record: MarketDailyQuoteRecord) -> dict[str, Any]:
         return {
             "change_pct": record.change_pct,
@@ -611,6 +567,15 @@ class DailyLeaderScanExecutor:
             return max(1, int(raw_data.get("request_count") or 1))
         except (TypeError, ValueError):
             return 1
+
+    def _quota_source(self, source: str, payload: dict[str, Any]) -> str:
+        if source != "MAIRUI_MYDATA":
+            return source
+        raw_data = payload.get("raw_data") if isinstance(payload.get("raw_data"), dict) else {}
+        slot = raw_data.get("mydata_token_slot")
+        if slot in {"primary", "secondary", "tertiary"}:
+            return f"{source}:{slot}"
+        return source
 
     def _source(self, payload: dict[str, Any] | None) -> str | None:
         return str(payload.get("source")) if payload and payload.get("source") else None
