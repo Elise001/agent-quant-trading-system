@@ -219,7 +219,7 @@ class TradingSessionService:
         records = self.db.scalars(
             select(TradingSessionRunRecord)
             .where(TradingSessionRunRecord.trade_date == target_date)
-            .order_by(TradingSessionRunRecord.created_at.desc())
+            .order_by(TradingSessionRunRecord.created_at.desc(), TradingSessionRunRecord.id.desc())
         ).all()
         latest_by_phase = {}
         for record in records:
@@ -234,7 +234,7 @@ class TradingSessionService:
                 TradingSessionRunRecord.session_phase == phase,
                 TradingSessionRunRecord.trade_date == trade_date,
             )
-            .order_by(TradingSessionRunRecord.created_at.desc())
+            .order_by(TradingSessionRunRecord.created_at.desc(), TradingSessionRunRecord.id.desc())
         )
 
     def _effective_trade_date(self, requested_trade_date: date | None = None) -> date:
@@ -1344,7 +1344,7 @@ class TradingSessionService:
         records = self.db.scalars(
             select(TradingSessionRunRecord)
             .where(TradingSessionRunRecord.trade_date == trade_date)
-            .order_by(TradingSessionRunRecord.created_at.desc())
+            .order_by(TradingSessionRunRecord.created_at.desc(), TradingSessionRunRecord.id.desc())
         ).all()
         latest_by_phase = {}
         for record in records:

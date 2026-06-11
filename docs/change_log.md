@@ -1,5 +1,13 @@
 # 变更记录
 
+## 2026-06-11 本地数据库升级到最新 schema
+
+- 将本地 PostgreSQL 运行库从 Alembic `f8a7c6d5e4b3` 升级到 head `5c7d9e1f2a30`。
+- 补齐 `market_daily_quotes.moneyflow_source`、`market_daily_quotes.moneyflow_trade_date`、`recommendation_performance.hit_policy` 的 ORM 索引声明，使 SQLAlchemy model 与已执行迁移保持一致。
+- 修复交易阶段最新运行记录只按 `created_at` 排序导致同时间戳记录选择不稳定的问题，追加 `id` 倒序作为决胜排序。
+- 修复 Vite dev server 代理目标使用 `localhost` 时可能转发失败的问题，统一代理到 `127.0.0.1:8000`。
+- 验证：Alembic `current` 等于 `heads`，运行库 schema 校验通过，`alembic check` 通过，后端全量回归 `254 passed`。
+
 ## 2026-06-11 交易决策系统收敛
 
 - 决策枚举改为 `BUY / CONDITIONAL_BUY / HOLD / REDUCE / SELL / REJECT`。
