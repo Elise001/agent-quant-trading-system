@@ -1055,10 +1055,15 @@ class TradingSessionService:
         if rows:
             return [
                 self._leader_candidate_row(row, quotes.get(row.symbol, {}))
-                for row in rows[:limit]
-            ]
+                for row in rows
+                if not self._is_pre_market_chase_risk((quotes.get(row.symbol, {}) or {}).get("change_pct"))
+            ][:limit]
         quote_rows = list(quotes.values())
-        return [self._quote_candidate(row, "market_daily_quotes") for row in quote_rows[:limit]]
+        return [
+            self._quote_candidate(row, "market_daily_quotes")
+            for row in quote_rows
+            if not self._is_pre_market_chase_risk(row.get("change_pct"))
+        ][:limit]
 
     def _leader_candidate_row(self, row: LeaderCandidateRecord, quote: dict[str, Any]) -> dict[str, Any]:
         reason = row.reason_json if isinstance(row.reason_json, dict) else {}
@@ -1104,6 +1109,8 @@ class TradingSessionService:
             "signal_summary": reason.get("signal_summary"),
             "source": "hot_stocks",
         }
+        if self._is_pre_market_chase_risk(change_pct):
+            payload["risk_warnings"] = ["前一交易日接近涨停，盘前不作为追价候选。"]
         payload["recommendation_reasons"] = self._recommendation_reasons(payload, reason)
         payload["buy_point"] = self._buy_point(payload, phase="PRE_MARKET")
         return payload
@@ -1176,11 +1183,7 @@ class TradingSessionService:
                 item["fund_flow_status"] = flow.status
                 item["fund_flow_trade_date"] = flow.trade_date.isoformat()
                 item["leader_stock"] = flow.leader_stock
-            item["reason"] = (
-                "按板块平均涨跌幅、成交额和真实日级板块资金流排序。"
-                if flow is not None
-                else "按板块平均涨跌幅和成交额排序；资金流未覆盖。"
-            )
+            item["reason"] = "日级板块资金流已覆盖。" if flow is not None else None
             result.append(item)
         return sorted(
             result,
@@ -1216,6 +1219,8 @@ class TradingSessionService:
             "reason": "盘前结构候选，实时确认后直接形成交易决策。",
             "source": source,
         }
+        if self._is_pre_market_chase_risk(quote.get("change_pct")):
+            payload["risk_warnings"] = ["前一交易日接近涨停，盘前不作为追价候选。"]
         payload["recommendation_reasons"] = self._recommendation_reasons(payload, payload["reason"])
         payload["buy_point"] = self._buy_point(payload, phase="PRE_MARKET")
         return payload
@@ -1252,7 +1257,9 @@ class TradingSessionService:
         inflow = self._number(candidate.get("main_net_inflow"))
         if score is not None and score >= 80:
             reasons.append("综合评分靠前")
-        if change_pct is not None and change_pct > 0:
+        if change_pct is not None and change_pct >= 9.5:
+            reasons.append("前日接近涨停，禁止追价")
+        elif change_pct is not None and change_pct > 0:
             reasons.append(f"日涨跌幅{change_pct:.2f}%")
         if turnover is not None and turnover > 0:
             reasons.append("成交额有支撑")
@@ -1273,6 +1280,10 @@ class TradingSessionService:
         if not reasons:
             reasons.append("盘前宽表候选")
         return list(dict.fromkeys(reasons))[:5]
+
+    def _is_pre_market_chase_risk(self, change_pct: Any) -> bool:
+        value = self._number(change_pct)
+        return value is not None and value >= 9.5
 
     def _structure_payload(self, raw: dict[str, Any]) -> dict[str, Any]:
         feature_window = raw.get("feature_window") if isinstance(raw.get("feature_window"), dict) else {}

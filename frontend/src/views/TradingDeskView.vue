@@ -95,7 +95,6 @@ const selected = ref<WyckoffSignalDetail | null>(null);
 const sourceHealth = ref<DataSourceHealthItem[]>([]);
 const historyCoverage = ref<WyckoffHistoryCoverage | null>(null);
 const signalView = ref<'OPPORTUNITY' | 'WATCH' | 'RISK'>('OPPORTUNITY');
-const researchTab = ref<'DECISION' | 'CHANGES' | 'REGISTRY'>('DECISION');
 const backfillRunId = ref('');
 const chartEl = ref<HTMLDivElement | null>(null);
 let chart: echarts.ECharts | null = null;
@@ -150,11 +149,6 @@ function summaryText(value: unknown, fallback = '待运行') {
 function number(value: unknown) {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function researchPercent(value: unknown) {
-  const parsed = number(value);
-  return value === null || value === undefined ? '-' : `${(parsed * 100).toFixed(1)}%`;
 }
 
 function ratio(value: unknown, total: unknown) {
@@ -420,52 +414,23 @@ onBeforeUnmount(() => {
       </DataPanel>
     </section>
 
-    <section class="research-lab">
-      <header class="research-head">
-        <div>
-          <span>策略研究室</span>
-          <h2>专业研究与策略审计</h2>
-          <p>{{ research?.verdict || '等待信号样本与影子策略数据' }}</p>
-        </div>
-        <div class="research-state">
-          <StatusBadge :label="research?.recommended_mode === 'ON' ? '建议小流量启用' : '建议影子观察'" :tone="research?.readiness === 'HIGH' ? 'success' : 'warning'" />
-          <strong>{{ research?.readiness || 'LOW' }}</strong>
-        </div>
-      </header>
-
-      <nav class="research-tabs" aria-label="策略研究分类">
-        <button type="button" :class="{ active: researchTab === 'DECISION' }" @click="researchTab = 'DECISION'">启用判断</button>
-        <button type="button" :class="{ active: researchTab === 'CHANGES' }" @click="researchTab = 'CHANGES'">候选差异 <b>{{ research?.changes.length || 0 }}</b></button>
-        <button type="button" :class="{ active: researchTab === 'REGISTRY' }" @click="researchTab = 'REGISTRY'">信号注册表 <b>{{ registry.length }}</b></button>
-      </nav>
-
-      <div v-if="researchTab === 'DECISION'" class="research-decision">
-        <div class="research-metrics">
-          <article><span>有效样本</span><strong>{{ number(research?.metrics.total_samples) }}</strong><small>目标 ≥ 100</small></article>
-          <article><span>成熟分组</span><strong>{{ number(research?.metrics.mature_cells) }}</strong><small>单组 ≥ 30</small></article>
-          <article><span>加权胜率</span><strong>{{ researchPercent(research?.metrics.weighted_hit_rate) }}</strong><small>按样本加权</small></article>
-          <article><span>候选重合</span><strong>{{ researchPercent(research?.metrics.overlap_rate) }}</strong><small>目标 ≥ 60%</small></article>
-        </div>
-        <div class="research-actions">
-          <span>下一步</span>
-          <ul><li v-for="item in research?.action_items || []" :key="item">{{ item }}</li></ul>
-        </div>
+    <section class="research-summary">
+      <div>
+        <span>策略研究室</span>
+        <h2>结构策略审计已迁入研究室</h2>
+        <p>{{ research?.verdict || '等待信号样本与影子策略数据' }}</p>
       </div>
-
-      <el-table v-else-if="researchTab === 'CHANGES'" :data="research?.changes || []" height="250" empty-text="本轮静态与动态策略没有候选差异">
-        <el-table-column label="变化" width="100"><template #default="{ row }"><StatusBadge :label="row.change_type === 'ADDED' ? '动态新增' : '动态移除'" :tone="row.change_type === 'ADDED' ? 'success' : 'warning'" /></template></el-table-column>
-        <el-table-column label="股票" min-width="180"><template #default="{ row }"><strong class="stock-name">{{ row.name }}</strong><span class="stock-code">{{ row.symbol }}</span></template></el-table-column>
-        <el-table-column label="解释" min-width="260"><template #default="{ row }">{{ row.change_type === 'ADDED' ? '健康度权重使其进入动态候选，应检查是否改善后续收益。' : '动态策略将其降出候选，应检查是否减少回撤或错失收益。' }}</template></el-table-column>
-      </el-table>
-
-      <el-table v-else :data="registry" height="250" empty-text="暂无注册表数据">
-        <el-table-column label="信号" min-width="120"><template #default="{ row }">{{ labelText(row.signal_type, signalLabels, '未知信号') }}</template></el-table-column>
-        <el-table-column label="轨道" width="90"><template #default="{ row }">{{ row.track === 'Trend' ? '趋势轨' : '吸筹轨' }}</template></el-table-column>
-        <el-table-column label="状态" width="100"><template #default="{ row }"><StatusBadge :label="labelText(row.status, statusLabels, '未知状态')" :tone="statusTone(row.status)" /></template></el-table-column>
-        <el-table-column label="权重" width="80"><template #default="{ row }">{{ number(row.weight_multiplier).toFixed(2) }}</template></el-table-column>
-        <el-table-column prop="sample_count" label="样本" width="72" />
-        <el-table-column prop="reason" label="启停依据" min-width="260" show-overflow-tooltip />
-      </el-table>
+      <div class="research-summary__metrics">
+        <article><span>有效样本</span><strong>{{ number(research?.metrics.total_samples) }}</strong></article>
+        <article><span>候选差异</span><strong>{{ number(research?.changes.length) }}</strong></article>
+        <article><span>注册信号</span><strong>{{ registry.length }}</strong></article>
+      </div>
+      <div class="research-summary__actions">
+        <StatusBadge :label="research?.recommended_mode === 'ON' ? '建议小流量启用' : '建议影子观察'" :tone="research?.readiness === 'HIGH' ? 'success' : 'warning'" />
+        <RouterLink to="/strategy-validation?tab=structure">
+          <el-button type="primary">查看结构策略</el-button>
+        </RouterLink>
+      </div>
     </section>
   </main>
 </template>
@@ -493,28 +458,16 @@ onBeforeUnmount(() => {
 .stock-name { color: var(--aq-text); font-size: 13px; }
 .stock-code { margin-top: 2px; color: var(--aq-text-muted); font-family: var(--aq-font-number); font-size: 11px; letter-spacing: .04em; }
 .lower-grid { display: grid; grid-template-columns: minmax(380px, .8fr) minmax(620px, 1.6fr); gap: 14px; }
-.research-lab { overflow: hidden; border: 1px solid rgba(88, 111, 255, .18); border-radius: 14px; background: linear-gradient(145deg, rgba(247, 249, 255, .98), rgba(255, 255, 255, .98)); box-shadow: 0 16px 44px rgba(35, 51, 100, .08); }
-.research-head { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 18px 20px 14px; color: #f8faff; background: radial-gradient(circle at 75% 0, rgba(111, 127, 255, .5), transparent 40%), linear-gradient(125deg, #18234b, #3446a8); }
-.research-head span { color: #aebcff; font-size: 11px; font-weight: 800; letter-spacing: .16em; }
-.research-head h2 { margin: 4px 0 2px; font-size: 20px; }
-.research-head p { margin: 0; color: rgba(241, 244, 255, .76); font-size: 12px; }
-.research-state { display: flex; align-items: center; gap: 10px; }
-.research-state strong { font-family: var(--aq-font-number); font-size: 18px; letter-spacing: .08em; }
-.research-tabs { display: flex; gap: 6px; padding: 10px 12px 0; }
-.research-tabs button { padding: 8px 13px; color: var(--aq-text-muted); font: inherit; font-size: 12px; font-weight: 800; border: 0; border-radius: 8px; background: transparent; cursor: pointer; }
-.research-tabs button.active { color: #3348d4; background: #edf0ff; }
-.research-tabs b { margin-left: 4px; font-family: var(--aq-font-number); }
-.research-decision { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(280px, .7fr); gap: 12px; padding: 12px; }
-.research-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-.research-metrics article { min-width: 0; padding: 14px; border: 1px solid #e4e8f8; border-radius: 10px; background: #fff; }
-.research-metrics span, .research-metrics strong, .research-metrics small { display: block; }
-.research-metrics span { color: var(--aq-text-muted); font-size: 11px; }
-.research-metrics strong { margin: 7px 0 3px; color: #24348e; font-family: var(--aq-font-number); font-size: 24px; }
-.research-metrics small { color: #98a0b8; font-size: 10px; }
-.research-actions { padding: 13px 15px; border-radius: 10px; background: #eef1ff; }
-.research-actions > span { color: #5260a8; font-size: 11px; font-weight: 800; }
-.research-actions ul { display: grid; gap: 7px; margin: 9px 0 0; padding: 0; list-style: none; }
-.research-actions li { color: #33405f; font-size: 12px; line-height: 1.45; }
+.research-summary { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(360px, 1.15fr) auto; align-items: center; gap: 14px; padding: 14px 16px; color: #f8faff; border-radius: 12px; background: radial-gradient(circle at 78% 0, rgba(111, 127, 255, .48), transparent 42%), linear-gradient(125deg, #18234b, #3446a8); box-shadow: 0 16px 44px rgba(35, 51, 100, .08); }
+.research-summary span, .research-summary h2, .research-summary p { display: block; margin: 0; }
+.research-summary > div:first-child > span { color: #aebcff; font-size: 11px; font-weight: 800; letter-spacing: .16em; }
+.research-summary h2 { margin-top: 4px; font-size: 18px; }
+.research-summary p { margin-top: 4px; overflow: hidden; color: rgba(241, 244, 255, .76); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.research-summary__metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.research-summary__metrics article { min-width: 0; padding: 10px 12px; border: 1px solid rgba(255,255,255,.16); border-radius: 8px; background: rgba(255,255,255,.1); }
+.research-summary__metrics span { color: rgba(241,244,255,.72); font-size: 11px; }
+.research-summary__metrics strong { display: block; margin-top: 5px; font-family: var(--aq-font-number); font-size: 20px; }
+.research-summary__actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
 .chart { width: 100%; height: 410px; }
 .trade-strip { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
 .trade-strip div { min-width: 0; padding: 10px 12px; background: var(--aq-surface-subtle); border: 1px solid var(--aq-border-subtle); border-radius: 6px; }
@@ -525,7 +478,7 @@ onBeforeUnmount(() => {
 .phase-list { display: grid; gap: 7px; }
 .phase-row { display: grid; grid-template-columns: 112px 90px minmax(0, 1fr); align-items: center; gap: 8px; min-height: 42px; padding: 8px 10px; border-bottom: 1px solid var(--aq-border-subtle); }
 .phase-row span:last-child { overflow: hidden; color: var(--aq-text-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-@media (max-width: 1120px) { .desk-grid, .lower-grid, .research-decision { grid-template-columns: 1fr; } }
+@media (max-width: 1120px) { .desk-grid, .lower-grid, .research-summary { grid-template-columns: 1fr; } }
 @media (max-width: 760px) { .coverage-card { grid-template-columns: 1fr; } }
-@media (max-width: 640px) { .desk-head, .research-head { align-items: stretch; flex-direction: column; } .actions, .quota-strip { display: grid; grid-template-columns: 1fr; } .signal-switch, .research-metrics { grid-template-columns: 1fr 1fr; } .trade-strip { grid-template-columns: 1fr; } .phase-row { grid-template-columns: 1fr auto; } .phase-row span:last-child { grid-column: 1 / -1; } }
+@media (max-width: 640px) { .desk-head { align-items: stretch; flex-direction: column; } .actions, .quota-strip, .research-summary__actions { display: grid; grid-template-columns: 1fr; } .signal-switch, .research-summary__metrics { grid-template-columns: 1fr; } .trade-strip { grid-template-columns: 1fr; } .phase-row { grid-template-columns: 1fr auto; } .phase-row span:last-child { grid-column: 1 / -1; } }
 </style>

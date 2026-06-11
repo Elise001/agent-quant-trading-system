@@ -363,20 +363,11 @@ async function handlePublish(model: MlModelVersionItem) {
 </script>
 
 <template>
-  <main class="aq-page aq-page--wide">
-    <header class="aq-page-head">
-      <div>
-        <h1 class="aq-page-title">规则管理</h1>
-        <p class="aq-page-subtitle">只读展示当前规则、版本记录、候选规则、回测结果和人工审核状态</p>
-      </div>
-      <div class="head-tags">
-        <el-tag type="success">只读</el-tag>
-      </div>
-    </header>
-
+  <main class="rule-management-page">
     <el-alert v-if="error" :title="error" type="error" show-icon :closable="false" />
-    <DataPanel title="规则健康" subtitle="收益风险、IC 与分位收益的首屏结论">
+    <DataPanel title="规则健康" subtitle="收益风险、IC 与分位收益">
       <template #actions>
+        <el-tag type="success">只读</el-tag>
         <el-tag :type="healthLevelType">{{ healthLevelText }}</el-tag>
         <el-tag type="info">{{ horizonText(ruleMetrics?.horizon) }}</el-tag>
         <el-tag type="success">样本 {{ ruleMetrics?.summary.sample_count ?? 0 }}</el-tag>
@@ -679,9 +670,9 @@ async function handlePublish(model: MlModelVersionItem) {
 </template>
 
 <style scoped>
-.head-tags {
-  display: flex;
-  gap: 8px;
+.rule-management-page {
+  display: grid;
+  gap: 12px;
 }
 
 .model-overview {
@@ -699,7 +690,7 @@ async function handlePublish(model: MlModelVersionItem) {
 }
 
 .metrics-overview.compact article {
-  min-height: 92px;
+  min-height: 76px;
 }
 
 .health-strip {
@@ -707,9 +698,9 @@ async function handlePublish(model: MlModelVersionItem) {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  min-height: 74px;
-  margin-bottom: 14px;
-  padding: 14px;
+  min-height: 62px;
+  margin-bottom: 12px;
+  padding: 12px 14px;
   background: color-mix(in srgb, var(--aq-info) 8%, var(--aq-surface));
   border: 1px solid var(--aq-border-subtle);
   border-left: 4px solid var(--aq-info);
@@ -751,7 +742,7 @@ async function handlePublish(model: MlModelVersionItem) {
   min-width: 0;
   overflow: hidden;
   color: var(--aq-text-strong);
-  font-size: 18px;
+  font-size: 17px;
   line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -772,7 +763,7 @@ async function handlePublish(model: MlModelVersionItem) {
 .metrics-overview article,
 .model-detail article {
   min-width: 0;
-  padding: 13px;
+  padding: 11px 12px;
   background: var(--aq-surface);
   border: 1px solid var(--aq-border-subtle);
   border-radius: var(--aq-radius-sm);
@@ -792,14 +783,14 @@ async function handlePublish(model: MlModelVersionItem) {
   display: block;
   color: var(--aq-text-strong);
   font-family: var(--aq-font-number);
-  font-size: 24px;
+  font-size: 22px;
 }
 
 .metrics-overview strong {
   display: block;
   color: var(--aq-text-strong);
   font-family: var(--aq-font-number);
-  font-size: 22px;
+  font-size: 20px;
 }
 
 .metrics-warning {
@@ -822,7 +813,7 @@ async function handlePublish(model: MlModelVersionItem) {
 
 .chart-card {
   min-width: 0;
-  padding: 12px;
+  padding: 11px;
   background: var(--aq-surface);
   border: 1px solid var(--aq-border-subtle);
   border-radius: var(--aq-radius-sm);
@@ -844,13 +835,13 @@ async function handlePublish(model: MlModelVersionItem) {
 
 .mini-chart {
   width: 100%;
-  height: 220px;
+  height: 170px;
 }
 
 .chart-empty {
   display: grid;
   width: 100%;
-  height: 220px;
+  height: 170px;
   place-items: center;
   color: var(--aq-text-muted);
   font-size: 13px;
@@ -863,8 +854,8 @@ async function handlePublish(model: MlModelVersionItem) {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
-  margin-top: 14px;
-  padding-top: 12px;
+  margin-top: 12px;
+  padding-top: 10px;
   border-top: 1px solid var(--aq-border-subtle);
 }
 

@@ -186,6 +186,18 @@ function formatSectorMoney(row: JsonRecord) {
   return row.main_net_inflow === null || row.main_net_inflow === undefined ? '资金流未覆盖' : formatMoney(row.main_net_inflow);
 }
 
+function sectorMetaText(row: JsonRecord) {
+  const rows = [
+    `股票 ${rawText(row.symbols_count, '0')}`,
+    `均涨跌 ${formatPercent(row.avg_change_pct)}`,
+    `成交额 ${formatMoney(row.turnover_amount)}`
+  ];
+  if (row.main_net_inflow !== null && row.main_net_inflow !== undefined) {
+    rows.push(`主力净流入 ${formatSectorMoney(row)}`);
+  }
+  return rows.join(' · ');
+}
+
 function dependencyLabel(value: unknown) {
   const key = rawText(value, '');
   return dependencyText[key] || key;
@@ -198,6 +210,11 @@ function dependencyLabels(value: unknown) {
 
 function reasonTags(row: JsonRecord) {
   return asStringArray(row.recommendation_reasons).slice(0, 4);
+}
+
+function detailPath(row: JsonRecord) {
+  const runId = rawText(row.analysis_run_id || row.latest_run_id, '');
+  return runId && runId.length >= 24 ? `/analysis/${runId}` : '';
 }
 
 function buyPointText(row: JsonRecord) {
@@ -362,6 +379,13 @@ function openSymbol(symbol: unknown) {
   }
 }
 
+function openDetail(row: JsonRecord) {
+  const path = detailPath(row);
+  if (path) {
+    router.push(path);
+  }
+}
+
 function openReview() {
   router.push('/review');
 }
@@ -446,8 +470,8 @@ onMounted(loadRuns);
                   <div class="sector-list">
                     <article v-for="item in sectorRows" :key="rawText(item.sector)" class="sector-item">
                       <strong>{{ rawText(item.sector) }}</strong>
-                      <span>股票 {{ rawText(item.symbols_count, '0') }} · 均涨跌 {{ formatPercent(item.avg_change_pct) }} · 主力净流入 {{ formatSectorMoney(item) }}</span>
-                      <p>{{ rawText(item.reason, '暂无归因') }}</p>
+                      <span>{{ sectorMetaText(item) }}</span>
+                      <p v-if="rawText(item.reason, '')">{{ rawText(item.reason) }}</p>
                     </article>
                     <p v-if="!sectorRows.length" class="empty-note">暂无板块热门输出</p>
                   </div>
@@ -457,7 +481,8 @@ onMounted(loadRuns);
                   <el-table :data="hotStockRows" size="small" empty-text="暂无个股热门">
                     <el-table-column label="股票" min-width="150" fixed>
                       <template #default="{ row }">
-                        <el-button link type="primary" @click="openSymbol(row.symbol)">{{ stockLabel(row) }}</el-button>
+                        <el-button v-if="detailPath(row)" link type="primary" @click="openDetail(row)">{{ stockLabel(row) }}</el-button>
+                        <span v-else>{{ stockLabel(row) }}</span>
                       </template>
                     </el-table-column>
                     <el-table-column prop="sector" label="板块" min-width="110" show-overflow-tooltip />

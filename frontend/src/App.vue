@@ -78,7 +78,7 @@ watch(themeMode, applyTheme);
         </RouterLink>
         <RouterLink to="/strategy-validation" class="nav-link">
           <el-icon><DataAnalysis /></el-icon>
-          <span>策略验证</span>
+          <span>策略研究室</span>
         </RouterLink>
         <RouterLink to="/watchlist" class="nav-link">
           <el-icon><Star /></el-icon>

@@ -385,6 +385,7 @@ def test_trading_session_pre_market_generates_recommendation_schema():
     assert payload["output_summary"]["hot_sectors"][0]["sector"] == "半导体"
     assert payload["output_summary"]["hot_sectors"][0]["main_net_inflow"] is None
     assert payload["output_summary"]["hot_sectors"][0]["fund_flow_status"] == "UNCOVERED"
+    assert payload["output_summary"]["hot_sectors"][0]["reason"] is None
     assert payload["output_summary"]["hot_stocks"][0]["symbol"] == "000001"
     assert payload["output_summary"]["hot_stocks"][0]["recommendation_reasons"]
     assert payload["output_summary"]["hot_stocks"][0]["buy_point"]["mode"] == "OBSERVE_RANGE"
@@ -501,6 +502,51 @@ def test_trading_session_pre_market_prefers_target_date_quotes_over_previous_day
     assert payload["output_summary"]["hot_stocks"][0]["symbol"] == "000002"
     assert payload["output_summary"]["hot_stocks"][0]["name"] == "今日样本"
     assert payload["output_summary"]["hot_stocks"][0]["change_pct"] == 5.6
+
+
+def test_trading_session_pre_market_filters_prior_limit_up_chase_candidates():
+    db = _db_session()
+    db.add_all(
+        [
+            MarketDailyQuoteRecord(
+                symbol="000001",
+                name="前日涨停",
+                asset_type=AssetType.A_SHARE.value,
+                trade_date=date(2026, 6, 11),
+                latest_price=10,
+                change_pct=9.99,
+                turnover_amount=5000000,
+                volume=50000,
+                main_net_inflow=500000,
+                sector="半导体",
+                source="TEST",
+                raw_data_json={},
+            ),
+            MarketDailyQuoteRecord(
+                symbol="000002",
+                name="温和强势",
+                asset_type=AssetType.A_SHARE.value,
+                trade_date=date(2026, 6, 11),
+                latest_price=12,
+                change_pct=4.8,
+                turnover_amount=3000000,
+                volume=30000,
+                main_net_inflow=300000,
+                sector="半导体",
+                source="TEST",
+                raw_data_json={},
+            ),
+        ]
+    )
+    db.commit()
+
+    payload = TradingSessionService(db, sector_fund_flow_service=NoopSectorFundFlowService()).run_phase(
+        "PRE_MARKET", date(2026, 6, 11)
+    )
+
+    symbols = [item["symbol"] for item in payload["output_summary"]["hot_stocks"]]
+    assert "000001" not in symbols
+    assert "000002" in symbols
 
 
 def test_trading_session_pre_market_does_not_default_to_future_quote_date(monkeypatch):

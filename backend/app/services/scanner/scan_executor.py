@@ -513,6 +513,8 @@ class DailyLeaderScanExecutor:
     def _is_eligible_record(self, record: MarketDailyQuoteRecord) -> bool:
         if record.latest_price is None or record.volume is None or record.turnover_amount is None:
             return False
+        if self._is_pre_market_chase_risk(record.change_pct):
+            return False
         try:
             validate_beginner_symbol(record.symbol, AssetType(record.asset_type))
             validate_beginner_price({"latest_price": record.latest_price, "symbol": record.symbol})
@@ -544,6 +546,7 @@ class DailyLeaderScanExecutor:
             structure_bonus += 12
         if signal == "OVERHEATED" or channel.get("primary_channel") == "OVERHEATED":
             structure_bonus -= 35
+        chase_penalty = 45 if self._is_pre_market_chase_risk(record.change_pct) else 0
         return (
             (self._number(record.change_pct) or 0) * 8
             + (self._number(record.volume_ratio) or 1) * 4
@@ -551,7 +554,12 @@ class DailyLeaderScanExecutor:
             + (self._number(record.turnover_amount) or 0) / 100000000 * 5
             + max((self._number(record.main_net_inflow) or 0) / 100000000 * 8, -20)
             + structure_bonus
+            - chase_penalty
         )
+
+    def _is_pre_market_chase_risk(self, change_pct: Any) -> bool:
+        value = self._number(change_pct)
+        return value is not None and value >= 9.5
 
     def _structure_evidence(self, record: MarketDailyQuoteRecord, trade_date: date) -> dict[str, Any]:
         normalized = {
