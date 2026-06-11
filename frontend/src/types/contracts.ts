@@ -324,6 +324,7 @@ export interface TaskRunDetail {
   status: TaskStatus;
   created_at: string;
   updated_at: string;
+  context?: Record<string, unknown>;
   events: TaskTimelineEvent[];
 }
 
@@ -1215,6 +1216,20 @@ export interface WyckoffSignalItem {
   stop_loss_price?: number | null;
 }
 
+export interface WyckoffHistoryCoverage {
+  trade_date: string;
+  universe_count: number;
+  symbols_with_quotes: number;
+  at_least_20: number;
+  at_least_60: number;
+  at_least_120: number;
+  at_least_200: number;
+  recommended_coverage: number;
+  missing_recommended: number;
+  recommended_bars: number;
+  latest_task?: TaskRunDetail | null;
+}
+
 export interface WyckoffHealthItem {
   trade_date: string;
   signal_type: string;
@@ -1234,6 +1249,37 @@ export interface WyckoffHealthItem {
   big_loss_rate?: number | null;
   avg_mfe?: number | null;
   avg_mae?: number | null;
+}
+
+export interface WyckoffSignalRegistryItem {
+  signal_type: string;
+  track: 'Trend' | 'Accum' | string;
+  status: 'OBSERVING' | 'ENABLED' | 'DOWNWEIGHTED' | 'DISABLED' | string;
+  weight_multiplier: number;
+  sample_count: number;
+  hit_rate?: number | null;
+  avg_return?: number | null;
+  reason: string;
+  updated_at: string;
+}
+
+export interface WyckoffPolicyAudit {
+  run_id: string;
+  trade_date: string;
+  source_run_id?: string | null;
+  static_selection: string[];
+  dynamic_selection: string[];
+  added_symbols: string[];
+  removed_symbols: string[];
+  metrics: Record<string, unknown>;
+}
+
+export interface WyckoffTrackAllocation extends Record<string, unknown> {
+  total_cap?: number;
+  trend_quota?: number;
+  accum_quota?: number;
+  market_regime?: string;
+  track_weights?: Record<string, number>;
 }
 
 export interface DataSourceTokenState {
@@ -1268,10 +1314,20 @@ export interface WyckoffDashboard {
   phase_status: Array<Record<string, unknown>>;
   signals: WyckoffSignalItem[];
   health: WyckoffHealthItem[];
+  policy: Record<string, unknown>;
+  signal_registry: WyckoffSignalRegistryItem[];
+  shadow_audit?: WyckoffPolicyAudit | null;
+  track_allocation: WyckoffTrackAllocation;
+  funnel_layers: Array<Record<string, unknown>>;
 }
 
 export interface WyckoffSignalDetail extends WyckoffSignalItem {
   evidence: Record<string, unknown>;
+  evidence_cn: Record<string, unknown>;
+  channel_evidence: Array<Record<string, unknown>>;
+  exit_warnings: Array<Record<string, unknown>>;
+  dynamic_weight: number;
+  dynamic_weight_source: string;
   outcome: Record<string, unknown>;
   bars: Array<{
     date: string;

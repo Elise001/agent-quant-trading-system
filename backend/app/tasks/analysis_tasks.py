@@ -1,4 +1,5 @@
 import asyncio
+from datetime import date
 
 from app.core.config import get_settings
 from app.core.enums import BatchStatus
@@ -8,6 +9,8 @@ from app.services.analysis_batch_service import BatchAnalysisService
 from app.services.event_job_service import EventJobService
 from app.services.market_data.market_data_job_service import MarketDataJobService
 from app.services.market_data.market_data_refresh_worker import MarketDataRefreshWorker
+from app.services.audit_log_service import AuditLogService
+from app.services.wyckoff_history_service import WyckoffHistoryBackfillService
 from app.tasks.celery_app import celery_app
 
 
@@ -44,6 +47,7 @@ def run_full_refresh(job_id: str) -> dict[str, str]:
         job = MarketDataJobService(db).get_job(job_id)
         return {"job_id": job_id, "status": str((job or {}).get("status") or "UNKNOWN")}
     except Exception as exc:
+        db.rollback()
         MarketDataJobService(db).mark_job_failed(job_id, str(exc))
         return {"job_id": job_id, "status": "FAILED"}
     finally:
@@ -67,5 +71,38 @@ def run_event_fetch(job_id: str) -> dict[str, str]:
             record.finished_at = beijing_now()
             db.commit()
         return {"job_id": job_id, "status": "FAILED", "error": str(exc)}
+    finally:
+        db.close()
+
+
+@celery_app.task(name="wyckoff.run_history_backfill")
+def run_wyckoff_history_backfill(
+    run_id: str,
+    trade_date: str,
+    min_bars: int = 120,
+    batch_size: int = 50,
+    max_symbols: int = 5000,
+) -> dict[str, str | int]:
+    db = SessionLocal()
+    audit = AuditLogService(db)
+    try:
+        result = WyckoffHistoryBackfillService(db).backfill_until_complete(
+            trade_date=date.fromisoformat(trade_date),
+            min_bars=min_bars,
+            batch_size=batch_size,
+            max_symbols=max_symbols,
+        )
+        audit.update_task_context(run_id=run_id, context={"result": result})
+        audit.mark_task_success(run_id=run_id)
+        return {
+            "run_id": run_id,
+            "status": "SUCCESS",
+            "requested": int(result.get("requested") or 0),
+            "inserted_rows": int(result.get("inserted_rows") or 0),
+        }
+    except Exception as exc:
+        db.rollback()
+        audit.mark_task_failed(run_id=run_id, error_message=str(exc))
+        return {"run_id": run_id, "status": "FAILED"}
     finally:
         db.close()

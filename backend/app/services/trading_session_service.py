@@ -55,14 +55,14 @@ PHASE_REQUIRED_INPUTS = {
     "POST_MARKET": ["recommendation_performance", "market_daily_quotes"],
 }
 PHASE_OUTPUT_LABELS = {
-    "PRE_MARKET": "上一交易日收盘板块热门和个股热门",
+    "PRE_MARKET": "最新日行情宽表板块热门和个股热门",
     "CALL_AUCTION": "集合竞价实时快照和实际推荐股票",
     "MIDDAY": "午间实时快照",
     "CLOSING": "收盘实时快照",
     "POST_MARKET": "盘后复盘和学习样本状态",
 }
 REALTIME_PHASES = {"CALL_AUCTION", "MIDDAY", "CLOSING"}
-LEADER_LIMIT = 20
+LEADER_LIMIT = 8
 REALTIME_SYMBOL_LIMIT = 20
 CALL_AUCTION_UNIVERSE_LIMIT = 60
 CALL_AUCTION_RECOMMENDATION_LIMIT = 5
@@ -95,7 +95,12 @@ class TradingSessionService:
         if normalized_phase not in SESSION_PHASES:
             raise ValueError(f"unsupported trading session phase: {phase}")
         target_date = self._effective_trade_date(trade_date)
-        basis_date = self._basis_trade_date(target_date) if normalized_phase in {"PRE_MARKET", "CALL_AUCTION"} else target_date
+        if normalized_phase == "PRE_MARKET":
+            basis_date = self._pre_market_basis_trade_date(target_date)
+        elif normalized_phase == "CALL_AUCTION":
+            basis_date = self._basis_trade_date(target_date)
+        else:
+            basis_date = target_date
         existing = self._latest_record_for_phase(normalized_phase, target_date)
         if existing is not None and normalized_phase not in REALTIME_PHASES:
             return self._row(existing)
@@ -272,6 +277,16 @@ class TradingSessionService:
         )
         return latest_quote_date or target_date
 
+    def _pre_market_basis_trade_date(self, target_date: date) -> date:
+        target_quote_exists = self.db.scalar(
+            select(MarketDailyQuoteRecord.id)
+            .where(MarketDailyQuoteRecord.trade_date == target_date)
+            .limit(1)
+        )
+        if target_quote_exists:
+            return target_date
+        return self._basis_trade_date(target_date)
+
     def _run_output(self, phase: str, trade_date: date, snapshot: dict[str, Any]) -> dict[str, Any]:
         if phase == "PRE_MARKET":
             return self._run_pre_market(trade_date, snapshot)
@@ -306,7 +321,7 @@ class TradingSessionService:
         except SQLAlchemyError as exc:
             self.db.rollback()
             scan_error = str(exc)
-        leaders = self._hot_stocks(basis_date, limit=LEADER_LIMIT)
+        leaders = self._hot_stocks(basis_date, limit=LEADER_LIMIT, scan_id=scan_id)
         sectors = self._hot_sectors(basis_date)
         risk_warnings = []
         if scan_error:
@@ -317,7 +332,7 @@ class TradingSessionService:
             "trade_date": trade_date.isoformat(),
             "target_trade_date": trade_date.isoformat(),
             "basis_trade_date": basis_date.isoformat(),
-            "summary": "基于上一交易日收盘的盘前热门已生成。" if leaders else "盘前候选不足。",
+            "summary": "基于最新日行情宽表的盘前热门已生成。" if leaders else "盘前候选不足。",
             "child_runs": {"scan_id": scan_id},
             "data_sources": self._data_source_budget(scan_id=scan_id),
             "hot_sectors": sectors,
@@ -417,7 +432,10 @@ class TradingSessionService:
         }
 
     def _run_realtime_phase(self, phase: str, trade_date: date, snapshot: dict[str, Any]) -> dict[str, Any]:
-        leaders = self._hot_stocks(trade_date, limit=REALTIME_SYMBOL_LIMIT)
+        leaders, inherited_from = self._inherited_phase_candidates(phase, trade_date)
+        if not leaders:
+            leaders = self._hot_stocks(trade_date, limit=REALTIME_SYMBOL_LIMIT)
+            inherited_from = "PRE_MARKET_FALLBACK"
         if not leaders:
             return self._unavailable_output(
                 phase, snapshot, reason="缺少 PRE_MARKET 候选池，无法执行 TickFlow 实时刷新。"
@@ -454,6 +472,7 @@ class TradingSessionService:
             "target_trade_date": trade_date.isoformat(),
             "basis_trade_date": trade_date.isoformat(),
             "summary": self._phase_summary(phase),
+            "inherited_from": inherited_from,
             "child_runs": {"scan_id": self._latest_scan_id()},
             "data_sources": {
                 "tickflow": {
@@ -479,6 +498,20 @@ class TradingSessionService:
             "risk_warnings": self._realtime_warnings(status, moneyflow_summary),
             "next_actions": self._next_actions(phase),
         }
+
+    def _inherited_phase_candidates(self, phase: str, trade_date: date) -> tuple[list[dict[str, Any]], str | None]:
+        source_phases = {
+            "MIDDAY": ["CALL_AUCTION"],
+            "CLOSING": ["MIDDAY", "CALL_AUCTION"],
+        }.get(phase, [])
+        for source_phase in source_phases:
+            record = self._latest_record_for_phase(source_phase, trade_date)
+            output = record.output_summary_json if record and isinstance(record.output_summary_json, dict) else {}
+            rows = output.get("actual_recommendations") if isinstance(output.get("actual_recommendations"), list) else []
+            inherited = [dict(row) for row in rows if isinstance(row, dict) and row.get("symbol")]
+            if inherited:
+                return inherited[:REALTIME_SYMBOL_LIMIT], source_phase
+        return [], None
 
     def _enrich_missing_leader_moneyflow(
         self,
@@ -643,6 +676,8 @@ class TradingSessionService:
             row["risk_warnings"] = warnings
             row["recommendation_reasons"] = self._recommendation_reasons(row, row.get("reason"))
             row["buy_point"] = self._buy_point(row, phase=phase)
+            row["plan_status"] = self._plan_status(decision, phase)
+            row["next_action"] = self._next_plan_action(decision, phase)
             if decision != "REJECT":
                 recommendations.append(row)
         return sorted(
@@ -653,6 +688,18 @@ class TradingSessionService:
             ),
             reverse=True,
         )[:REALTIME_SYMBOL_LIMIT]
+
+    def _plan_status(self, decision: str, phase: str) -> str:
+        if decision == "CONDITIONAL_BUY":
+            return "TRIGGER_READY" if phase != "CLOSING" else "NEXT_DAY_READY"
+        if decision == "REJECT":
+            return "INVALIDATED"
+        return "WATCHING" if phase != "CLOSING" else "OVERNIGHT_WATCH"
+
+    def _next_plan_action(self, decision: str, phase: str) -> str:
+        if phase == "CLOSING":
+            return "次日仅在触发区和风险条件同时满足时执行" if decision == "CONDITIONAL_BUY" else "次日继续观察，不追价"
+        return "午后满足触发条件可进入条件买入" if decision == "CONDITIONAL_BUY" else "继续观察结构与价格是否重新一致"
 
     def _snapshot_basis_date(self, snapshot: dict[str, Any], fallback: date) -> date:
         return self._date_value(snapshot.get("basis_trade_date")) or fallback
@@ -977,10 +1024,13 @@ class TradingSessionService:
             links["symbols"] = list(deduped.values())
         return links
 
-    def _hot_stocks(self, trade_date: date, *, limit: int) -> list[dict[str, Any]]:
+    def _hot_stocks(self, trade_date: date, *, limit: int, scan_id: str | None = None) -> list[dict[str, Any]]:
         try:
+            query = select(LeaderCandidateRecord)
+            if scan_id:
+                query = query.where(LeaderCandidateRecord.scan_id == scan_id)
             rows = self.db.scalars(
-                select(LeaderCandidateRecord).order_by(LeaderCandidateRecord.rank_score.desc().nullslast()).limit(limit)
+                query.order_by(LeaderCandidateRecord.rank_score.desc().nullslast()).limit(limit)
             ).all()
         except SQLAlchemyError:
             rows = []
@@ -996,17 +1046,29 @@ class TradingSessionService:
     def _leader_candidate_row(self, row: LeaderCandidateRecord, quote: dict[str, Any]) -> dict[str, Any]:
         reason = row.reason_json if isinstance(row.reason_json, dict) else {}
         moneyflow = reason.get("moneyflow") if isinstance(reason.get("moneyflow"), dict) else {}
+        local_evidence = reason.get("local_evidence") if isinstance(reason.get("local_evidence"), dict) else {}
+        local_quote = local_evidence.get("local_quote") if isinstance(local_evidence.get("local_quote"), dict) else {}
+        raw_data = local_evidence.get("raw_data") if isinstance(local_evidence.get("raw_data"), dict) else {}
         main_net_inflow = quote.get("main_net_inflow")
         moneyflow_source = quote.get("moneyflow_source")
         if main_net_inflow is None:
             main_net_inflow = self._number(moneyflow.get("main_net_inflow"))
             moneyflow_source = moneyflow.get("source")
+        latest_price = quote.get("latest_price")
+        if latest_price is None:
+            latest_price = raw_data.get("latest_price") or raw_data.get("close")
+        change_pct = quote.get("change_pct")
+        if change_pct is None:
+            change_pct = local_quote.get("change_pct") or raw_data.get("change_pct")
+        turnover_amount = quote.get("turnover_amount")
+        if turnover_amount is None:
+            turnover_amount = local_quote.get("turnover_amount") or raw_data.get("turnover_amount") or raw_data.get("amount")
         payload = {
             "symbol": row.symbol,
-            "name": quote.get("name"),
+            "name": quote.get("name") or raw_data.get("name"),
             "sector": row.sector or quote.get("sector"),
-            "latest_price": quote.get("latest_price"),
-            "change_pct": quote.get("change_pct"),
+            "latest_price": latest_price,
+            "change_pct": change_pct,
             "main_net_inflow": main_net_inflow,
             "moneyflow_source": moneyflow_source,
             "moneyflow_trade_date": quote.get("moneyflow_trade_date") or moneyflow.get("trade_date"),
@@ -1014,7 +1076,7 @@ class TradingSessionService:
                 quote.get("moneyflow_trade_date") or moneyflow.get("trade_date"),
                 quote.get("trade_date"),
             ),
-            "turnover_amount": quote.get("turnover_amount"),
+            "turnover_amount": turnover_amount,
             "rank_score": row.rank_score,
             "reason": reason,
             "channel_profile": self._structure_text(reason.get("channel_profile"), "primary_channel"),
@@ -1244,12 +1306,30 @@ class TradingSessionService:
         if change_pct is not None and change_pct >= 7:
             trigger = f"{trigger}，避免高开追价"
             cancel = f"{cancel}，涨幅{change_pct:.2f}%时降低仓位"
+        observation_low = round(latest_price * low_factor, 2)
+        observation_high = round(latest_price * high_factor, 2)
+        structure_stop = self._number(
+            candidate.get("stop_loss_price")
+            or candidate.get("structure_stop_loss")
+            or ((candidate.get("wyckoff_funnel") or {}).get("structure_stop_loss") if isinstance(candidate.get("wyckoff_funnel"), dict) else None)
+        )
+        stop_loss = round(structure_stop, 2) if structure_stop and structure_stop < observation_high else round(observation_low * 0.97, 2)
+        reference_entry = round((observation_low + observation_high) / 2, 2)
+        risk_per_share = max(reference_entry - stop_loss, latest_price * 0.01)
+        take_profit = round(reference_entry + risk_per_share * 1.8, 2)
+        channel = str(candidate.get("channel_profile") or "")
+        plan_horizon = "5-15个交易日" if channel in {"IGNITION", "TREND", "PULLBACK"} else "10-20个交易日"
         return {
             "phase": phase,
             "mode": "OBSERVE_RANGE" if phase == "PRE_MARKET" else "REALTIME_TRIGGER",
             "action_label": "观察区间" if phase == "PRE_MARKET" else "实时触发",
-            "observation_range_low": round(latest_price * low_factor, 2),
-            "observation_range_high": round(latest_price * high_factor, 2),
+            "observation_range_low": observation_low,
+            "observation_range_high": observation_high,
+            "trigger_price": observation_high,
+            "stop_loss": stop_loss,
+            "take_profit": take_profit,
+            "risk_reward_ratio": round((take_profit - reference_entry) / max(reference_entry - stop_loss, 0.01), 2),
+            "plan_horizon": plan_horizon,
             "trigger_conditions": [trigger],
             "cancel_conditions": [cancel],
             "risk_controls": ["系统给出交易动作；实盘执行前确认账户、价格、流动性和委托规则。"],

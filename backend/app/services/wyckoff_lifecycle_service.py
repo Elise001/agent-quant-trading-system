@@ -13,7 +13,9 @@ from app.db.models import (
     RecommendationPerformanceRecord,
     WyckoffSignalEventRecord,
     WyckoffSignalHealthDailyRecord,
+    WyckoffSignalRegistryRecord,
 )
+from app.services.wyckoff_dynamic_policy_service import WyckoffDynamicPolicyService
 
 
 class WyckoffSignalLifecycleService:
@@ -64,7 +66,13 @@ class WyckoffSignalLifecycleService:
             updated += 1
         health_count = self._rebuild_health(trade_date, events)
         self.db.flush()
-        return {"updated_signal_count": updated, "health_group_count": health_count}
+        registry_count = self._sync_registry(trade_date)
+        self.db.flush()
+        return {
+            "updated_signal_count": updated,
+            "health_group_count": health_count,
+            "registry_count": registry_count,
+        }
 
     def _performance(self, event: WyckoffSignalEventRecord) -> RecommendationPerformanceRecord | None:
         return self.db.scalar(
@@ -122,6 +130,71 @@ class WyckoffSignalLifecycleService:
                 )
             )
         return len(groups)
+
+    def _sync_registry(self, trade_date: date) -> int:
+        health_rows = self.db.scalars(
+            select(WyckoffSignalHealthDailyRecord).where(WyckoffSignalHealthDailyRecord.trade_date == trade_date)
+        ).all()
+        groups: dict[tuple[str, str], list[WyckoffSignalHealthDailyRecord]] = defaultdict(list)
+        for row in health_rows:
+            groups[(row.signal_type, WyckoffDynamicPolicyService.signal_track(row.signal_type, row.channel))].append(
+                row
+            )
+        for (signal_type, track), rows in groups.items():
+            sample_count = sum(row.sample_count for row in rows)
+            decided_count = sum(row.confirmed_count + row.failed_count for row in rows)
+            hit_rate = sum(row.confirmed_count for row in rows) / decided_count if decided_count else None
+            returns = [
+                value
+                for row in rows
+                for value in [row.avg_return_10d, row.avg_return_5d, row.avg_return_3d]
+                if value is not None
+            ]
+            avg_return = mean(returns) if returns else None
+            registry = self.db.scalar(
+                select(WyckoffSignalRegistryRecord).where(
+                    WyckoffSignalRegistryRecord.signal_type == signal_type,
+                    WyckoffSignalRegistryRecord.track == track,
+                )
+            )
+            previous_status = registry.status if registry else "OBSERVING"
+            status, weight, reason = self._registry_state(
+                sample_count=sample_count,
+                hit_rate=hit_rate,
+                avg_return=avg_return,
+                previous_status=previous_status,
+            )
+            if registry is None:
+                registry = WyckoffSignalRegistryRecord(signal_type=signal_type, track=track)
+                self.db.add(registry)
+            registry.status = status
+            registry.weight_multiplier = weight
+            registry.sample_count = sample_count
+            registry.hit_rate = round(hit_rate, 4) if hit_rate is not None else None
+            registry.avg_return = round(avg_return, 4) if avg_return is not None else None
+            registry.reason = reason
+            registry.updated_at = beijing_now()
+        return len(groups)
+
+    def _registry_state(
+        self,
+        *,
+        sample_count: int,
+        hit_rate: float | None,
+        avg_return: float | None,
+        previous_status: str,
+    ) -> tuple[str, float, str]:
+        if sample_count < 5 or hit_rate is None:
+            return "OBSERVING", 0.85, "有效样本不足 5 个，保留观察权重。"
+        if hit_rate >= 0.55 and (avg_return is None or avg_return > 0):
+            return "ENABLED", 1.15, "胜率和平均收益保持健康，启用并提高权重。"
+        if hit_rate < 0.4 or (avg_return is not None and avg_return < 0):
+            if previous_status == "DOWNWEIGHTED":
+                return "DISABLED", 0.0, "连续两个周期衰减，停止参与动态实选。"
+            if previous_status == "DISABLED":
+                return "DISABLED", 0.0, "信号仍处于停用状态，等待健康度恢复。"
+            return "DOWNWEIGHTED", 0.6, "胜率或平均收益衰减，降低选股权重。"
+        return "OBSERVING", 0.9, "表现未达到启用或停用阈值，继续观察。"
 
     def _outcomes(self, rows: list[WyckoffSignalEventRecord], key: str) -> list[float]:
         values = []

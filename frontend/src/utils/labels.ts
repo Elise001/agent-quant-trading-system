@@ -209,17 +209,17 @@ export const listedStatusLabels: Record<string, string> = {
 };
 
 export const navLabels = {
-  brandSubtitle: '本地辅助决策看板',
-  dashboard: '驾驶舱',
+  brandSubtitle: '结构策略工作流',
+  dashboard: '今日工作流',
   marketData: '个股数据',
   sectors: '板块轮动',
-  watchlist: '个股决策台',
+  watchlist: '标的库',
   review: '盘后复盘',
   agentLogs: 'Agent 审计',
   risk: '风险监控',
-  rules: '规则管理',
+  rules: '策略验证',
   reports: '决策报告',
-  sessions: '交易阶段',
+  sessions: '盘中确认',
   events: '事件证据',
   universe: '标的题材',
   lab: '策略实验室'

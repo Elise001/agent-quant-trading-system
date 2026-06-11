@@ -14,11 +14,15 @@ from app.db.models import (
     RecommendationPerformanceRecord,
     SymbolUniverseRecord,
     WyckoffSignalEventRecord,
+    WyckoffSignalHealthDailyRecord,
+    WyckoffSignalRegistryRecord,
 )
 from app.db.session import get_db
 from app.main import create_app
-from app.services.daily_feature_window_service import DailyFeatureWindowService
+from app.services.daily_feature_window_service import DailyFeatureWindowResult, DailyFeatureWindowService
 from app.services.market_packet_service import MarketPacketService
+from app.services.simple_backtest_service import BacktestBar
+from app.services.wyckoff_dynamic_policy_service import WyckoffDynamicPolicyService
 from app.services.wyckoff_funnel_service import WyckoffFunnelService
 from app.services.wyckoff_history_service import WyckoffHistoryBackfillService
 from app.services.wyckoff_lifecycle_service import WyckoffSignalLifecycleService
@@ -159,6 +163,114 @@ def test_signal_lifecycle_updates_health_and_dashboard_api():
     response = client.get("/api/wyckoff/dashboard", params={"trade_date": trade_date.isoformat()})
     assert response.status_code == 200
     assert response.json()["signals"][0]["signal_type"] == "SOS_LITE"
+    assert response.json()["policy"]["dynamic_policy_active"] is True
+    assert "signal_registry" in response.json()
+    assert "track_allocation" in response.json()
+
+    detail = client.get("/api/wyckoff/signals/1")
+    assert detail.status_code == 200
+    assert "evidence_cn" in detail.json()
+    assert "dynamic_weight_source" in detail.json()
+
+
+def test_dynamic_policy_raises_healthy_trend_and_blocks_disabled_signal():
+    db, _ = _db_session()
+    trade_date = date(2026, 6, 10)
+    db.add_all(
+        [
+            WyckoffSignalRegistryRecord(
+                signal_type="SOS_LITE",
+                track="Trend",
+                status="ENABLED",
+                weight_multiplier=1.3,
+                sample_count=12,
+                hit_rate=0.7,
+                avg_return=4.0,
+                reason="健康",
+            ),
+            WyckoffSignalRegistryRecord(
+                signal_type="SPRING_LITE",
+                track="Accum",
+                status="DISABLED",
+                weight_multiplier=0.0,
+                sample_count=12,
+                hit_rate=0.2,
+                avg_return=-3.0,
+                reason="停用",
+            ),
+            WyckoffSignalHealthDailyRecord(
+                trade_date=trade_date,
+                signal_type="SOS_LITE",
+                channel="TREND",
+                market_regime="NORMAL",
+                sample_count=12,
+                confirmed_count=8,
+                failed_count=4,
+                hit_rate=0.6667,
+                avg_return_10d=0.08,
+                metrics_json={},
+            ),
+        ]
+    )
+    db.commit()
+    result = WyckoffDynamicPolicyService(db).allocate(
+        [
+            {"symbol": "000001", "score": 80, "signal_type": "SOS_LITE", "channel": "TREND"},
+            {"symbol": "000002", "score": 95, "signal_type": "SPRING_LITE", "channel": "ACCUMULATION"},
+        ],
+        total_cap=2,
+        market_regime="NORMAL",
+    )
+    assert [row["symbol"] for row in result["selected"]] == ["000001"]
+    assert result["selected"][0]["dynamic_score"] > 80
+    assert result["track_allocation"]["trend_quota"] >= 1
+
+
+def test_registry_state_transitions_cover_observing_enabled_downweighted_and_disabled():
+    db, _ = _db_session()
+    service = WyckoffSignalLifecycleService(db)
+    assert (
+        service._registry_state(sample_count=2, hit_rate=None, avg_return=None, previous_status="OBSERVING")[0]
+        == "OBSERVING"
+    )
+    assert (
+        service._registry_state(sample_count=8, hit_rate=0.7, avg_return=3.0, previous_status="OBSERVING")[0]
+        == "ENABLED"
+    )
+    assert (
+        service._registry_state(sample_count=8, hit_rate=0.3, avg_return=-1.0, previous_status="ENABLED")[0]
+        == "DOWNWEIGHTED"
+    )
+    assert (
+        service._registry_state(sample_count=8, hit_rate=0.3, avg_return=-1.0, previous_status="DOWNWEIGHTED")[0]
+        == "DISABLED"
+    )
+
+
+def test_risk_off_and_crash_shrink_dynamic_capacity():
+    db, _ = _db_session()
+    rows = [
+        {"symbol": f"0000{index:02d}", "score": 90 - index, "signal_type": "SOS", "channel": "TREND"}
+        for index in range(10)
+    ]
+    service = WyckoffDynamicPolicyService(db)
+    assert len(service.allocate(rows, total_cap=8, market_regime="RISK_OFF")["selected"]) == 2
+    assert service.allocate(rows, total_cap=8, market_regime="CRASH")["selected"] == []
+
+
+def test_dynamic_policy_audit_records_static_and_live_difference():
+    db, _ = _db_session()
+    record = WyckoffDynamicPolicyService(db).audit(
+        trade_date=date(2026, 6, 10),
+        source_run_id="scan-1",
+        static_rows=[{"symbol": "000001"}, {"symbol": "000002"}],
+        dynamic_rows=[{"symbol": "000001"}, {"symbol": "000003"}],
+        policy={"dynamic_policy_active": True},
+    )
+    db.commit()
+    assert record.added_symbols_json == ["000003"]
+    assert record.removed_symbols_json == ["000002"]
+    assert record.metrics_json["dynamic_policy_active"] is True
 
 
 def test_history_raw_payload_dates_are_json_safe():
@@ -166,6 +278,34 @@ def test_history_raw_payload_dates_are_json_safe():
     service = WyckoffHistoryBackfillService(db)
     payload = service._json_safe({"date": date(2026, 6, 9), "nested": [date(2026, 6, 8)]})
     assert payload == {"date": "2026-06-09", "nested": ["2026-06-08"]}
+
+
+def test_history_backfill_reaches_120_day_coverage():
+    db, _ = _db_session()
+    trade_day = date(2026, 6, 10)
+    _seed_history(db, bars=0)
+    bars = [
+        BacktestBar(
+            point=trade_day - timedelta(days=119 - index),
+            open=10 + index * 0.01,
+            high=10.2 + index * 0.01,
+            low=9.8 + index * 0.01,
+            close=10.1 + index * 0.01,
+            volume=1_000_000,
+            amount=10_000_000,
+        )
+        for index in range(120)
+    ]
+    service = WyckoffHistoryBackfillService(db)
+    service.feature_service.load_bars = lambda **_: DailyFeatureWindowResult(source="TEST_HISTORY", bars=bars)
+
+    result = service.backfill_until_complete(trade_date=trade_day, batch_size=10, max_symbols=10)
+
+    assert result["requested"] == 1
+    assert result["succeeded"] == 1
+    assert result["inserted_rows"] == 120
+    assert result["coverage"]["at_least_120"] == 1
+    assert result["coverage"]["missing_recommended"] == 0
 
 
 def test_funnel_does_not_persist_none_as_signal():

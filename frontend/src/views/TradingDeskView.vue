@@ -2,12 +2,90 @@
 import * as echarts from 'echarts';
 import { Refresh, Upload } from '@element-plus/icons-vue';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { backfillWyckoffHistory, getWyckoffDashboard, getWyckoffSignal } from '../api/wyckoff';
+import {
+  getWyckoffDashboard,
+  getWyckoffHistoryCoverage,
+  getWyckoffSignal,
+  startWyckoffHistoryBackfill
+} from '../api/wyckoff';
 import { getDataSourceHealth } from '../api/universe';
+import { getTaskRun } from '../api/tasks';
 import DataPanel from '../components/ui/DataPanel.vue';
 import MetricStrip from '../components/ui/MetricStrip.vue';
 import StatusBadge from '../components/ui/StatusBadge.vue';
-import type { DataSourceHealthItem, WyckoffDashboard, WyckoffSignalDetail, WyckoffSignalItem } from '../types/contracts';
+import type {
+  DataSourceHealthItem,
+  WyckoffDashboard,
+  WyckoffHistoryCoverage,
+  WyckoffSignalDetail,
+  WyckoffSignalItem
+} from '../types/contracts';
+
+const marketRegimeLabels: Record<string, string> = {
+  NORMAL: '正常水温',
+  CAUTION: '谨慎水温',
+  RISK_OFF: '避险水温',
+  CRASH: '极端风险'
+};
+const statusLabels: Record<string, string> = {
+  PENDING: '待跟踪',
+  RUNNING: '运行中',
+  SUCCESS: '成功',
+  PARTIAL_SUCCESS: '部分成功',
+  UNAVAILABLE: '不可用',
+  FAILED: '失败',
+  CONFIRMED: '已确认',
+  TRACKING: '跟踪中',
+  HEALTHY: '健康',
+  DEGRADED: '降级',
+  DISABLED: '已停用',
+  READY: '就绪',
+  PARTIAL: '部分就绪',
+  INSUFFICIENT_DATA: '数据不足',
+  OBSERVING: '观察中',
+  ENABLED: '已启用',
+  DOWNWEIGHTED: '已降权'
+};
+const phaseLabels: Record<string, string> = {
+  PRE_MARKET: '盘前',
+  CALL_AUCTION: '集合竞价',
+  MIDDAY: '午间',
+  CLOSING: '收盘',
+  POST_MARKET: '盘后'
+};
+const signalLabels: Record<string, string> = {
+  SPRING: '春雷确认',
+  SPRING_LITE: '春雷轻信号',
+  SOS: '强势突破',
+  SOS_LITE: '强势轻突破',
+  LPS: '回踩确认',
+  LPS_LITE: '回踩轻确认',
+  COMPRESSION: '缩量压缩',
+  EVR: '有效承接',
+  OVERHEATED: '过热警戒',
+  NONE: '无明确信号',
+  INSUFFICIENT_HISTORY: '历史不足'
+};
+const channelLabels: Record<string, string> = {
+  IGNITION: '点火通道',
+  TREND: '趋势通道',
+  PULLBACK: '回踩通道',
+  ACCUMULATION: '蓄势通道',
+  DRY_UP: '缩量通道',
+  DEFENSIVE: '防守通道',
+  WEAK: '弱结构',
+  UNKNOWN: '未知通道',
+  OVERHEATED: '过热通道'
+};
+const thesisLabels: Record<string, string> = {
+  SPRINGBOARD: '弹板机会',
+  RESERVE_POOL: '储备观察',
+  REJECTED_THESIS: '不纳入'
+};
+const sourceLabels: Record<string, string> = {
+  MAIRUI_MYDATA: '麦蕊智数',
+  TICKFLOW: '实时行情源'
+};
 
 const loading = ref(false);
 const backfilling = ref(false);
@@ -15,17 +93,28 @@ const error = ref('');
 const dashboard = ref<WyckoffDashboard | null>(null);
 const selected = ref<WyckoffSignalDetail | null>(null);
 const sourceHealth = ref<DataSourceHealthItem[]>([]);
+const historyCoverage = ref<WyckoffHistoryCoverage | null>(null);
+const signalView = ref<'OPPORTUNITY' | 'WATCH' | 'RISK'>('OPPORTUNITY');
+const backfillRunId = ref('');
 const chartEl = ref<HTMLDivElement | null>(null);
 let chart: echarts.ECharts | null = null;
+let backfillTimer: number | undefined;
 
 const regime = computed(() => dashboard.value?.market_regime || {});
 const coverage = computed(() => dashboard.value?.history_coverage || {});
 const funnel = computed(() => dashboard.value?.latest_funnel || {});
 const signals = computed(() => dashboard.value?.signals || []);
+const opportunitySignals = computed(() => signals.value.filter((item) => item.thesis_bucket === 'SPRINGBOARD' && item.signal_type !== 'OVERHEATED'));
+const watchSignals = computed(() => signals.value.filter((item) => item.thesis_bucket === 'RESERVE_POOL'));
+const riskSignals = computed(() => signals.value.filter((item) => item.thesis_bucket === 'REJECTED_THESIS' || ['OVERHEATED', 'INSUFFICIENT_HISTORY'].includes(item.signal_type)));
+const visibleSignals = computed(() => signalView.value === 'OPPORTUNITY' ? opportunitySignals.value : signalView.value === 'WATCH' ? watchSignals.value : riskSignals.value);
 const phaseRows = computed(() => dashboard.value?.phase_status || []);
 const health = computed(() => dashboard.value?.health || []);
+const registry = computed(() => dashboard.value?.signal_registry || []);
+const allocation = computed(() => dashboard.value?.track_allocation || {});
+const audit = computed(() => dashboard.value?.shadow_audit || null);
 const metrics = computed(() => [
-  { label: '市场水温', value: text(regime.value.regime), tone: regimeTone(text(regime.value.regime)) },
+  { label: '市场水温', value: labelText(regime.value.regime, marketRegimeLabels, '未知水温'), tone: regimeTone(text(regime.value.regime)) },
   { label: '120日覆盖', value: `${percent(ratio(coverage.value.at_least_120, coverage.value.universe_count))}`, tone: 'primary' as const },
   { label: '漏斗候选', value: number(funnel.value.candidate_count), tone: 'info' as const },
   { label: '最终入池', value: number(funnel.value.selected_count), tone: 'success' as const }
@@ -33,6 +122,29 @@ const metrics = computed(() => [
 
 function text(value: unknown, fallback = '-') {
   return value === null || value === undefined || value === '' ? fallback : String(value);
+}
+
+function labelText(value: unknown, labels: Record<string, string>, fallback = '-') {
+  const key = text(value, '');
+  if (!key) return fallback;
+  return labels[key] || fallback;
+}
+
+function summaryText(value: unknown, fallback = '待运行') {
+  const raw = text(value, fallback);
+  const replaced = Object.entries({
+    ...marketRegimeLabels,
+    ...statusLabels,
+    ...phaseLabels,
+    ...signalLabels,
+    ...channelLabels,
+    ...thesisLabels,
+    TICKFLOW: '实时行情源',
+    TickFlow: '实时行情源',
+    MAIRUI_MYDATA: '麦蕊智数',
+    MyData: '麦蕊智数'
+  }).reduce((current, [key, label]) => current.replaceAll(key, label), raw);
+  return /[A-Za-z]/.test(replaced) ? fallback : replaced;
 }
 
 function number(value: unknown) {
@@ -51,6 +163,33 @@ function percent(value: number | null | undefined) {
 
 function signed(value: number | null | undefined) {
   return value === null || value === undefined ? '-' : `${value > 0 ? '+' : ''}${(value * 100).toFixed(2)}%`;
+}
+
+function priceText(value: unknown) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed)
+    ? parsed.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    : '-';
+}
+
+function chartTooltip(params: unknown) {
+  const rows = Array.isArray(params) ? params : [params];
+  const row = rows.find((item) => {
+    const record = item as Record<string, unknown>;
+    return record.seriesType === 'candlestick' || Array.isArray(record.data) || Array.isArray(record.value);
+  }) as Record<string, unknown> | undefined;
+  if (!row) return '';
+  const values = (Array.isArray(row.data) ? row.data : row.value) as unknown[] | undefined;
+  const [open, close, low, high] = values || [];
+  const date = text(row.axisValueLabel || row.name);
+  const marker = text(row.marker, '●');
+  return [
+    date,
+    `${marker} 开盘 <strong>${priceText(open)}</strong>`,
+    `${marker} 收盘 <strong>${priceText(close)}</strong>`,
+    `${marker} 最低 <strong>${priceText(low)}</strong>`,
+    `${marker} 最高 <strong>${priceText(high)}</strong>`
+  ].join('<br />');
 }
 
 function quotaText(item: DataSourceHealthItem) {
@@ -78,12 +217,18 @@ async function load() {
   loading.value = true;
   error.value = '';
   try {
-    const [dashboardPayload, healthPayload] = await Promise.all([getWyckoffDashboard(), getDataSourceHealth()]);
+    const [dashboardPayload, healthPayload, coveragePayload] = await Promise.all([
+      getWyckoffDashboard(),
+      getDataSourceHealth(),
+      getWyckoffHistoryCoverage()
+    ]);
     dashboard.value = dashboardPayload;
+    historyCoverage.value = coveragePayload;
     sourceHealth.value = healthPayload.items.filter((item) => ['TICKFLOW', 'MAIRUI_MYDATA'].includes(item.source));
-    if (signals.value.length) await selectSignal(signals.value[0]);
+    if (visibleSignals.value.length) await selectSignal(visibleSignals.value[0]);
+    await ensureHistoryCoverage();
   } catch (reason) {
-    error.value = reason instanceof Error ? reason.message : '结构交易台加载失败';
+    error.value = summaryText(reason instanceof Error ? reason.message : '', '结构交易台加载失败');
   } finally {
     loading.value = false;
   }
@@ -93,14 +238,38 @@ async function selectSignal(row: WyckoffSignalItem) {
   selected.value = await getWyckoffSignal(row.id);
 }
 
+async function ensureHistoryCoverage(force = false) {
+  if (!historyCoverage.value?.missing_recommended) return;
+  const latest = historyCoverage.value.latest_task;
+  if (!force && latest && ['PENDING', 'RUNNING'].includes(latest.status)) {
+    backfillRunId.value = latest.run_id;
+    startBackfillPolling();
+    return;
+  }
+  await backfill();
+}
+
 async function backfill() {
   backfilling.value = true;
   try {
-    await backfillWyckoffHistory(20);
-    await load();
+    const task = await startWyckoffHistoryBackfill();
+    backfillRunId.value = task.run_id;
+    startBackfillPolling();
   } finally {
     backfilling.value = false;
   }
+}
+
+function startBackfillPolling() {
+  if (!backfillRunId.value || backfillTimer) return;
+  backfillTimer = window.setInterval(async () => {
+    const task = await getTaskRun(backfillRunId.value);
+    if (['SUCCESS', 'FAILED'].includes(task.status)) {
+      window.clearInterval(backfillTimer);
+      backfillTimer = undefined;
+      historyCoverage.value = await getWyckoffHistoryCoverage();
+    }
+  }, 4000);
 }
 
 function renderChart() {
@@ -112,7 +281,7 @@ function renderChart() {
   if (selected.value.stop_loss_price) markLines.push({ name: '结构止损', yAxis: selected.value.stop_loss_price, lineStyle: { color: '#c9342b', type: 'dashed' } });
   chart.setOption({
     animation: false,
-    tooltip: { trigger: 'axis' },
+    tooltip: { trigger: 'axis', formatter: chartTooltip },
     grid: { left: 48, right: 18, top: 24, bottom: 34 },
     xAxis: { type: 'category', data: bars.map((item) => item.date), boundaryGap: true },
     yAxis: { scale: true, splitLine: { lineStyle: { color: 'rgba(120,130,150,.15)' } } },
@@ -139,6 +308,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('resize', resizeChart);
   chart?.dispose();
+  if (backfillTimer) window.clearInterval(backfillTimer);
 });
 </script>
 
@@ -146,11 +316,11 @@ onBeforeUnmount(() => {
   <main class="desk" v-loading="loading">
     <header class="desk-head">
       <div>
-        <span>WYCKOFF STRUCTURE DESK</span>
+        <span>威科夫结构决策台</span>
         <h1>结构交易台</h1>
       </div>
       <div class="actions">
-        <el-button :icon="Upload" :loading="backfilling" @click="backfill">补 20 支历史</el-button>
+        <el-button :icon="Upload" :loading="backfilling" @click="ensureHistoryCoverage(true)">补齐 120 日</el-button>
         <el-button type="primary" :icon="Refresh" @click="load">刷新</el-button>
       </div>
     </header>
@@ -158,31 +328,53 @@ onBeforeUnmount(() => {
     <el-alert v-if="error" :title="error" type="error" show-icon :closable="false" />
     <MetricStrip :items="metrics" />
 
+    <section class="coverage-card">
+      <div>
+        <span>历史数据准备度</span>
+        <strong>{{ number(historyCoverage?.at_least_120) }} / {{ number(historyCoverage?.universe_count) }}</strong>
+        <small>达到 120 个交易日后，才进入正式结构推荐。</small>
+      </div>
+      <el-progress :percentage="number((historyCoverage?.recommended_coverage || 0) * 100)" :stroke-width="8" />
+      <StatusBadge
+        :label="historyCoverage?.missing_recommended ? `待补 ${historyCoverage.missing_recommended} 支` : '覆盖完成'"
+        :tone="historyCoverage?.missing_recommended ? 'warning' : 'success'"
+      />
+    </section>
+
     <section class="quota-strip" aria-label="数据源额度">
       <div v-for="item in sourceHealth" :key="item.source" class="quota-item">
-        <span>{{ item.source === 'MAIRUI_MYDATA' ? 'MyData' : 'TickFlow' }}</span>
+        <span>{{ labelText(item.source, sourceLabels, '未知数据源') }}</span>
         <strong>{{ quotaText(item) }}</strong>
-        <StatusBadge :label="text(item.status)" :tone="statusTone(text(item.status))" />
+        <StatusBadge :label="labelText(item.status, statusLabels, '未知状态')" :tone="statusTone(text(item.status))" />
       </div>
     </section>
 
     <section class="desk-grid">
-      <DataPanel title="信号池" subtitle="结构触发、通道与市场水温统一排序" dense>
-        <el-table :data="signals" height="410" highlight-current-row @current-change="selectSignal">
+      <DataPanel title="结构机会" subtitle="先判断下一步，再查看专业证据" dense>
+        <nav class="signal-switch" aria-label="结构信号分类">
+          <button type="button" :class="{ active: signalView === 'OPPORTUNITY' }" @click="signalView = 'OPPORTUNITY'">今日机会 <b>{{ opportunitySignals.length }}</b></button>
+          <button type="button" :class="{ active: signalView === 'WATCH' }" @click="signalView = 'WATCH'">等待确认 <b>{{ watchSignals.length }}</b></button>
+          <button type="button" :class="{ active: signalView === 'RISK' }" @click="signalView = 'RISK'">风险与缺口 <b>{{ riskSignals.length }}</b></button>
+        </nav>
+        <el-table :data="visibleSignals" height="356" empty-text="当前分类暂无信号" highlight-current-row @current-change="selectSignal">
           <el-table-column prop="symbol" label="代码" width="82" />
-          <el-table-column prop="signal_type" label="信号" min-width="102" show-overflow-tooltip />
-          <el-table-column prop="channel" label="通道" min-width="88" show-overflow-tooltip />
+          <el-table-column label="信号" min-width="102" show-overflow-tooltip>
+            <template #default="{ row }">{{ labelText(row.signal_type, signalLabels, '未知信号') }}</template>
+          </el-table-column>
+          <el-table-column label="通道" min-width="88" show-overflow-tooltip>
+            <template #default="{ row }">{{ labelText(row.channel, channelLabels, '未知通道') }}</template>
+          </el-table-column>
           <el-table-column label="状态" width="94">
-            <template #default="{ row }"><StatusBadge :label="row.status" :tone="statusTone(row.status)" /></template>
+            <template #default="{ row }"><StatusBadge :label="labelText(row.status, statusLabels, '未知状态')" :tone="statusTone(row.status)" /></template>
           </el-table-column>
           <el-table-column prop="structure_score" label="结构" width="66" />
         </el-table>
       </DataPanel>
 
-      <DataPanel :title="selected ? `${selected.symbol} · ${selected.signal_type}` : '结构证据'" subtitle="信号价、结构止损与日线位置">
+      <DataPanel :title="selected ? `${selected.symbol} · ${labelText(selected.signal_type, signalLabels, '未知信号')}` : '结构证据'" subtitle="信号价、结构止损与日线位置">
         <div ref="chartEl" class="chart" />
         <div v-if="selected" class="trade-strip">
-          <div><span>结论</span><strong>{{ selected.thesis_bucket }}</strong></div>
+          <div><span>结论</span><strong>{{ labelText(selected.thesis_bucket, thesisLabels, '未知结论') }}</strong></div>
           <div><span>信号价</span><strong>{{ selected.reference_price ?? '-' }}</strong></div>
           <div><span>结构止损</span><strong class="danger">{{ selected.stop_loss_price ?? '-' }}</strong></div>
         </div>
@@ -193,19 +385,25 @@ onBeforeUnmount(() => {
       <DataPanel title="交易阶段" dense>
         <div class="phase-list">
           <div v-for="row in phaseRows" :key="text(row.phase)" class="phase-row">
-            <strong>{{ text(row.phase) }}</strong>
-            <StatusBadge :label="text(row.status)" :tone="statusTone(text(row.status))" />
-            <span>{{ text(row.summary, '待运行') }}</span>
+            <strong>{{ labelText(row.phase, phaseLabels, '未知阶段') }}</strong>
+            <StatusBadge :label="labelText(row.status, statusLabels, '未知状态')" :tone="statusTone(text(row.status))" />
+            <span>{{ summaryText(row.summary, '待运行') }}</span>
           </div>
           <el-empty v-if="!phaseRows.length" description="今日阶段尚未运行" :image-size="56" />
         </div>
       </DataPanel>
 
       <DataPanel title="信号健康度" subtitle="按信号 × 通道 × 水温复盘" dense>
-        <el-table :data="health" height="260">
-          <el-table-column prop="signal_type" label="信号" min-width="110" />
-          <el-table-column prop="channel" label="通道" min-width="105" />
-          <el-table-column prop="market_regime" label="水温" width="94" />
+        <el-table :data="health" height="260" empty-text="暂无健康度数据">
+          <el-table-column label="信号" min-width="110">
+            <template #default="{ row }">{{ labelText(row.signal_type, signalLabels, '未知信号') }}</template>
+          </el-table-column>
+          <el-table-column label="通道" min-width="105">
+            <template #default="{ row }">{{ labelText(row.channel, channelLabels, '未知通道') }}</template>
+          </el-table-column>
+          <el-table-column label="水温" width="94">
+            <template #default="{ row }">{{ labelText(row.market_regime, marketRegimeLabels, '未知水温') }}</template>
+          </el-table-column>
           <el-table-column label="命中率" width="90"><template #default="{ row }">{{ percent(row.hit_rate) }}</template></el-table-column>
           <el-table-column label="5日收益" width="92"><template #default="{ row }">{{ signed(row.avg_return_5d) }}</template></el-table-column>
           <el-table-column label="20日收益" width="96"><template #default="{ row }">{{ signed(row.avg_return_20d) }}</template></el-table-column>
@@ -214,22 +412,61 @@ onBeforeUnmount(() => {
         </el-table>
       </DataPanel>
     </section>
+
+    <el-collapse class="research-collapse">
+      <el-collapse-item title="专业研究与策略审计" name="research">
+        <section class="policy-grid">
+      <DataPanel title="动态策略" subtitle="健康度参与候选排序" dense>
+        <div class="allocation-cards">
+          <article><span>总配额</span><strong>{{ number(allocation.total_cap) }}</strong></article>
+          <article><span>趋势轨</span><strong>{{ number(allocation.trend_quota) }}</strong></article>
+          <article><span>吸筹轨</span><strong>{{ number(allocation.accum_quota) }}</strong></article>
+          <article><span>审计差异</span><strong>{{ (audit?.added_symbols.length || 0) + (audit?.removed_symbols.length || 0) }}</strong></article>
+        </div>
+      </DataPanel>
+      <DataPanel title="信号注册表" subtitle="观察、启用、降权与停用" dense>
+        <el-table :data="registry" height="220" empty-text="暂无注册表数据">
+          <el-table-column label="信号" min-width="110"><template #default="{ row }">{{ labelText(row.signal_type, signalLabels, '未知信号') }}</template></el-table-column>
+          <el-table-column label="轨道" width="86"><template #default="{ row }">{{ row.track === 'Trend' ? '趋势轨' : '吸筹轨' }}</template></el-table-column>
+          <el-table-column label="状态" width="92"><template #default="{ row }"><StatusBadge :label="labelText(row.status, statusLabels, '未知状态')" :tone="statusTone(row.status)" /></template></el-table-column>
+          <el-table-column label="权重" width="72"><template #default="{ row }">{{ number(row.weight_multiplier).toFixed(2) }}</template></el-table-column>
+          <el-table-column prop="sample_count" label="样本" width="66" />
+          <el-table-column prop="reason" label="原因" min-width="210" show-overflow-tooltip />
+        </el-table>
+      </DataPanel>
+        </section>
+      </el-collapse-item>
+    </el-collapse>
   </main>
 </template>
 
 <style scoped>
-.desk { display: grid; gap: 14px; max-width: 1560px; margin: 0 auto; }
+.desk { display: grid; width: 100%; max-width: 1680px; gap: 14px; margin: 0 auto; }
 .desk-head { display: flex; align-items: end; justify-content: space-between; gap: 16px; }
 .desk-head span { color: var(--aq-primary); font-size: 11px; font-weight: 700; letter-spacing: .08em; }
 .desk-head h1 { margin: 4px 0 0; font-size: 24px; letter-spacing: 0; }
 .actions { display: flex; gap: 8px; }
+.coverage-card { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(260px, 1.4fr) auto; align-items: center; gap: 18px; padding: 16px 18px; border: 1px solid color-mix(in srgb, var(--aq-primary) 22%, var(--aq-border)); border-radius: 10px; background: linear-gradient(120deg, color-mix(in srgb, var(--aq-primary) 9%, var(--aq-surface)), var(--aq-surface)); box-shadow: var(--aq-shadow-sm); }
+.coverage-card span, .coverage-card strong, .coverage-card small { display: block; }
+.coverage-card span, .coverage-card small { color: var(--aq-text-muted); font-size: 12px; }
+.coverage-card strong { margin: 4px 0; font-size: 22px; font-family: var(--aq-font-number); }
 .quota-strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .quota-item { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; min-height: 48px; padding: 8px 12px; border: 1px solid var(--aq-border-subtle); border-radius: 6px; background: var(--aq-surface); }
 .quota-item span { color: var(--aq-text-muted); font-size: 12px; }
 .quota-item strong { overflow: hidden; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
-.desk-grid { display: grid; grid-template-columns: minmax(380px, .82fr) minmax(440px, 1.18fr); gap: 14px; }
-.lower-grid { display: grid; grid-template-columns: minmax(300px, .72fr) minmax(440px, 1.28fr); gap: 14px; }
-.chart { width: 100%; height: 330px; }
+.desk-grid { display: grid; grid-template-columns: minmax(500px, .95fr) minmax(620px, 1.45fr); gap: 14px; }
+.signal-switch { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 10px; padding: 5px; border-radius: 9px; background: var(--aq-surface-subtle); }
+.signal-switch button { min-width: 0; padding: 9px 8px; color: var(--aq-text-muted); font: inherit; font-size: 12px; font-weight: 700; background: transparent; border: 0; border-radius: 7px; cursor: pointer; }
+.signal-switch button.active { color: var(--aq-primary); background: var(--aq-surface); box-shadow: var(--aq-shadow-sm); }
+.signal-switch b { margin-left: 4px; font-family: var(--aq-font-number); }
+.lower-grid { display: grid; grid-template-columns: minmax(380px, .8fr) minmax(620px, 1.6fr); gap: 14px; }
+.policy-grid { display: grid; grid-template-columns: minmax(380px, .8fr) minmax(620px, 1.6fr); gap: 14px; }
+.allocation-cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+.allocation-cards article { padding: 14px; border: 1px solid var(--aq-border-subtle); border-radius: 6px; background: var(--aq-surface-subtle); }
+.allocation-cards span, .allocation-cards strong { display: block; }
+.allocation-cards span { color: var(--aq-text-muted); font-size: 12px; }
+.allocation-cards strong { margin-top: 6px; font-size: 22px; }
+.chart { width: 100%; height: 410px; }
 .trade-strip { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
 .trade-strip div { min-width: 0; padding: 10px 12px; background: var(--aq-surface-subtle); border: 1px solid var(--aq-border-subtle); border-radius: 6px; }
 .trade-strip span, .trade-strip strong { display: block; overflow-wrap: anywhere; }
@@ -239,6 +476,11 @@ onBeforeUnmount(() => {
 .phase-list { display: grid; gap: 7px; }
 .phase-row { display: grid; grid-template-columns: 112px 90px minmax(0, 1fr); align-items: center; gap: 8px; min-height: 42px; padding: 8px 10px; border-bottom: 1px solid var(--aq-border-subtle); }
 .phase-row span:last-child { overflow: hidden; color: var(--aq-text-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-@media (max-width: 1120px) { .desk-grid, .lower-grid { grid-template-columns: 1fr; } }
-@media (max-width: 640px) { .desk-head { align-items: stretch; flex-direction: column; } .actions, .quota-strip { display: grid; grid-template-columns: 1fr; } .trade-strip { grid-template-columns: 1fr; } .phase-row { grid-template-columns: 1fr auto; } .phase-row span:last-child { grid-column: 1 / -1; } }
+.research-collapse { border: 0; }
+.research-collapse :deep(.el-collapse-item__header) { padding: 0 14px; border: 1px solid var(--aq-border-subtle); border-radius: 8px; background: var(--aq-surface); font-weight: 800; }
+.research-collapse :deep(.el-collapse-item__wrap) { border: 0; background: transparent; }
+.research-collapse :deep(.el-collapse-item__content) { padding: 12px 0 0; }
+@media (max-width: 1120px) { .desk-grid, .lower-grid, .policy-grid { grid-template-columns: 1fr; } }
+@media (max-width: 760px) { .coverage-card { grid-template-columns: 1fr; } }
+@media (max-width: 640px) { .desk-head { align-items: stretch; flex-direction: column; } .actions, .quota-strip { display: grid; grid-template-columns: 1fr; } .signal-switch { grid-template-columns: 1fr; } .trade-strip { grid-template-columns: 1fr; } .phase-row { grid-template-columns: 1fr auto; } .phase-row span:last-child { grid-column: 1 / -1; } }
 </style>

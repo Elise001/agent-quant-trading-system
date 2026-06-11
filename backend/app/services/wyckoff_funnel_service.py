@@ -16,6 +16,7 @@ from app.db.models import (
     WyckoffSignalEventRecord,
 )
 from app.schemas.common import new_run_id
+from app.services.wyckoff_dynamic_policy_service import WyckoffDynamicPolicyService
 
 
 class MarketRegimeService:
@@ -140,18 +141,26 @@ class WyckoffFunnelService:
         channel = self._channel(normalized, feature, triggers, regime)
         layers = self._layers(normalized, feature, channel, triggers, regime)
         exit_warnings = self._exit_warnings(normalized, feature, triggers)
-        score = self._funnel_score(layers, channel, triggers, regime, exit_warnings)
+        primary_signal = self._primary_signal(triggers, wyckoff)
+        dynamic_weight, weight_source = WyckoffDynamicPolicyService(self.db).weight_for(
+            primary_signal, channel, str(regime.get("regime") or "CAUTION")
+        )
+        base_score = self._funnel_score(layers, channel, triggers, regime, exit_warnings)
+        score = round(max(0.0, min(100.0, base_score * dynamic_weight)), 2)
         thesis_bucket = self._thesis_bucket(score, triggers, exit_warnings, regime)
         stop_loss = self._stop_loss(normalized, feature)
-        primary_signal = self._primary_signal(triggers, wyckoff)
         funnel = {
-            "version": "a-share-beginner-v2",
+            "version": "a-share-dynamic-v3",
             "market_regime": regime,
             "layers": layers,
             "channel": channel,
             "triggers": triggers,
             "exit_warnings": exit_warnings,
             "funnel_score": score,
+            "base_funnel_score": base_score,
+            "dynamic_weight": dynamic_weight,
+            "dynamic_weight_source": weight_source,
+            "track": WyckoffDynamicPolicyService.signal_track(primary_signal, channel),
             "thesis_bucket": thesis_bucket,
             "primary_signal": primary_signal,
             "structure_stop_loss": stop_loss,
@@ -166,6 +175,8 @@ class WyckoffFunnelService:
             "structure_score": score,
             "thesis_bucket": thesis_bucket,
             "rps": rps_payload,
+            "dynamic_weight": dynamic_weight,
+            "dynamic_weight_source": weight_source,
         }
         raw.update(
             {
@@ -269,6 +280,10 @@ class WyckoffFunnelService:
             output_summary_json={
                 "candidate_symbols": [item.get("symbol") for item in candidates],
                 "selected_symbols": [item.get("symbol") for item in selected],
+                "funnel_layers": next(
+                    (item.get("layers") for item in selected if isinstance(item.get("layers"), list)),
+                    [],
+                ),
             },
             started_at=beijing_now(),
             finished_at=beijing_now(),

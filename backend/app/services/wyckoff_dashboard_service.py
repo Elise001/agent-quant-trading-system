@@ -12,6 +12,8 @@ from app.db.models import (
     WyckoffFunnelRunRecord,
     WyckoffSignalEventRecord,
     WyckoffSignalHealthDailyRecord,
+    WyckoffSignalPolicyShadowRunRecord,
+    WyckoffSignalRegistryRecord,
 )
 from app.services.wyckoff_funnel_service import MarketRegimeService
 from app.services.wyckoff_history_service import WyckoffHistoryBackfillService
@@ -42,11 +44,19 @@ class WyckoffDashboardService:
         for row in phases:
             latest_by_phase.setdefault(row.session_phase, row)
         funnel = self.db.scalar(select(WyckoffFunnelRunRecord).order_by(WyckoffFunnelRunRecord.created_at.desc()))
+        registry_rows = self.db.scalars(
+            select(WyckoffSignalRegistryRecord).order_by(WyckoffSignalRegistryRecord.updated_at.desc())
+        ).all()
+        shadow = self.db.scalar(
+            select(WyckoffSignalPolicyShadowRunRecord).order_by(WyckoffSignalPolicyShadowRunRecord.created_at.desc())
+        )
+        latest_funnel = self._funnel_row(funnel) if funnel else None
+        shadow_metrics = (shadow.metrics_json or {}) if shadow else {}
         return {
             "trade_date": trade_date.isoformat(),
             "market_regime": MarketRegimeService(self.db).evaluate(trade_date),
             "history_coverage": WyckoffHistoryBackfillService(self.db).coverage(trade_date=trade_date),
-            "latest_funnel": self._funnel_row(funnel) if funnel else None,
+            "latest_funnel": latest_funnel,
             "phase_status": [
                 {
                     "phase": phase,
@@ -58,6 +68,15 @@ class WyckoffDashboardService:
             ],
             "signals": events,
             "health": health,
+            "policy": {
+                "mode": "ENABLED",
+                "dynamic_policy_active": True,
+                "market_gate": MarketRegimeService(self.db).evaluate(trade_date).get("regime"),
+            },
+            "signal_registry": [self._registry_row(row) for row in registry_rows],
+            "shadow_audit": self._shadow_row(shadow) if shadow else None,
+            "track_allocation": shadow_metrics.get("policy") or {},
+            "funnel_layers": ((funnel.output_summary_json or {}).get("funnel_layers") if funnel else None) or [],
         }
 
     def list_signals(self, *, limit: int = 100, status: str | None = None) -> dict[str, Any]:
@@ -83,6 +102,11 @@ class WyckoffDashboardService:
         return {
             **self._signal_row(row),
             "evidence": row.evidence_json or {},
+            "evidence_cn": self._localized_evidence(row.evidence_json or {}),
+            "channel_evidence": (row.evidence_json or {}).get("layers") or [],
+            "exit_warnings": (row.evidence_json or {}).get("exit_warnings") or [],
+            "dynamic_weight": (row.evidence_json or {}).get("dynamic_weight", 1.0),
+            "dynamic_weight_source": (row.evidence_json or {}).get("dynamic_weight_source", "默认策略权重"),
             "outcome": row.outcome_json or {},
             "bars": [
                 {
@@ -148,4 +172,49 @@ class WyckoffDashboardService:
             "universe_count": row.universe_count,
             "candidate_count": row.candidate_count,
             "selected_count": row.selected_count,
+        }
+
+    def _registry_row(self, row: WyckoffSignalRegistryRecord) -> dict[str, Any]:
+        return {
+            "signal_type": row.signal_type,
+            "track": row.track,
+            "status": row.status,
+            "weight_multiplier": row.weight_multiplier,
+            "sample_count": row.sample_count,
+            "hit_rate": row.hit_rate,
+            "avg_return": row.avg_return,
+            "reason": row.reason,
+            "updated_at": row.updated_at.isoformat(),
+        }
+
+    def _shadow_row(self, row: WyckoffSignalPolicyShadowRunRecord) -> dict[str, Any]:
+        return {
+            "run_id": row.run_id,
+            "trade_date": row.trade_date.isoformat(),
+            "source_run_id": row.source_run_id,
+            "static_selection": row.static_selection_json or [],
+            "dynamic_selection": row.dynamic_selection_json or [],
+            "added_symbols": row.added_symbols_json or [],
+            "removed_symbols": row.removed_symbols_json or [],
+            "metrics": row.metrics_json or {},
+        }
+
+    def _localized_evidence(self, evidence: dict[str, Any]) -> dict[str, Any]:
+        channel_labels = {
+            "IGNITION": "点火通道",
+            "TREND": "趋势通道",
+            "PULLBACK": "回踩通道",
+            "ACCUMULATION": "吸筹通道",
+            "DRY_UP": "地量通道",
+            "DEFENSIVE": "防守通道",
+            "WEAK": "弱结构",
+        }
+        track_labels = {"Trend": "趋势轨", "Accum": "吸筹轨"}
+        return {
+            "结构通道": channel_labels.get(str(evidence.get("channel")), str(evidence.get("channel") or "未知")),
+            "策略轨道": track_labels.get(str(evidence.get("track")), str(evidence.get("track") or "未知")),
+            "漏斗得分": evidence.get("funnel_score"),
+            "基础得分": evidence.get("base_funnel_score"),
+            "动态权重": evidence.get("dynamic_weight", 1.0),
+            "权重来源": evidence.get("dynamic_weight_source", "默认策略权重"),
         }

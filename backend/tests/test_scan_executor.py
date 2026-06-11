@@ -20,6 +20,9 @@ from app.db.models import (
     SymbolUniverseRecord,
     WyckoffFunnelRunRecord,
     WyckoffSignalEventRecord,
+    WyckoffSignalHealthDailyRecord,
+    WyckoffSignalPolicyShadowRunRecord,
+    WyckoffSignalRegistryRecord,
 )
 from app.schemas.scan import ScanSymbolInput
 from app.services.scanner.scan_executor import DailyLeaderScanExecutor
@@ -45,6 +48,9 @@ def _db_session():
             DataSourceQuotaUsageRecord.__table__,
             WyckoffFunnelRunRecord.__table__,
             WyckoffSignalEventRecord.__table__,
+            WyckoffSignalHealthDailyRecord.__table__,
+            WyckoffSignalRegistryRecord.__table__,
+            WyckoffSignalPolicyShadowRunRecord.__table__,
             CandidateLifecycleRecord.__table__,
         ],
     )

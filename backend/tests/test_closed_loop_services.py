@@ -447,6 +447,54 @@ def test_trading_session_pre_market_defaults_to_latest_quote_date_when_today_quo
     assert payload["status"] == "SUCCESS"
 
 
+def test_trading_session_pre_market_prefers_target_date_quotes_over_previous_day():
+    db = _db_session()
+    db.add_all(
+        [
+            MarketDailyQuoteRecord(
+                symbol="000001",
+                name="旧日样本",
+                asset_type=AssetType.A_SHARE.value,
+                trade_date=date(2026, 6, 10),
+                latest_price=10,
+                change_pct=3.2,
+                turnover_amount=1000000,
+                volume=10000,
+                main_net_inflow=50000,
+                sector="半导体",
+                source="TEST",
+                raw_data_json={},
+            ),
+            MarketDailyQuoteRecord(
+                symbol="000002",
+                name="今日样本",
+                asset_type=AssetType.A_SHARE.value,
+                trade_date=date(2026, 6, 11),
+                latest_price=12,
+                change_pct=5.6,
+                turnover_amount=2000000,
+                volume=20000,
+                main_net_inflow=80000,
+                sector="元器件",
+                source="TEST",
+                raw_data_json={},
+            ),
+        ]
+    )
+    db.commit()
+
+    payload = TradingSessionService(db, sector_fund_flow_service=NoopSectorFundFlowService()).run_phase(
+        "PRE_MARKET", date(2026, 6, 11)
+    )
+
+    assert payload["input_snapshot"]["basis_trade_date"] == "2026-06-11"
+    assert payload["input_snapshot"]["quote_count"] == 1
+    assert payload["output_summary"]["basis_trade_date"] == "2026-06-11"
+    assert payload["output_summary"]["hot_stocks"][0]["symbol"] == "000002"
+    assert payload["output_summary"]["hot_stocks"][0]["name"] == "今日样本"
+    assert payload["output_summary"]["hot_stocks"][0]["change_pct"] == 5.6
+
+
 def test_trading_session_pre_market_does_not_default_to_future_quote_date(monkeypatch):
     db = _db_session()
     db.add(
@@ -986,10 +1034,50 @@ def test_trading_session_hot_stocks_keep_quote_moneyflow_fields():
     db.commit()
 
     leaders = TradingSessionService(db)._hot_stocks(date(2026, 5, 29), limit=1)
+    assert leaders[0]["name"] == "测试股票"
     assert leaders[0]["latest_price"] == 10
     assert leaders[0]["change_pct"] == 3.2
     assert leaders[0]["main_net_inflow"] == 50000
     assert leaders[0]["moneyflow_source"] == "MAIRUI_MYDATA_MONEYFLOW"
+
+
+def test_trading_session_hot_stocks_can_limit_to_current_scan():
+    db = _db_session()
+    for index in range(10):
+        symbol = f"0000{index:02d}"
+        db.add(
+            MarketDailyQuoteRecord(
+                symbol=symbol,
+                name=f"测试{index}",
+                asset_type=AssetType.A_SHARE.value,
+                trade_date=date(2026, 5, 29),
+                latest_price=10 + index,
+                change_pct=1 + index,
+                turnover_amount=1000000 + index,
+                main_net_inflow=50000 + index,
+                sector="半导体",
+                source="TEST",
+                raw_data_json={},
+            )
+        )
+        db.add(
+            LeaderCandidateRecord(
+                scan_id="scan-current" if index < 9 else "scan-old",
+                symbol=symbol,
+                asset_type=AssetType.A_SHARE.value,
+                sector="半导体",
+                rank_score=100 - index,
+                reason_json={},
+            )
+        )
+    db.commit()
+
+    leaders = TradingSessionService(db)._hot_stocks(date(2026, 5, 29), limit=8, scan_id="scan-current")
+
+    assert len(leaders) == 8
+    assert {item["symbol"] for item in leaders} <= {f"0000{index:02d}" for index in range(9)}
+    assert leaders[0]["name"] == "测试0"
+    assert leaders[0]["change_pct"] == 1
 
 
 def test_trading_session_hot_stocks_use_scan_moneyflow_when_quote_missing():
@@ -1092,6 +1180,47 @@ def test_trading_session_realtime_unavailable_exposes_closure_gap():
     assert payload["status"] == "UNAVAILABLE"
     assert "缺少盘前候选池。" in payload["output_summary"]["closure"]["unmet_requirements"]
     assert payload["output_summary"]["closure"]["is_closed"] is False
+
+
+def test_trading_session_midday_inherits_call_auction_plan_with_risk_boundaries():
+    db = _db_session()
+    trade_day = date(2026, 5, 29)
+    db.add(
+        TradingSessionRunRecord(
+            run_id="auction-plan",
+            session_phase="CALL_AUCTION",
+            trade_date=trade_day,
+            status="SUCCESS",
+            input_snapshot_json={},
+            output_summary_json={
+                "actual_recommendations": [
+                    {
+                        "symbol": "000001",
+                        "name": "测试股票",
+                        "latest_price": 10.0,
+                        "rank_score": 82,
+                        "wyckoff_signal": "LPS_LITE",
+                        "channel_profile": "TREND",
+                    }
+                ]
+            },
+            started_at=datetime(2026, 5, 29, 9, 25),
+            finished_at=datetime(2026, 5, 29, 9, 26),
+        )
+    )
+    db.commit()
+    service = TradingSessionService(db, sector_fund_flow_service=NoopSectorFundFlowService())
+
+    inherited, source_phase = service._inherited_phase_candidates("MIDDAY", trade_day)
+    decisions = service._apply_realtime_decisions(inherited, phase="MIDDAY")
+
+    assert source_phase == "CALL_AUCTION"
+    assert [item["symbol"] for item in inherited] == ["000001"]
+    assert decisions[0]["decision"] == "CONDITIONAL_BUY"
+    assert decisions[0]["plan_status"] == "TRIGGER_READY"
+    assert decisions[0]["buy_point"]["plan_horizon"] == "5-15个交易日"
+    assert decisions[0]["buy_point"]["stop_loss"] < decisions[0]["buy_point"]["trigger_price"]
+    assert decisions[0]["buy_point"]["take_profit"] > decisions[0]["buy_point"]["trigger_price"]
 
 
 def test_trading_session_post_market_returns_review_link():

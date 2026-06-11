@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.enums import AssetType
 from app.db.models import MarketDailyQuoteRecord, SymbolUniverseRecord
-from app.services.daily_feature_window_service import MIN_HISTORY_BARS, DailyFeatureWindowService
+from app.services.daily_feature_window_service import RECOMMENDED_HISTORY_BARS, DailyFeatureWindowService
 
 
 class WyckoffHistoryBackfillService:
@@ -16,7 +16,13 @@ class WyckoffHistoryBackfillService:
         self.db = db
         self.feature_service = DailyFeatureWindowService(db)
 
-    def backfill(self, *, trade_date: date, limit: int = 50, min_bars: int = 120) -> dict[str, Any]:
+    def backfill(
+        self,
+        *,
+        trade_date: date,
+        limit: int = 50,
+        min_bars: int = RECOMMENDED_HISTORY_BARS,
+    ) -> dict[str, Any]:
         counts = dict(
             self.db.execute(
                 select(MarketDailyQuoteRecord.symbol, func.count(MarketDailyQuoteRecord.id))
@@ -30,7 +36,10 @@ class WyckoffHistoryBackfillService:
             .where(SymbolUniverseRecord.listed_status == "ACTIVE")
             .order_by(SymbolUniverseRecord.symbol)
         ).all()
-        pending = [item for item in symbols if int(counts.get(item.symbol, 0)) < min_bars][: max(limit, 0)]
+        pending = sorted(
+            (item for item in symbols if int(counts.get(item.symbol, 0)) < min_bars),
+            key=lambda item: (int(counts.get(item.symbol, 0)), item.symbol),
+        )[: max(limit, 0)]
         result: dict[str, Any] = {
             "trade_date": trade_date.isoformat(),
             "requested": len(pending),
@@ -56,7 +65,7 @@ class WyckoffHistoryBackfillService:
                     )
                     or 0
                 )
-                status = "SUCCESS" if sample_count >= MIN_HISTORY_BARS else "INSUFFICIENT_HISTORY"
+                status = "SUCCESS" if sample_count >= min_bars else "INSUFFICIENT_HISTORY"
                 result["succeeded" if status == "SUCCESS" else "failed"] += 1
                 result["inserted_rows"] += inserted
                 result["items"].append(
@@ -75,7 +84,47 @@ class WyckoffHistoryBackfillService:
                 result["failed"] += 1
                 result["items"].append({"symbol": item.symbol, "status": "FAILED", "error": str(exc)})
         self.db.commit()
+        result["coverage"] = self.coverage(trade_date=trade_date, recommended_bars=min_bars)
         return result
+
+    def backfill_until_complete(
+        self,
+        *,
+        trade_date: date,
+        batch_size: int = 50,
+        min_bars: int = RECOMMENDED_HISTORY_BARS,
+        max_symbols: int = 5000,
+    ) -> dict[str, Any]:
+        aggregate: dict[str, Any] = {
+            "trade_date": trade_date.isoformat(),
+            "target_bars": min_bars,
+            "requested": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "inserted_rows": 0,
+            "batches": 0,
+            "items": [],
+        }
+        while aggregate["requested"] < max_symbols:
+            remaining = max_symbols - aggregate["requested"]
+            result = self.backfill(
+                trade_date=trade_date,
+                limit=min(max(batch_size, 1), remaining),
+                min_bars=min_bars,
+            )
+            requested = int(result.get("requested") or 0)
+            if requested == 0:
+                break
+            aggregate["batches"] += 1
+            aggregate["requested"] += requested
+            aggregate["succeeded"] += int(result.get("succeeded") or 0)
+            aggregate["failed"] += int(result.get("failed") or 0)
+            aggregate["inserted_rows"] += int(result.get("inserted_rows") or 0)
+            aggregate["items"].extend(result.get("items") or [])
+            if int(result.get("inserted_rows") or 0) == 0:
+                break
+        aggregate["coverage"] = self.coverage(trade_date=trade_date, recommended_bars=min_bars)
+        return aggregate
 
     def coverage(self, *, trade_date: date, recommended_bars: int = 120) -> dict[str, Any]:
         rows = self.db.execute(
@@ -104,6 +153,8 @@ class WyckoffHistoryBackfillService:
             "recommended_coverage": round(sum(value >= recommended_bars for value in counts) / universe_count, 4)
             if universe_count
             else 0.0,
+            "missing_recommended": max(universe_count - sum(value >= recommended_bars for value in counts), 0),
+            "recommended_bars": recommended_bars,
         }
 
     def _persist_bars(self, universe: SymbolUniverseRecord, bars: list[Any]) -> int:

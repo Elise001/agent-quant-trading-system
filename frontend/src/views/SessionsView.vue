@@ -49,6 +49,9 @@ const hotStockRows = computed(() => asArray(selectedOutput.value.hot_stocks).map
 const actualRecommendationRows = computed(() => asArray(selectedOutput.value.actual_recommendations).map(asRecord));
 const sectorRows = computed(() => asArray(selectedOutput.value.hot_sectors).map(asRecord));
 const realtimeRows = computed(() => asArray(asRecord(selectedOutput.value.realtime_snapshot).items).map(asRecord));
+const realtimePlanRows = computed(() =>
+  actualRecommendationRows.value.length ? actualRecommendationRows.value : realtimeRows.value
+);
 const riskRows = computed(() => asStringArray(selectedOutput.value.risk_warnings));
 const nextActionRows = computed(() => asStringArray(selectedOutput.value.next_actions));
 const review = computed(() => asRecord(selectedOutput.value.review));
@@ -67,7 +70,7 @@ const isRealtimeStage = computed(() => ['CALL_AUCTION', 'MIDDAY', 'CLOSING'].inc
 const isPostMarketStage = computed(() => phase.value === 'POST_MARKET');
 const stageBasisText = computed(() => {
   if (isPreMarketStage.value) {
-    return `基于上一交易日收盘 ${rawText(selectedOutput.value.basis_trade_date, '-')}`;
+    return `基于最新日行情宽表 ${rawText(selectedOutput.value.basis_trade_date, '-')}`;
   }
   if (isCallAuctionStage.value) {
     return `基于 TickFlow 实时快照 + 当天资金流 ${rawText(selectedOutput.value.target_trade_date, '-')}`;
@@ -209,6 +212,24 @@ function buyPointTip(row: JsonRecord) {
   const trigger = asStringArray(buyPoint.trigger_conditions).join('；');
   const cancel = asStringArray(buyPoint.cancel_conditions).join('；');
   return [trigger, cancel].filter(Boolean).join(' / ') || buyPointText(row);
+}
+
+function planRiskText(row: JsonRecord) {
+  const buyPoint = asRecord(row.buy_point);
+  const stopLoss = rawNumber(buyPoint.stop_loss);
+  const takeProfit = rawNumber(buyPoint.take_profit);
+  if (stopLoss === null && takeProfit === null) {
+    return '待结构确认';
+  }
+  return `止损 ${stopLoss?.toFixed(2) ?? '-'} / 止盈 ${takeProfit?.toFixed(2) ?? '-'}`;
+}
+
+function planActionText(row: JsonRecord) {
+  return rawText(row.next_action, rawText(row.plan_status, '继续观察'));
+}
+
+function planHorizonText(row: JsonRecord) {
+  return rawText(asRecord(row.buy_point).plan_horizon, '按结构持有');
 }
 
 function stockLabel(row: JsonRecord) {
@@ -491,7 +512,7 @@ onMounted(loadRuns);
                 </div>
               </section>
               <section v-else-if="isRealtimeStage" class="stage-table">
-                <el-table :data="realtimeRows" size="small" empty-text="暂无 TickFlow 实时快照">
+                <el-table :data="realtimePlanRows" size="small" empty-text="暂无阶段交易计划">
                   <el-table-column label="股票" min-width="150" fixed>
                     <template #default="{ row }">
                       <el-button link type="primary" @click="openSymbol(row.symbol)">{{ stockLabel(row) }}</el-button>
@@ -511,7 +532,15 @@ onMounted(loadRuns);
                       <span class="buy-point" :title="buyPointTip(row)">{{ buyPointText(row) }}</span>
                     </template>
                   </el-table-column>
-                  <el-table-column prop="source" label="来源" min-width="140" show-overflow-tooltip />
+                  <el-table-column label="风险边界" min-width="190" show-overflow-tooltip>
+                    <template #default="{ row }">{{ planRiskText(row) }}</template>
+                  </el-table-column>
+                  <el-table-column label="计划周期" width="120">
+                    <template #default="{ row }">{{ planHorizonText(row) }}</template>
+                  </el-table-column>
+                  <el-table-column label="下一动作" min-width="150" show-overflow-tooltip>
+                    <template #default="{ row }">{{ planActionText(row) }}</template>
+                  </el-table-column>
                 </el-table>
               </section>
               <section v-else-if="isPostMarketStage" class="text-blocks">

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-import sys
 
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Connection
@@ -14,7 +14,7 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from app.core.config import get_settings  # noqa: E402
 
-TARGET_REVISION = "6d8e1f3a9b20"
+TARGET_REVISION = "7e9f2a4c1b30"
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,12 @@ class RequiredColumn:
     ddl_type: str
     default_sql: str | None = None
     nullable: bool = True
+
+
+@dataclass(frozen=True)
+class RequiredSequence:
+    table: str
+    column: str
 
 
 REQUIRED_COLUMNS: tuple[RequiredColumn, ...] = (
@@ -42,12 +48,16 @@ REQUIRED_COLUMNS: tuple[RequiredColumn, ...] = (
 
 REQUIRED_INDEXES: tuple[tuple[str, str, str], ...] = (
     ("data_source_quota_usage", "ix_data_source_quota_usage_token_slot", "token_slot"),
+    ("wyckoff_signal_registry", "ix_wyckoff_signal_registry_signal_type", "signal_type"),
+    ("wyckoff_signal_registry", "ix_wyckoff_signal_registry_track", "track"),
+    ("wyckoff_signal_registry", "ix_wyckoff_signal_registry_status", "status"),
 )
 
 REQUIRED_TABLES = {
     "data_source_quota_usage",
     "recommendation_performance",
     "wyckoff_signal_health_daily",
+    "wyckoff_signal_registry",
     "data_source_token_states",
     "candidate_lifecycles",
     "alembic_version",
@@ -56,6 +66,65 @@ REQUIRED_TABLES = {
 
 def _quote_identifier(value: str) -> str:
     return '"' + value.replace('"', '""') + '"'
+
+
+def _sequence_name(connection: Connection, sequence: RequiredSequence) -> str | None:
+    return connection.execute(
+        text("SELECT pg_get_serial_sequence(:table_name, :column_name)"),
+        {"table_name": sequence.table, "column_name": sequence.column},
+    ).scalar_one_or_none()
+
+
+def _sequence_next_candidate(connection: Connection, sequence_name: str) -> int:
+    row = connection.execute(text(f"SELECT last_value, is_called FROM {sequence_name}")).mappings().one()
+    last_value = int(row["last_value"])
+    return last_value + 1 if row["is_called"] else last_value
+
+
+def _max_column_value(connection: Connection, table: str, column: str) -> int:
+    return int(
+        connection.execute(
+            text(f"SELECT COALESCE(MAX({_quote_identifier(column)}), 0) FROM {_quote_identifier(table)}")
+        ).scalar_one()
+    )
+
+
+def _repair_sequence(connection: Connection, sequence: RequiredSequence) -> None:
+    sequence_name = _sequence_name(connection, sequence)
+    if sequence_name is None:
+        raise RuntimeError(f"missing serial sequence: {sequence.table}.{sequence.column}")
+    max_value = _max_column_value(connection, sequence.table, sequence.column)
+    if max_value <= 0:
+        connection.execute(text("SELECT setval(:sequence_name, 1, false)"), {"sequence_name": sequence_name})
+        return
+    connection.execute(
+        text("SELECT setval(:sequence_name, :max_value, true)"),
+        {
+            "sequence_name": sequence_name,
+            "max_value": max_value,
+        },
+    )
+
+
+def _serial_sequences(connection: Connection, existing_tables: set[str]) -> list[RequiredSequence]:
+    sequences: list[RequiredSequence] = []
+    for table in sorted(existing_tables):
+        columns = connection.execute(
+            text(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = :table_name
+                ORDER BY ordinal_position
+                """
+            ),
+            {"table_name": table},
+        ).scalars()
+        for column in columns:
+            if _sequence_name(connection, RequiredSequence(table, column)) is not None:
+                sequences.append(RequiredSequence(table, column))
+    return sequences
 
 
 def repair_schema(connection: Connection) -> None:
@@ -105,6 +174,9 @@ def repair_schema(connection: Connection) -> None:
             )
         )
 
+    for sequence in _serial_sequences(connection, existing_tables):
+        _repair_sequence(connection, sequence)
+
     connection.execute(
         text("DELETE FROM alembic_version WHERE version_num <> :target_revision"),
         {"target_revision": TARGET_REVISION},
@@ -141,6 +213,19 @@ def validate_schema(connection: Connection) -> list[str]:
         actual_indexes = {index["name"] for index in inspector.get_indexes(table)}
         if index_name not in actual_indexes:
             failures.append(f"missing index: {table}.{index_name}")
+
+    for sequence in _serial_sequences(connection, existing_tables):
+        sequence_name = _sequence_name(connection, sequence)
+        if sequence_name is None:
+            failures.append(f"missing sequence: {sequence.table}.{sequence.column}")
+            continue
+        max_value = _max_column_value(connection, sequence.table, sequence.column)
+        next_candidate = _sequence_next_candidate(connection, sequence_name)
+        if next_candidate <= max_value:
+            failures.append(
+                f"stale sequence: {sequence_name} next={next_candidate} "
+                f"max_{sequence.table}.{sequence.column}={max_value}"
+            )
 
     if "alembic_version" in existing_tables:
         versions = [row[0] for row in connection.execute(text("SELECT version_num FROM alembic_version")).all()]

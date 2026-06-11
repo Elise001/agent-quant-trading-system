@@ -102,6 +102,11 @@ class AuditLogService:
         record.error_message = None
         self.db.commit()
 
+    def update_task_context(self, *, run_id: str, context: dict) -> None:
+        record = self._require_task(run_id)
+        record.context_json = {**(record.context_json or {}), **context}
+        self.db.commit()
+
     def mark_task_failed(self, *, run_id: str, error_message: str) -> None:
         record = self.db.scalar(select(TaskRunRecord).where(TaskRunRecord.run_id == run_id))
         if record is None:
@@ -135,6 +140,7 @@ class AuditLogService:
             "status": record.status,
             "created_at": record.created_at.isoformat(),
             "updated_at": (finished_at or started_at or record.created_at).isoformat(),
+            "context": context,
             "events": [
                 {
                     "name": record.task_name,

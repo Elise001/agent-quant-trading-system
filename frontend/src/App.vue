@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import {
+  Collection,
+  DataAnalysis,
+  Download,
   Grid,
   HomeFilled,
-  Operation,
   TrendCharts,
   Star,
-  Warning
+  Sunny,
+  Bell
 } from '@element-plus/icons-vue';
 import { onMounted, ref, watch } from 'vue';
 import type { ThemeMode } from './styles/theme';
@@ -38,9 +41,9 @@ watch(themeMode, applyTheme);
   <el-container class="app-shell">
     <el-aside width="236px" class="sidebar">
       <div class="brand">
-        <div class="brand-mark">AQ</div>
+        <div class="brand-mark">量</div>
         <div>
-          <strong>Agent Quant</strong>
+          <strong>智能量化</strong>
           <span>{{ navText.brandSubtitle }}</span>
         </div>
       </div>
@@ -49,41 +52,41 @@ watch(themeMode, applyTheme);
           <el-icon><HomeFilled /></el-icon>
           <span>{{ navText.dashboard }}</span>
         </RouterLink>
-        <RouterLink to="/watchlist" class="nav-link">
-          <el-icon><Star /></el-icon>
-          <span>{{ navText.watchlist }}</span>
+        <RouterLink to="/structure" class="nav-link">
+          <el-icon><TrendCharts /></el-icon>
+          <span>结构选股</span>
         </RouterLink>
-        <RouterLink to="/sessions" class="nav-link">
+        <RouterLink to="/universe" class="nav-link">
+          <el-icon><Download /></el-icon>
+          <span>全量获取</span>
+        </RouterLink>
+        <RouterLink to="/sectors" class="nav-link">
+          <el-icon><Sunny /></el-icon>
+          <span>板块热点</span>
+        </RouterLink>
+        <RouterLink to="/events" class="nav-link">
+          <el-icon><Bell /></el-icon>
+          <span>热点新闻</span>
+        </RouterLink>
+        <RouterLink to="/intraday" class="nav-link">
           <el-icon><Grid /></el-icon>
           <span>{{ navText.sessions }}</span>
-        </RouterLink>
-        <RouterLink to="/trading-desk" class="nav-link">
-          <el-icon><TrendCharts /></el-icon>
-          <span>结构交易台</span>
         </RouterLink>
         <RouterLink to="/review" class="nav-link">
           <el-icon><Grid /></el-icon>
           <span>{{ navText.review }}</span>
         </RouterLink>
-        <RouterLink to="/sectors" class="nav-link">
-          <el-icon><Grid /></el-icon>
-          <span>{{ navText.sectors }}</span>
+        <RouterLink to="/strategy-validation" class="nav-link">
+          <el-icon><DataAnalysis /></el-icon>
+          <span>策略验证</span>
         </RouterLink>
-        <RouterLink to="/universe" class="nav-link">
-          <el-icon><Grid /></el-icon>
-          <span>{{ navText.universe }}</span>
+        <RouterLink to="/watchlist" class="nav-link">
+          <el-icon><Star /></el-icon>
+          <span>{{ navText.watchlist }}</span>
         </RouterLink>
-        <RouterLink to="/events" class="nav-link">
-          <el-icon><Warning /></el-icon>
-          <span>{{ navText.events }}</span>
-        </RouterLink>
-        <RouterLink to="/rules" class="nav-link">
-          <el-icon><Operation /></el-icon>
-          <span>{{ navText.rules }}</span>
-        </RouterLink>
-        <RouterLink to="/lab" class="nav-link">
-          <el-icon><Operation /></el-icon>
-          <span>{{ navText.lab }}</span>
+        <RouterLink to="/config" class="nav-link">
+          <el-icon><Collection /></el-icon>
+          <span>系统设置</span>
         </RouterLink>
       </nav>
     </el-aside>
@@ -91,7 +94,7 @@ watch(themeMode, applyTheme);
       <el-header height="58px" class="topbar">
         <div>
           <strong>量化交易决策指挥台</strong>
-          <span>Market intelligence / Agent audit / Risk control</span>
+          <span>市场情报 / 智能体审计 / 风险控制</span>
         </div>
         <div class="topbar-status">
           <el-segmented v-model="themeMode" :options="themeOptions" size="small" />

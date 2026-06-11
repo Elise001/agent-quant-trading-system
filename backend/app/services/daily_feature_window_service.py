@@ -91,7 +91,7 @@ class DailyFeatureWindowService:
         local = self._local_bars(symbol=symbol, asset_type=asset_type, trade_date=trade_date)
         if normalized:
             local = self._merge_current_bar(local, normalized, trade_date)
-        if len(local) >= MIN_HISTORY_BARS:
+        if len(local) >= RECOMMENDED_HISTORY_BARS:
             return DailyFeatureWindowResult(source="LOCAL_MARKET_DAILY_QUOTES", bars=local[-self.max_bars :])
         start_date = trade_date - timedelta(days=520)
         request = SimpleBacktestRequest(
@@ -103,6 +103,10 @@ class DailyFeatureWindowService:
             ma_window=20,
         )
         attempts = []
+        best_partial = DailyFeatureWindowResult(
+            source="LOCAL_MARKET_DAILY_QUOTES",
+            bars=local[-self.max_bars :],
+        )
         for provider in self.history_providers:
             source = str(getattr(provider, "source_name", provider.__class__.__name__))
             try:
@@ -111,14 +115,24 @@ class DailyFeatureWindowService:
                 attempts.append(f"{source}: {exc}")
                 continue
             bars = self._dedupe_bars([*local, *history.bars])
-            if len(bars) >= MIN_HISTORY_BARS:
+            if len(bars) >= RECOMMENDED_HISTORY_BARS:
                 return DailyFeatureWindowResult(
                     source=history.source or source,
                     bars=bars[-self.max_bars :],
                     request_count=history.request_count,
                     notes=[*(history.notes or []), *attempts],
                 )
-            attempts.append(f"{source}: rows insufficient {len(bars)}")
+            if len(bars) > len(best_partial.bars):
+                best_partial = DailyFeatureWindowResult(
+                    source=history.source or source,
+                    bars=bars[-self.max_bars :],
+                    request_count=history.request_count,
+                    notes=[*(history.notes or []), *attempts],
+                )
+            attempts.append(f"{source}: rows below recommended target {len(bars)}/{RECOMMENDED_HISTORY_BARS}")
+        if len(best_partial.bars) >= MIN_HISTORY_BARS:
+            best_partial.notes = [*(best_partial.notes or []), *attempts]
+            return best_partial
         return DailyFeatureWindowResult(source="INSUFFICIENT_HISTORY", bars=local[-self.max_bars :], notes=attempts)
 
     def build_payload(

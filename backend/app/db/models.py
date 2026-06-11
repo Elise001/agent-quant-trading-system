@@ -335,6 +335,22 @@ class WyckoffSignalHealthDailyRecord(Base, TimestampMixin):
     metrics_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
 
 
+class WyckoffSignalRegistryRecord(Base):
+    __tablename__ = "wyckoff_signal_registry"
+    __table_args__ = (UniqueConstraint("signal_type", "track", name="uq_wyckoff_signal_registry_signal_track"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    signal_type: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    track: Mapped[str] = mapped_column(String(16), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), index=True, nullable=False, default="OBSERVING")
+    weight_multiplier: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    sample_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    hit_rate: Mapped[float | None] = mapped_column(Float)
+    avg_return: Mapped[float | None] = mapped_column(Float)
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="样本不足，继续观察。")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=beijing_now, onupdate=beijing_now, nullable=False)
+
+
 class WyckoffSignalPolicyShadowRunRecord(Base, TimestampMixin):
     __tablename__ = "wyckoff_signal_policy_shadow_runs"
 

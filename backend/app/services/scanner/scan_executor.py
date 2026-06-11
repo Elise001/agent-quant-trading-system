@@ -27,6 +27,7 @@ from app.services.data_fetcher.batch_realtime import (
 )
 from app.services.data_fetcher.quota import DataSourceQuotaExceeded
 from app.services.data_fetcher.quota_usage import DataSourceQuotaUsageService
+from app.services.wyckoff_dynamic_policy_service import WyckoffDynamicPolicyService
 from app.services.wyckoff_funnel_service import WyckoffFunnelService
 
 
@@ -290,11 +291,58 @@ class DailyLeaderScanExecutor:
             ),
             reverse=True,
         )[: self.STRUCTURE_CANDIDATE_LIMIT]
-        scored = sorted(
+        all_scored = sorted(
             ((candidate, *self._leader_score(candidate)) for candidate in structured),
             key=lambda item: item[1],
             reverse=True,
-        )[: self.FINAL_LEADER_LIMIT]
+        )
+        static_scored = all_scored[: self.FINAL_LEADER_LIMIT]
+        market_regime = str(
+            (
+                ((structured[0].evidence.get("wyckoff_funnel") or {}).get("market_regime") or {}).get("regime")
+                if structured
+                else None
+            )
+            or "CAUTION"
+        )
+        policy_service = WyckoffDynamicPolicyService(self.db)
+        allocation = policy_service.allocate(
+            [
+                {
+                    "symbol": candidate.symbol,
+                    "score": score,
+                    "signal_type": self._wyckoff_signal_from_evidence(candidate.evidence),
+                    "channel": str((candidate.evidence.get("wyckoff_funnel") or {}).get("channel") or "WEAK"),
+                }
+                for candidate, score, _reason in all_scored
+            ],
+            total_cap=self.FINAL_LEADER_LIMIT,
+            market_regime=market_regime,
+        )
+        selected_by_symbol = {row["symbol"]: row for row in allocation["selected"]}
+        scored = [
+            (
+                candidate,
+                float(selected_by_symbol[candidate.symbol]["dynamic_score"]),
+                {
+                    **reason,
+                    "dynamic_policy": {
+                        "track": selected_by_symbol[candidate.symbol]["track"],
+                        "weight": selected_by_symbol[candidate.symbol]["dynamic_weight"],
+                    },
+                },
+            )
+            for candidate, _score, reason in all_scored
+            if candidate.symbol in selected_by_symbol
+        ]
+        scored.sort(key=lambda item: item[1], reverse=True)
+        policy_service.audit(
+            trade_date=candidates[0].quote.trade_date if candidates else date.today(),
+            source_run_id=job.scan_id,
+            static_rows=[{"symbol": item[0].symbol} for item in static_scored],
+            dynamic_rows=[{"symbol": item[0].symbol} for item in scored],
+            policy=allocation["track_allocation"],
+        )
         funnel_run = self.wyckoff_funnel_service.create_funnel_run(
             trade_date=candidates[0].quote.trade_date if candidates else date.today(),
             source_module="LEADER_SCAN",
@@ -408,11 +456,7 @@ class DailyLeaderScanExecutor:
         mydata = self._mydata_score(candidate.mydata_payload)
         penalty = 15.0 if candidate.errors else 0.0
         score = self._clamp(
-            local * 0.24
-            + activity * 0.12
-            + structure_score * 0.34
-            + mydata * 0.22
-            + (100 - penalty) * 0.08
+            local * 0.24 + activity * 0.12 + structure_score * 0.34 + mydata * 0.22 + (100 - penalty) * 0.08
         )
         if self._wyckoff_signal_from_evidence(candidate.evidence) == "OVERHEATED":
             score = self._clamp(score - 18)

@@ -1,5 +1,5 @@
 import { http } from './http';
-import type { WyckoffDashboard, WyckoffSignalDetail } from '../types/contracts';
+import type { WyckoffDashboard, WyckoffHistoryCoverage, WyckoffSignalDetail } from '../types/contracts';
 
 export async function getWyckoffDashboard(tradeDate?: string) {
   const { data } = await http.get<WyckoffDashboard>('/api/wyckoff/dashboard', {
@@ -15,5 +15,17 @@ export async function getWyckoffSignal(signalId: number) {
 
 export async function backfillWyckoffHistory(limit = 20) {
   const { data } = await http.post('/api/wyckoff/history/backfill', null, { params: { limit } });
+  return data;
+}
+
+export async function getWyckoffHistoryCoverage() {
+  const { data } = await http.get<WyckoffHistoryCoverage>('/api/wyckoff/history/coverage');
+  return data;
+}
+
+export async function startWyckoffHistoryBackfill() {
+  const { data } = await http.post<{ run_id: string; status: string; reused: boolean }>(
+    '/api/wyckoff/history/backfill/start'
+  );
   return data;
 }
