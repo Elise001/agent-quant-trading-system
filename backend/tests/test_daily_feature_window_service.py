@@ -54,7 +54,7 @@ def _bars(count: int, *, start: date = date(2026, 1, 1), base: float = 10.0) -> 
     return rows
 
 
-def test_feature_window_backfills_provider_when_local_quotes_are_below_120_days():
+def test_feature_window_backfills_provider_when_local_quotes_are_below_320_days():
     db = _db_session()
     start = date(2026, 1, 1)
     for index in range(25):
@@ -74,7 +74,7 @@ def test_feature_window_backfills_provider_when_local_quotes_are_below_120_days(
             )
         )
     db.commit()
-    provider = FakeHistoryProvider(_bars(120, start=start + timedelta(days=24 - 119)))
+    provider = FakeHistoryProvider(_bars(320, start=start + timedelta(days=24 - 319)))
 
     enriched = DailyFeatureWindowService(db, history_providers=[provider]).enrich_normalized(
         symbol="000001",
@@ -87,16 +87,16 @@ def test_feature_window_backfills_provider_when_local_quotes_are_below_120_days(
     assert provider.calls
     assert feature["source"] == "FAKE_HISTORY"
     assert feature["status"] == "READY"
-    assert feature["sample_count"] == 120
+    assert feature["sample_count"] == 320
     assert feature["high_20d"] > feature["low_20d"]
     record = db.scalar(select(MarketDailyQuoteRecord).where(MarketDailyQuoteRecord.symbol == "000001").order_by(MarketDailyQuoteRecord.trade_date.desc()))
-    assert record.raw_data_json["feature_window"]["sample_count"] == 120
+    assert record.raw_data_json["feature_window"]["sample_count"] == 320
 
 
-def test_feature_window_uses_local_quotes_without_provider_calls_after_120_days():
+def test_feature_window_uses_local_quotes_without_provider_calls_after_320_days():
     db = _db_session()
     start = date(2025, 8, 1)
-    for index in range(130):
+    for index in range(330):
         close = 10 + index * 0.1
         db.add(
             MarketDailyQuoteRecord(
@@ -113,25 +113,25 @@ def test_feature_window_uses_local_quotes_without_provider_calls_after_120_days(
             )
         )
     db.commit()
-    provider = FakeHistoryProvider(_bars(120))
+    provider = FakeHistoryProvider(_bars(320))
 
     enriched = DailyFeatureWindowService(db, history_providers=[provider]).enrich_normalized(
         symbol="000001",
         asset_type=AssetType.A_SHARE,
-        trade_date=start + timedelta(days=129),
-        normalized={"close": 22.9, "volume": 120000, "amount": 12000000, "raw_data": {}},
+        trade_date=start + timedelta(days=329),
+        normalized={"close": 42.9, "volume": 120000, "amount": 12000000, "raw_data": {}},
     )
 
     feature = enriched["raw_data"]["feature_window"]
     assert provider.calls == []
     assert feature["source"] == "LOCAL_MARKET_DAILY_QUOTES"
     assert feature["status"] == "READY"
-    assert feature["sample_count"] == 130
+    assert feature["sample_count"] == 320
 
 
 def test_feature_window_falls_back_and_detects_structure_signals():
     db = _db_session()
-    bars = _bars(80, base=20)
+    bars = _bars(180, base=20)
     low_bar = BacktestBar(
         point=bars[-1].point,
         open=20,

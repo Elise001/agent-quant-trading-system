@@ -79,7 +79,7 @@ def run_event_fetch(job_id: str) -> dict[str, str]:
 def run_wyckoff_history_backfill(
     run_id: str,
     trade_date: str,
-    min_bars: int = 120,
+    min_bars: int = 320,
     batch_size: int = 50,
     max_symbols: int = 5000,
 ) -> dict[str, str | int]:

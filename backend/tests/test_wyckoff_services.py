@@ -163,12 +163,17 @@ def test_signal_lifecycle_updates_health_and_dashboard_api():
     response = client.get("/api/wyckoff/dashboard", params={"trade_date": trade_date.isoformat()})
     assert response.status_code == 200
     assert response.json()["signals"][0]["signal_type"] == "SOS_LITE"
+    assert response.json()["signals"][0]["name"] == "测试股票"
     assert response.json()["policy"]["dynamic_policy_active"] is True
     assert "signal_registry" in response.json()
     assert "track_allocation" in response.json()
+    assert response.json()["research_summary"]["recommended_mode"] == "SHADOW"
+    assert response.json()["research_summary"]["metrics"]["total_samples"] >= 1
+    assert response.json()["research_summary"]["action_items"]
 
     detail = client.get("/api/wyckoff/signals/1")
     assert detail.status_code == 200
+    assert detail.json()["name"] == "测试股票"
     assert "evidence_cn" in detail.json()
     assert "dynamic_weight_source" in detail.json()
 
@@ -280,13 +285,13 @@ def test_history_raw_payload_dates_are_json_safe():
     assert payload == {"date": "2026-06-09", "nested": ["2026-06-08"]}
 
 
-def test_history_backfill_reaches_120_day_coverage():
+def test_history_backfill_reaches_320_day_coverage():
     db, _ = _db_session()
     trade_day = date(2026, 6, 10)
     _seed_history(db, bars=0)
     bars = [
         BacktestBar(
-            point=trade_day - timedelta(days=119 - index),
+            point=trade_day - timedelta(days=319 - index),
             open=10 + index * 0.01,
             high=10.2 + index * 0.01,
             low=9.8 + index * 0.01,
@@ -294,7 +299,7 @@ def test_history_backfill_reaches_120_day_coverage():
             volume=1_000_000,
             amount=10_000_000,
         )
-        for index in range(120)
+        for index in range(320)
     ]
     service = WyckoffHistoryBackfillService(db)
     service.feature_service.load_bars = lambda **_: DailyFeatureWindowResult(source="TEST_HISTORY", bars=bars)
@@ -303,9 +308,9 @@ def test_history_backfill_reaches_120_day_coverage():
 
     assert result["requested"] == 1
     assert result["succeeded"] == 1
-    assert result["inserted_rows"] == 120
-    assert result["coverage"]["at_least_120"] == 1
-    assert result["coverage"]["missing_recommended"] == 0
+    assert result["inserted_rows"] == 320
+    assert result["coverage"]["at_least_target"] == 1
+    assert result["coverage"]["missing_target"] == 0
 
 
 def test_funnel_does_not_persist_none_as_signal():

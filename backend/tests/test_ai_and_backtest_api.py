@@ -291,6 +291,33 @@ def test_mootdx_minute_provider_uses_sdk_frequency_constant(monkeypatch):
     assert calls == [{"symbol": "000001", "market": 0, "frequency": 8, "offset": 120}]
 
 
+def test_mootdx_daily_provider_handles_datetime_as_index_and_column(monkeypatch):
+    frame = pd.DataFrame(
+        {
+            "datetime": ["2026-01-01", "2026-01-02"],
+            "open": [10.0, 10.1],
+            "high": [10.2, 10.3],
+            "low": [9.9, 10.0],
+            "close": [10.1, 10.2],
+            "vol": [100, 120],
+        }
+    )
+    frame.index = pd.Index(frame["datetime"], name="datetime")
+
+    class FakeClient:
+        def bars(self, **kwargs):
+            return frame
+
+    monkeypatch.setattr("mootdx.quotes.Quotes.factory", lambda **kwargs: FakeClient())
+    result = MootdxBacktestHistoryProvider().fetch(
+        _request(timeframe="1d"),
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 1, 2),
+    )
+
+    assert [bar.point for bar in result.bars] == [date(2026, 1, 1), date(2026, 1, 2)]
+
+
 def test_simple_backtest_minute_prefers_mootdx():
     db = _db_session()
     minute = FakeBacktestProvider("MOOTDX", _minute_bars(31))

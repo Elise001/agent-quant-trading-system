@@ -14,7 +14,7 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from app.core.config import get_settings  # noqa: E402
 
-TARGET_REVISION = "7e9f2a4c1b30"
+TARGET_REVISION = "8f1a3c5d7e90"
 
 
 @dataclass(frozen=True)
@@ -51,6 +51,11 @@ REQUIRED_INDEXES: tuple[tuple[str, str, str], ...] = (
     ("wyckoff_signal_registry", "ix_wyckoff_signal_registry_signal_type", "signal_type"),
     ("wyckoff_signal_registry", "ix_wyckoff_signal_registry_track", "track"),
     ("wyckoff_signal_registry", "ix_wyckoff_signal_registry_status", "status"),
+    ("trade_plans", "ix_trade_plans_status", "status"),
+    ("trade_plans", "ix_trade_plans_symbol", "symbol"),
+    ("trade_plan_events", "ix_trade_plan_events_plan_id", "plan_id"),
+    ("simulation_positions", "ix_simulation_positions_status", "status"),
+    ("simulated_fills", "ix_simulated_fills_plan_id", "plan_id"),
 )
 
 REQUIRED_TABLES = {
@@ -60,6 +65,10 @@ REQUIRED_TABLES = {
     "wyckoff_signal_registry",
     "data_source_token_states",
     "candidate_lifecycles",
+    "trade_plans",
+    "trade_plan_events",
+    "simulation_positions",
+    "simulated_fills",
     "alembic_version",
 }
 

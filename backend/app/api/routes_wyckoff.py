@@ -59,7 +59,7 @@ def history_coverage(trade_date: date | None = None, db: Session = DB_SESSION) -
 @router.post("/history/backfill/start")
 def start_history_backfill(
     trade_date: date | None = None,
-    min_bars: int = Query(default=120, ge=20, le=320),
+    min_bars: int = Query(default=320, ge=120, le=320),
     batch_size: int = Query(default=50, ge=1, le=300),
     max_symbols: int = Query(default=5000, ge=1, le=10000),
     db: Session = DB_SESSION,
@@ -101,7 +101,7 @@ def start_history_backfill(
 def history_backfill(
     trade_date: date | None = None,
     limit: int = Query(default=20, ge=1, le=300),
-    min_bars: int = Query(default=120, ge=20, le=320),
+    min_bars: int = Query(default=320, ge=120, le=320),
     db: Session = DB_SESSION,
 ) -> dict:
     return WyckoffHistoryBackfillService(db).backfill(

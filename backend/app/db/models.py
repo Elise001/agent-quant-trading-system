@@ -689,6 +689,98 @@ class TradingSessionRunRecord(Base, TimestampMixin):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
+class TradePlanRecord(Base, TimestampMixin):
+    __tablename__ = "trade_plans"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    plan_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    symbol: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    name: Mapped[str | None] = mapped_column(String(128))
+    asset_type: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="A_SHARE")
+    trade_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
+    source_run_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    source_phase: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="WAITING")
+    decision: Mapped[str | None] = mapped_column(String(32))
+    entry_price_low: Mapped[float | None] = mapped_column(Float)
+    entry_price_high: Mapped[float | None] = mapped_column(Float)
+    trigger_price: Mapped[float | None] = mapped_column(Float)
+    stop_loss_price: Mapped[float | None] = mapped_column(Float)
+    take_profit_price: Mapped[float | None] = mapped_column(Float)
+    max_position_pct: Mapped[float | None] = mapped_column(Float)
+    risk_reward_ratio: Mapped[float | None] = mapped_column(Float)
+    horizon_days: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
+    expires_on: Mapped[datetime | None] = mapped_column(Date, index=True)
+    triggered_at: Mapped[datetime | None] = mapped_column(DateTime)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    latest_price: Mapped[float | None] = mapped_column(Float)
+    evidence_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=beijing_now, nullable=False)
+
+
+class TradePlanEventRecord(Base, TimestampMixin):
+    __tablename__ = "trade_plan_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    plan_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("trade_plans.plan_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    event_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
+    phase: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    from_status: Mapped[str | None] = mapped_column(String(32))
+    to_status: Mapped[str | None] = mapped_column(String(32))
+    price: Mapped[float | None] = mapped_column(Float)
+    quantity: Mapped[int | None] = mapped_column(Integer)
+    reason: Mapped[str | None] = mapped_column(Text)
+    details_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+
+
+class SimulationPositionRecord(Base, TimestampMixin):
+    __tablename__ = "simulation_positions"
+    __table_args__ = (UniqueConstraint("plan_id", name="uq_simulation_positions_plan_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    plan_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("trade_plans.plan_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    symbol: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    asset_type: Mapped[str] = mapped_column(String(32), nullable=False, default="A_SHARE")
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="OPEN")
+    opened_on: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
+    closed_on: Mapped[datetime | None] = mapped_column(Date, index=True)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    available_quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    average_cost: Mapped[float] = mapped_column(Float, nullable=False)
+    current_price: Mapped[float | None] = mapped_column(Float)
+    market_value: Mapped[float | None] = mapped_column(Float)
+    realized_pnl: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    unrealized_pnl: Mapped[float | None] = mapped_column(Float)
+    stop_loss_price: Mapped[float | None] = mapped_column(Float)
+    take_profit_price: Mapped[float | None] = mapped_column(Float)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=beijing_now, nullable=False)
+
+
+class SimulationFillRecord(Base, TimestampMixin):
+    __tablename__ = "simulated_fills"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    fill_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    plan_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("trade_plans.plan_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    symbol: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    trade_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
+    phase: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    side: Mapped[str] = mapped_column(String(8), index=True, nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    reference_price: Mapped[float] = mapped_column(Float, nullable=False)
+    fill_price: Mapped[float] = mapped_column(Float, nullable=False)
+    fee_amount: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    slippage_bps: Mapped[float] = mapped_column(Float, nullable=False, default=8)
+    reason: Mapped[str | None] = mapped_column(Text)
+
+
 class EventSourceRecord(Base, TimestampMixin):
     __tablename__ = "event_sources"
 

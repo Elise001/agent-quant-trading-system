@@ -882,6 +882,43 @@ export interface TradingSessionRunsResponse {
   items: TradingSessionRunItem[];
 }
 
+export interface SimulationPositionItem {
+  status: string;
+  opened_on: string;
+  closed_on?: string | null;
+  quantity: number;
+  available_quantity: number;
+  average_cost: number;
+  current_price?: number | null;
+  market_value?: number | null;
+  realized_pnl: number;
+  unrealized_pnl?: number | null;
+}
+
+export interface SimulationTradePlanItem extends Record<string, unknown> {
+  plan_id: string;
+  symbol: string;
+  name?: string | null;
+  trade_date: string;
+  source_phase: string;
+  status: string;
+  decision?: string | null;
+  trigger_price?: number | null;
+  stop_loss_price?: number | null;
+  take_profit_price?: number | null;
+  max_position_pct?: number | null;
+  risk_reward_ratio?: number | null;
+  horizon_days: number;
+  expires_on?: string | null;
+  latest_price?: number | null;
+  position?: SimulationPositionItem | null;
+  events?: Array<Record<string, unknown>>;
+}
+
+export interface SimulationTradePlansResponse {
+  items: SimulationTradePlanItem[];
+}
+
 export interface MarketEventItem {
   event_id: string;
   source_id?: number | null;
@@ -1204,6 +1241,7 @@ export interface WyckoffSignalItem {
   source_module: string;
   source_phase?: string | null;
   symbol: string;
+  name: string;
   signal_date: string;
   signal_type: string;
   channel: string;
@@ -1222,11 +1260,11 @@ export interface WyckoffHistoryCoverage {
   symbols_with_quotes: number;
   at_least_20: number;
   at_least_60: number;
-  at_least_120: number;
+  at_least_target: number;
   at_least_200: number;
-  recommended_coverage: number;
-  missing_recommended: number;
-  recommended_bars: number;
+  target_coverage: number;
+  missing_target: number;
+  target_bars: number;
   latest_task?: TaskRunDetail | null;
 }
 
@@ -1282,6 +1320,22 @@ export interface WyckoffTrackAllocation extends Record<string, unknown> {
   track_weights?: Record<string, number>;
 }
 
+export interface WyckoffResearchSummary {
+  verdict: string;
+  readiness: 'LOW' | 'MEDIUM' | 'HIGH' | string;
+  recommended_mode: 'SHADOW' | 'ON' | string;
+  metrics: {
+    total_samples: number;
+    mature_cells: number;
+    weighted_hit_rate?: number | null;
+    overlap_rate?: number | null;
+    registry_counts: Record<string, number>;
+  };
+  changes: Array<{ change_type: 'ADDED' | 'REMOVED' | string; symbol: string; name: string }>;
+  health_leaders: WyckoffHealthItem[];
+  action_items: string[];
+}
+
 export interface DataSourceTokenState {
   token_slot: string;
   status: string;
@@ -1318,6 +1372,7 @@ export interface WyckoffDashboard {
   signal_registry: WyckoffSignalRegistryItem[];
   shadow_audit?: WyckoffPolicyAudit | null;
   track_allocation: WyckoffTrackAllocation;
+  research_summary: WyckoffResearchSummary;
   funnel_layers: Array<Record<string, unknown>>;
 }
 

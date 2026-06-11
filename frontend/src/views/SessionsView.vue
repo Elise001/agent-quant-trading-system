@@ -49,8 +49,12 @@ const hotStockRows = computed(() => asArray(selectedOutput.value.hot_stocks).map
 const actualRecommendationRows = computed(() => asArray(selectedOutput.value.actual_recommendations).map(asRecord));
 const sectorRows = computed(() => asArray(selectedOutput.value.hot_sectors).map(asRecord));
 const realtimeRows = computed(() => asArray(asRecord(selectedOutput.value.realtime_snapshot).items).map(asRecord));
+const tradePlanRows = computed(() => asArray(selectedOutput.value.trade_plans).map(asRecord));
 const realtimePlanRows = computed(() =>
-  actualRecommendationRows.value.length ? actualRecommendationRows.value : realtimeRows.value
+  (actualRecommendationRows.value.length ? actualRecommendationRows.value : realtimeRows.value).map((row) => {
+    const plan = tradePlanRows.value.find((item) => rawText(item.symbol, '') === rawText(row.symbol, ''));
+    return plan ? { ...row, simulation_plan: plan } : row;
+  })
 );
 const riskRows = computed(() => asStringArray(selectedOutput.value.risk_warnings));
 const nextActionRows = computed(() => asStringArray(selectedOutput.value.next_actions));
@@ -229,7 +233,27 @@ function planActionText(row: JsonRecord) {
 }
 
 function planHorizonText(row: JsonRecord) {
-  return rawText(asRecord(row.buy_point).plan_horizon, '按结构持有');
+  const plan = asRecord(row.simulation_plan);
+  return plan.horizon_days ? `${plan.horizon_days}个交易日` : rawText(asRecord(row.buy_point).plan_horizon, '按结构持有');
+}
+
+function simulationStatusText(row: JsonRecord) {
+  const status = rawText(asRecord(row.simulation_plan).status, 'WAITING');
+  return {
+    WAITING: '等待触发',
+    HOLDING: '模拟持仓',
+    TRIMMED: '已减仓',
+    EXITED: '已退出',
+    CANCELLED: '已取消',
+    EXPIRED: '已过期'
+  }[status] || status;
+}
+
+function simulationPositionText(row: JsonRecord) {
+  const position = asRecord(asRecord(row.simulation_plan).position);
+  const quantity = rawNumber(position.quantity);
+  const available = rawNumber(position.available_quantity);
+  return quantity === null ? '尚未成交' : `${quantity} 股 / 可用 ${available ?? 0}`;
 }
 
 function stockLabel(row: JsonRecord) {
@@ -537,6 +561,12 @@ onMounted(loadRuns);
                   </el-table-column>
                   <el-table-column label="计划周期" width="120">
                     <template #default="{ row }">{{ planHorizonText(row) }}</template>
+                  </el-table-column>
+                  <el-table-column label="模拟状态" width="120">
+                    <template #default="{ row }">{{ simulationStatusText(row) }}</template>
+                  </el-table-column>
+                  <el-table-column label="模拟仓位" min-width="150">
+                    <template #default="{ row }">{{ simulationPositionText(row) }}</template>
                   </el-table-column>
                   <el-table-column label="下一动作" min-width="150" show-overflow-tooltip>
                     <template #default="{ row }">{{ planActionText(row) }}</template>

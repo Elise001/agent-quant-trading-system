@@ -76,7 +76,8 @@
 - `GET /api/wyckoff/signals`：查询结构信号生命周期。
 - `GET /api/wyckoff/signals/{id}`：返回信号证据、结果和 K 线序列。
 - `GET /api/wyckoff/history/coverage`：返回 20/60/120/200 日覆盖率。
-- `POST /api/wyckoff/history/backfill?limit=20&min_bars=120`：按本地、mootdx、BaoStock、TickFlow 顺序补历史日 K。
+- `POST /api/wyckoff/history/backfill?limit=20&min_bars=320`：按本地缓存、TickFlow、mootdx、BaoStock 的运行链路补历史日 K。
+- `GET /api/trading-session/plans`：读取跨日模拟交易计划、当前模拟仓位和计划事件。
 - `GET /api/data-sources/health`：返回数据源聚合额度、已使用量、分钟吞吐及各 Token 槽位状态，不返回密钥或密钥指纹。
 
 ## 规则与实验

@@ -126,7 +126,7 @@ class WyckoffHistoryBackfillService:
         aggregate["coverage"] = self.coverage(trade_date=trade_date, recommended_bars=min_bars)
         return aggregate
 
-    def coverage(self, *, trade_date: date, recommended_bars: int = 120) -> dict[str, Any]:
+    def coverage(self, *, trade_date: date, recommended_bars: int = RECOMMENDED_HISTORY_BARS) -> dict[str, Any]:
         rows = self.db.execute(
             select(MarketDailyQuoteRecord.symbol, func.count(MarketDailyQuoteRecord.id))
             .where(MarketDailyQuoteRecord.trade_date <= trade_date)
@@ -148,13 +148,13 @@ class WyckoffHistoryBackfillService:
             "symbols_with_quotes": len(counts),
             "at_least_20": sum(value >= 20 for value in counts),
             "at_least_60": sum(value >= 60 for value in counts),
-            "at_least_120": sum(value >= recommended_bars for value in counts),
+            "at_least_target": sum(value >= recommended_bars for value in counts),
             "at_least_200": sum(value >= 200 for value in counts),
-            "recommended_coverage": round(sum(value >= recommended_bars for value in counts) / universe_count, 4)
+            "target_coverage": round(sum(value >= recommended_bars for value in counts) / universe_count, 4)
             if universe_count
             else 0.0,
-            "missing_recommended": max(universe_count - sum(value >= recommended_bars for value in counts), 0),
-            "recommended_bars": recommended_bars,
+            "missing_target": max(universe_count - sum(value >= recommended_bars for value in counts), 0),
+            "target_bars": recommended_bars,
         }
 
     def _persist_bars(self, universe: SymbolUniverseRecord, bars: list[Any]) -> int:

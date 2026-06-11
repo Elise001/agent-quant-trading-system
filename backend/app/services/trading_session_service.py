@@ -30,6 +30,7 @@ from app.services.learning_loop_service import LearningLoopService
 from app.services.scanner.scan_executor import DailyLeaderScanExecutor
 from app.services.scanner.scan_job_service import ScanJobService
 from app.services.sector_fund_flow_service import SectorFundFlowService
+from app.services.simulation_oms_service import SimulationOmsService
 from app.services.wyckoff_funnel_service import WyckoffFunnelService
 
 SESSION_PHASE_ORDER = [
@@ -89,6 +90,7 @@ class TradingSessionService:
         self.sector_fund_flow_aliases = load_sector_fund_flow_aliases()
         self.wyckoff_funnel_service = WyckoffFunnelService(db)
         self.candidate_lifecycle_service = CandidateLifecycleService(db)
+        self.simulation_oms_service = SimulationOmsService(db)
 
     def run_phase(self, phase: str, trade_date: date | None = None) -> dict[str, Any]:
         normalized_phase = phase.upper()
@@ -129,6 +131,21 @@ class TradingSessionService:
                 snapshot,
                 self._run_output(normalized_phase, target_date, snapshot),
             )
+            if normalized_phase in REALTIME_PHASES:
+                recommendations = [
+                    row for row in (output.get("actual_recommendations") or []) if isinstance(row, dict)
+                ]
+                output["trade_plans"] = self.simulation_oms_service.sync_recommendations(
+                    trade_date=target_date,
+                    phase=normalized_phase,
+                    source_run_id=run_id,
+                    rows=recommendations,
+                )
+            elif normalized_phase == "POST_MARKET":
+                output["trade_plans"] = self.simulation_oms_service.mark_to_market(
+                    trade_date=target_date,
+                    phase=normalized_phase,
+                )
             lifecycle_rows = output.get("actual_recommendations") or output.get("hot_stocks") or []
             lifecycle_count = self.candidate_lifecycle_service.record_phase(
                 trade_date=target_date,

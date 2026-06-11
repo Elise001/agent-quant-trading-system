@@ -19,7 +19,8 @@ from app.services.simple_backtest_service import (
 )
 
 MIN_HISTORY_BARS = 20
-RECOMMENDED_HISTORY_BARS = 120
+PARTIAL_HISTORY_BARS = 120
+RECOMMENDED_HISTORY_BARS = 320
 MAX_HISTORY_BARS = 320
 
 
@@ -160,7 +161,7 @@ class DailyFeatureWindowService:
             "READY"
             if sample_count >= RECOMMENDED_HISTORY_BARS
             else "PARTIAL"
-            if sample_count >= MIN_HISTORY_BARS
+            if sample_count >= PARTIAL_HISTORY_BARS
             else "INSUFFICIENT_HISTORY"
         )
         if sample_count == 0:

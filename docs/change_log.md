@@ -1,5 +1,32 @@
 # 变更记录
 
+## 2026-06-11 结构机会数据链路文档
+
+- 新增 `docs/structure_opportunity_data_flow.md`，记录结构交易台“结构机会”个股从前端展示、后端读取、信号写入、盘前扫描触发到外部数据源边界的完整链路。
+- 明确 `LEADER_SCAN` 不是独立前端按钮入口，而是交易阶段 `PRE_MARKET` 同步触发 `DailyLeaderScanExecutor` 后写入的盘前结构候选。
+- 验证：文档 UTF-8 读取正常；结构信号写入口与 `beat_schedule` 残留引用搜索结果符合文档结论。
+
+## 2026-06-11 删除空 Celery Beat 配置
+
+- 删除未被导入且内容为空的 `backend/app/tasks/beat_schedule.py`；当前项目不启动 Celery Beat，盘前结构扫描由交易阶段 `PRE_MARKET` 运行时同步创建并执行。
+- 明确结构机会个股写入来源：批量分析工作台写入 `WORKBENCH`，交易阶段写入 `TRADING_SESSION`；其中盘前阶段会触发 `DailyLeaderScanExecutor` 并写入 `LEADER_SCAN`。
+- 验证：全局搜索确认无 `beat_schedule.py` 导入；专项回归 `test_closed_loop_services.py -k "PRE_MARKET or scan"` 与 `test_scan_executor.py` 通过。
+
+## 2026-06-11 320 日数据与模拟交易闭环
+
+- 新增 `docs/oms_320d_implementation_plan.md`，定义 320 日历史目标、模拟交易状态机、T+1、滑点、止盈止损和验收规则。
+- 历史正式目标从 120 日提升为 320 日；少于 120 日标记数据不足，120-319 日标记部分覆盖，达到 320 日才允许长期结构就绪。
+- 历史覆盖接口删除旧 `at_least_120 / missing_recommended / recommended_bars` 字段，统一使用 `at_least_target / missing_target / target_bars / target_coverage`。
+- 新增 `trade_plans`、`trade_plan_events`、`simulation_positions`、`simulated_fills` 四张表和 Alembic `8f1a3c5d7e90`，实现跨日计划、模拟成交、T+1 可卖数量、止损退出和止盈减仓。
+- 交易阶段接入模拟 OMS，阶段结果返回计划状态和模拟仓位；前端增加等待触发、模拟持仓、已减仓、已退出以及可用数量展示。
+- 修复 mootdx 返回 `datetime` 同时作为索引和列时日线转换失败的问题，并增加真实结构回归测试。
+- 结构信号接口批量补齐股票名称，结构机会列表和详情统一显示“股票名称 + 股票编码”。
+- 专业研究与策略审计新增确定性研究结论：有效样本、成熟分组、加权胜率、静态/动态候选重合度、启用建议、候选差异明细和信号注册表；前端改为紧凑三页签研究室。
+- 实际调用外部历史链路补齐 5 只股票，全部达到 320 日；`market_daily_quotes` 从 10,302 行增至 11,902 行，新增 1,600 行，320 日覆盖从 3 只增至 8 只。
+- 按要求清空交易阶段历史数据：删除 3 条阶段运行、3 条阶段任务、60 条候选生命周期；交易阶段运行、任务、候选、推荐、计划、事件、持仓和成交记录均核验为 0。
+- 运行库 Alembic 与 head 均为 `8f1a3c5d7e90`，schema 检查返回 `SCHEMA_CHECK_OK`。
+- 验证：后端全量回归 `269 passed`；前端 `vue-tsc && vite build` 通过；未执行截图验证。
+
 ## 2026-06-11 三条核心线路与结构选股调整
 
 - 新增 `docs/system_adjustment_plan.md`，汇总批量分析、荐股、结构选股、盘后复盘和 120 日历史数据底座的现状、目标、实施阶段与验收标准。

@@ -477,6 +477,8 @@ class MootdxBacktestHistoryProvider:
         date_column = "datetime" if "datetime" in dated.columns else None
         if date_column is None:
             return []
+        if dated.index.name == date_column:
+            dated = dated.reset_index(drop=True)
         dated[date_column] = pd.to_datetime(dated[date_column])
         if request.timeframe == "1min":
             if request.start_datetime is None or request.end_datetime is None:

@@ -41,8 +41,12 @@ from app.db.models import (
     SectorFundFlowRecord,
     SectorThemeMappingRecord,
     SimulationSignalRecord,
+    SimulationFillRecord,
+    SimulationPositionRecord,
     SymbolUniverseRecord,
     TaskRunRecord,
+    TradePlanEventRecord,
+    TradePlanRecord,
     TradingSessionRunRecord,
     WyckoffFunnelRunRecord,
     WyckoffSignalEventRecord,
@@ -129,6 +133,10 @@ def _db_session():
             WyckoffSignalHealthDailyRecord.__table__,
             WyckoffSignalPolicyShadowRunRecord.__table__,
             CandidateLifecycleRecord.__table__,
+            TradePlanRecord.__table__,
+            TradePlanEventRecord.__table__,
+            SimulationPositionRecord.__table__,
+            SimulationFillRecord.__table__,
         ],
     )
     return sessionmaker(bind=engine)()
