@@ -1,5 +1,5 @@
 version: "2026-06-04-initial"
-description: "UTF-8 local seed for initial industry-board and theme maintenance. Tushare industry fills industry_board; this file only supplies stable theme overrides/defaults."
+description: "UTF-8 local seed for initial industry-board and theme maintenance. Runtime symbol sync uses BaoStock; this file supplies stable local overrides/defaults."
 industry_theme_defaults:
   银行: 金融
   证券: 金融

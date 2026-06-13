@@ -1,0 +1,166 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+
+import pandas as pd
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.db.models import DailyBarRecord, SectorStateRecord
+from app.services.core_market_data_service import CoreMarketDataService
+from app.services.market_state_service import MarketStateService
+from app.services.strategy_config import load_strategy_document
+from app.services.strategy_engine import StrategyContext
+
+
+@dataclass(frozen=True)
+class AnalysisContextBundle:
+    signal_date: date
+    frame: pd.DataFrame
+    strategy_context: StrategyContext
+
+
+class AnalysisContextService:
+    """Build point-in-time strategy inputs shared by every decision path."""
+
+    def __init__(self, db: Session):
+        self.db = db
+        self.data = CoreMarketDataService(db)
+        self.market = MarketStateService(db)
+        self.profile = load_strategy_document().active
+        self._cross_section_cache: dict[date, dict[str, dict[str, float]]] = {}
+        self._regime_cache: dict[date, str] = {}
+        self._sector_cache: dict[tuple[date, str], SectorStateRecord | None] = {}
+
+    def latest_signal_date(self, requested_date: date) -> date | None:
+        return self.db.scalar(
+            select(func.max(DailyBarRecord.trade_date)).where(
+                DailyBarRecord.trade_date <= requested_date,
+                DailyBarRecord.quality_status == "VALID",
+            )
+        )
+
+    def build(self, symbol: str, sector: str | None, signal_date: date) -> AnalysisContextBundle:
+        frame = self.data.frame(symbol, self.profile.data.target_bars, trade_date=signal_date)
+        context = self.strategy_context(symbol, sector, signal_date)
+        return AnalysisContextBundle(signal_date=signal_date, frame=frame, strategy_context=context)
+
+    def strategy_context(self, symbol: str, sector: str | None, signal_date: date) -> StrategyContext:
+        regime = self._regime_cache.get(signal_date)
+        if regime is None:
+            regime = self.market.calculate(signal_date).regime
+            self._regime_cache[signal_date] = regime
+        cross_section = self.cross_section(signal_date).get(symbol)
+        fallbacks: list[str] = []
+        if cross_section is None:
+            if self.profile.relative_strength.missing_policy == "BLOCK":
+                rps_fast = rps_slow = 0.0
+                fallbacks.append("横截面相对强度缺失，策略条件按不满足处理")
+            else:
+                rps_fast = rps_slow = self.profile.relative_strength.neutral_percentile
+                fallbacks.append("横截面相对强度缺失，使用配置中的中性分位并降低置信度")
+        else:
+            rps_fast = cross_section["rps_fast"]
+            rps_slow = cross_section["rps_slow"]
+
+        sector_row = None
+        if sector:
+            cache_key = (signal_date, sector)
+            if cache_key not in self._sector_cache:
+                self._sector_cache[cache_key] = self.db.scalar(
+                    select(SectorStateRecord).where(
+                        SectorStateRecord.trade_date == signal_date,
+                        SectorStateRecord.sector == sector,
+                    )
+                )
+            sector_row = self._sector_cache[cache_key]
+        if sector_row is None:
+            allow_neutral = self.profile.market.allow_sector_neutral_fallback
+            sector_strength = self.profile.market.default_sector_strength if allow_neutral else 0.0
+            sector_state = "SECTOR_DATA_INSUFFICIENT"
+            fallbacks.append(
+                "对应日期板块状态不可用，使用配置中的中性降级且不得作为积极证据"
+                if allow_neutral
+                else "对应日期板块状态不可用，板块强度贡献按零处理，策略条件按不满足处理"
+            )
+        else:
+            sector_strength = float(sector_row.strength)
+            sector_state = sector_row.state
+            if sector_row.state == "SECTOR_DATA_INSUFFICIENT":
+                fallbacks.append("对应日期板块样本覆盖不足，板块强度不得作为积极证据")
+
+        return StrategyContext(
+            regime=regime,
+            sector_strength=sector_strength,
+            sector_state=sector_state,
+            rps_fast=rps_fast,
+            rps_slow=rps_slow,
+            fallback_reasons=tuple(fallbacks),
+        )
+
+    def cross_section(self, signal_date: date) -> dict[str, dict[str, float]]:
+        if signal_date in self._cross_section_cache:
+            return self._cross_section_cache[signal_date]
+        relative = self.profile.relative_strength
+        maximum_window = max(relative.fast_window, relative.slow_window)
+        dates = list(
+            self.db.scalars(
+                select(DailyBarRecord.trade_date)
+                .where(
+                    DailyBarRecord.trade_date <= signal_date,
+                    DailyBarRecord.quality_status == "VALID",
+                )
+                .distinct()
+                .order_by(DailyBarRecord.trade_date.desc())
+                .limit(maximum_window + 1)
+            ).all()
+        )
+        if len(dates) <= maximum_window:
+            self._cross_section_cache[signal_date] = {}
+            return {}
+        earliest = dates[maximum_window]
+        rows = self.db.execute(
+            select(
+                DailyBarRecord.symbol,
+                DailyBarRecord.trade_date,
+                func.coalesce(DailyBarRecord.qfq_close, DailyBarRecord.close),
+            )
+            .where(
+                DailyBarRecord.trade_date >= earliest,
+                DailyBarRecord.trade_date <= signal_date,
+                DailyBarRecord.quality_status == "VALID",
+            )
+            .order_by(DailyBarRecord.symbol, DailyBarRecord.trade_date)
+        ).all()
+        frame = pd.DataFrame(rows, columns=["symbol", "trade_date", "close"])
+        if frame.empty:
+            self._cross_section_cache[signal_date] = {}
+            return {}
+        returns: list[dict[str, float | str]] = []
+        for symbol, group in frame.groupby("symbol", sort=False):
+            group = group.sort_values("trade_date").drop_duplicates("trade_date", keep="last")
+            if len(group) <= maximum_window:
+                continue
+            closes = pd.to_numeric(group["close"], errors="coerce").dropna()
+            if len(closes) <= maximum_window or closes.iloc[-1] <= 0:
+                continue
+            returns.append(
+                {
+                    "symbol": symbol,
+                    "fast_return": float(closes.iloc[-1] / closes.iloc[-1 - relative.fast_window] - 1),
+                    "slow_return": float(closes.iloc[-1] / closes.iloc[-1 - relative.slow_window] - 1),
+                }
+            )
+        ranked = pd.DataFrame(returns)
+        if ranked.empty:
+            self._cross_section_cache[signal_date] = {}
+            return {}
+        ranked["rps_fast"] = ranked["fast_return"].rank(method="average", pct=True) * 100
+        ranked["rps_slow"] = ranked["slow_return"].rank(method="average", pct=True) * 100
+        result = {
+            str(row.symbol): {"rps_fast": float(row.rps_fast), "rps_slow": float(row.rps_slow)}
+            for row in ranked.itertuples()
+        }
+        self._cross_section_cache[signal_date] = result
+        return result

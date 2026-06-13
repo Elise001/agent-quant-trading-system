@@ -19,6 +19,25 @@ class MootdxDataFetchError(AppError):
 class MootdxDailyFetcher(MarketDataFetcher):
     source_name = "MOOTDX"
 
+    def fetch_history(self, symbol: str, *, count: int = 320) -> list[dict[str, Any]]:
+        disable_process_proxy_settings()
+        try:
+            from mootdx.quotes import Quotes
+        except ImportError as exc:
+            raise MootdxDataFetchError("mootdx dependency is not installed") from exc
+        client = Quotes.factory(market="std")
+        frame = client.bars(symbol=symbol, market=self._market(symbol, AssetType.A_SHARE), category=4, count=count)
+        if frame is None or frame.empty:
+            raise MootdxDataFetchError(f"mootdx returned no daily data: {symbol}")
+        rows = []
+        for _, row in frame.tail(count).iterrows():
+            raw = {str(key): self._json_safe(value) for key, value in row.to_dict().items()}
+            normalized = self._normalize_row(raw, symbol=symbol, asset_type=AssetType.A_SHARE)
+            if normalized.get("volume") is not None:
+                normalized["volume"] *= 100
+            rows.append(normalized)
+        return rows
+
     def fetch_daily(
         self,
         symbol: str,

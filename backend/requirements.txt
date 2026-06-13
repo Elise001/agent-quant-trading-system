@@ -5,11 +5,8 @@ pydantic-settings
 sqlalchemy
 psycopg2-binary
 alembic
-redis>=5,<6
-celery
 pandas
 numpy
-akshare
 baostock
 mootdx
 tickflow
@@ -17,9 +14,7 @@ loguru
 python-dotenv
 pyyaml
 httpx
-requests
-tenacity
-tushare
+pypdf
 pytest
 pytest-asyncio
 black

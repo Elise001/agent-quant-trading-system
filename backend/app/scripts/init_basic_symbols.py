@@ -7,7 +7,7 @@ from app.services.universe.basic_symbol_initializer import BasicSymbolInitialize
 def main() -> None:
     db = SessionLocal()
     try:
-        result = BasicSymbolInitializer(db).rebuild_from_tushare()
+        result = BasicSymbolInitializer(db).sync_from_baostock()
     finally:
         db.close()
     print(

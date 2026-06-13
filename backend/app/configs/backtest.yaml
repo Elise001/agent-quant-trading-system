@@ -1,0 +1,38 @@
+version: "2026.07"
+execution:
+  entry_timing: "NEXT_TRADING_DAY_OPEN"
+  minimum_holding_days: 1
+  enforce_t_plus_one: true
+  reject_limit_up_entry: true
+  reject_suspended_entry: true
+  main_board_limit_rate: 0.10
+  limit_detection_tolerance: 0.002
+  assumed_trade_notional: 100000.0
+costs:
+  commission_rate: 0.00025
+  minimum_commission: 5.0
+  sell_stamp_duty_rate: 0.0005
+  transfer_fee_rate: 0.00001
+  slippage_rate: 0.001
+validation:
+  minimum_out_of_sample_months: 36
+  target_annual_return_min: 0.12
+  target_annual_return_max: 0.20
+  maximum_drawdown_limit: 0.15
+  minimum_sharpe: 1.0
+  minimum_calmar: 0.8
+  top_profit_exclusion_count: 5
+  minimum_positive_year_ratio: 0.6
+data_gate:
+  research_start_date: "2016-01-01"
+  minimum_calendar_completeness: 0.98
+  minimum_history_bars: 1200
+  require_point_in_time_universe: true
+  require_adjustment_factor: true
+  require_trade_status: true
+ml_gate:
+  minimum_labeled_samples: 2000
+  minimum_positive_samples: 300
+  minimum_signal_months: 36
+  maximum_single_symbol_share: 0.02
+  minimum_walk_forward_folds: 6

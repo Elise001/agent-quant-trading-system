@@ -1,0 +1,119 @@
+# 系统设计
+
+本文是当前系统唯一的技术设计入口。阶段性方案、旧架构和已删除能力以 Git 历史为准。
+
+## 产品定位
+
+系统面向沪深主板普通 A 股，提供本地选股、证据审计、持仓管理和研究验证。系统不连接券商、不自动下单；用户确认真实成交后才创建持仓。
+
+正式推荐只有一条入口：今日计划。深度分析、市场研究、新闻事件、复盘和策略研究只提供诊断或证据，不得绕过本地策略与硬风险规则生成推荐。
+
+## 运行架构
+
+```mermaid
+flowchart LR
+  A["BaoStock 日线主源"] --> D["daily_bars"]
+  B["MOOTDX / TickFlow 补缺"] --> D
+  D --> E["市场与板块时点状态"]
+  D --> F["确定性策略引擎"]
+  G["公告与新闻证据"] --> H["官方风险与有限排序调整"]
+  E --> I["今日计划"]
+  F --> I
+  H --> I
+  I --> J["用户确认成交"]
+  J --> K["持仓与 T+1 风控"]
+  I --> L["成熟结果与策略研究"]
+```
+
+后端为 FastAPI + SQLAlchemy + PostgreSQL，前端为 Vue 3 + TypeScript + Element Plus。应用只暴露 `routes_core_trading.py` 与健康检查，不保留旧批量分析、Wyckoff 工作台、Celery 或兼容路由。
+
+## 核心模块
+
+| 模块 | 职责 |
+| --- | --- |
+| `DailyPlanService` | 幂等执行市场状态、策略扫描、事件约束、候选确认和持仓计划 |
+| `StrategyEngine` | 三类版本化确定性策略及入场、止损、止盈计算 |
+| `AnalysisContextService` | 统一生成信号日可见的行情、相对强度、板块与市场上下文 |
+| `CoreMarketDataService` | 日线读取、覆盖统计及 BaoStock/MOOTDX/TickFlow 批量补数 |
+| `DeepAnalysisService` | 本地诊断优先，Agent 只做证据检索、解释、审计和反证 |
+| `NewsEventService` | 公告正文、材料去重、事件聚合、官方硬风险和有限调整 |
+| `ReviewService` | 只写入已成熟的未来收益标签，防止未来数据泄漏 |
+| `StrategyResearchService` | 时点股票池历史回放、真实前向样本和发布门禁 |
+| `ResearchReadinessService` | 检查历史跨度、复权、昨收、交易状态、ST和上市/退市日期 |
+| `PortfolioService` | 真实成交确认、持仓事件和 T+1 可卖数量管理 |
+
+## 数据源
+
+| 场景 | 运行顺序与边界 |
+| --- | --- |
+| 长历史日线 | BaoStock 主源；MOOTDX、TickFlow 逐股补缺 |
+| 交易状态与历史 ST | BaoStock `tradestatus/isST` |
+| 当前证券名录 | BaoStock；退市历史只接受一次性离线导入 |
+| 候选实时确认 | TickFlow，六个令牌共享每分钟额度 |
+| 官方事实 | 巨潮资讯公告及 PDF 正文 |
+| 新闻发现与解释 | Bing 只发现原文；财联社/金十用于解释和预期 |
+| 研究线索 | 韭研公社等只生成待核验假设 |
+
+Tushare、MyData、AKShare 不在运行依赖或自动任务中。没有独立交易状态的数据可以补行情，但不能使研究门禁通过。
+
+## 数据表
+
+| 表组 | 表 |
+| --- | --- |
+| 标的与行情 | `symbol_universe`、`daily_bars`、`quote_snapshots` |
+| 市场上下文 | `market_regimes`、`sector_states` |
+| 策略与计划 | `strategy_versions`、`daily_plan_runs`、`trade_theses` |
+| 结果与研究 | `recommendation_outcomes`、`strategy_research_samples`、`model_versions` |
+| 持仓 | `positions`、`position_events` |
+| 深度分析 | `deep_analyses`、`deep_analysis_messages` |
+| 事件证据 | `news_materials`、`news_events`、`event_impacts`、`event_evidence` |
+| 数据源审计 | `market_data_source_health`、`data_source_token_states`、`data_source_usage_events` |
+
+数据库结构只通过 Alembic 迁移演进。迁移文件即使对应旧阶段也不得随意删除，否则既有运行库无法升级。
+
+## 策略与研究门禁
+
+- 生产候选必须是当前上市、策略适用市场、信号日 `TRADING` 且非 ST。
+- 历史回放按上市日和退市日还原时点股票池，不使用“今天仍上市”过滤历史。
+- 入场按次一交易日开盘，执行 T+1、停牌不可买、涨停不可买、滑点、佣金、印花税和过户费。
+- 复权、昨收、交易状态、历史 ST、上市/退市日期覆盖不足时，研究状态保持 `BLOCKED`。
+- 机器学习只允许用于候选排序和风险校准；没有稳定样本外增益时不接入生产。
+- 策略只有历史回放、真实前向样本和人工审核全部通过后才能发布。
+
+## API
+
+| 分组 | 接口 |
+| --- | --- |
+| 今日计划 | `POST /api/daily-plan/run`、`GET /api/daily-plan` |
+| 成交与持仓 | `POST /api/recommendations/{id}/confirm-buy`、`GET /api/positions`、`POST /api/positions/{id}/adjust` |
+| 深度分析 | `POST /api/deep-analysis/run`、`GET /api/deep-analyses`、`GET /api/deep-analysis/{id}`、`POST /api/deep-analysis/{id}/ask` |
+| 市场研究 | `GET /api/market-overview`、`GET /api/sectors`、`GET /api/market-search`、`GET /api/symbols/{symbol}` |
+| 新闻事件 | `POST /api/events/refresh`、`GET /api/events`、`GET /api/events/{id}` |
+| 复盘与研究 | `GET /api/reviews`、`GET /api/strategy-research`、`POST /api/strategy-research/backfill` |
+| 数据门禁 | `GET /api/data-coverage`、`POST /api/data-coverage/backfill`、`GET /api/research-readiness`、`GET /api/ml-readiness` |
+
+## 前端
+
+一级页面为今日计划、深度分析、市场研究、新闻事件、复盘、策略研究和系统设置。页面默认展示摘要，长证据放入抽屉或详情区域。
+
+系统设置中的“补齐研究数据”按钮每批处理 20 只、目标 3000 根，并展示成功、失败和写入数量；它不触发股票池同步，也不调用 Tushare。
+
+## 运行与验证
+
+```powershell
+# 根目录启动
+.\start_local_stack.bat
+
+# 后端
+cd backend
+.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m alembic check
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m ruff check app tests
+
+# 前端
+cd ..\frontend
+pnpm build
+```
+
+任何数据表修改必须同时验证迁移头、运行库 schema 和 ORM；任何策略修改必须运行回放与前向门禁，不能以目标年化替代真实验证。

@@ -3,6 +3,53 @@ setlocal
 
 set "ROOT=%~dp0"
 
+where node >nul 2>nul
+if errorlevel 1 (
+    echo Node.js was not found in PATH.
+    echo Install Node.js 22 or add the existing Node.js installation to PATH.
+    exit /b 1
+)
+
+where pnpm >nul 2>nul
+if not errorlevel 1 (
+    set "FRONTEND_RUN=pnpm dev --host 127.0.0.1"
+) else (
+    where corepack >nul 2>nul
+    if not errorlevel 1 (
+        set "FRONTEND_RUN=corepack pnpm dev --host 127.0.0.1"
+    ) else (
+        where npm >nul 2>nul
+        if errorlevel 1 (
+            echo pnpm, Corepack, and npm were not found in PATH.
+            echo Repair the Node.js installation before starting the frontend.
+            exit /b 1
+        )
+        set "FRONTEND_RUN=npm run dev -- --host 127.0.0.1"
+    )
+)
+
+if not exist "%ROOT%frontend\node_modules\.bin\vite.cmd" (
+    echo Frontend dependencies are missing. Installing from the lockfile...
+    pushd "%ROOT%frontend"
+    where pnpm >nul 2>nul
+    if not errorlevel 1 (
+        call pnpm install --frozen-lockfile
+    ) else (
+        where corepack >nul 2>nul
+        if not errorlevel 1 (
+            call corepack pnpm install --frozen-lockfile
+        ) else (
+            call npm install
+        )
+    )
+    if errorlevel 1 (
+        popd
+        echo Frontend dependency installation failed.
+        exit /b 1
+    )
+    popd
+)
+
 where py >nul 2>nul
 if errorlevel 1 (
     if exist "%LOCALAPPDATA%\Programs\Python\Python311\python.exe" (
@@ -19,14 +66,12 @@ if errorlevel 1 (
 echo Starting Agent Quant local stack...
 echo Backend: http://127.0.0.1:8000
 echo Frontend: http://127.0.0.1:5173
-echo Celery worker: app.tasks.celery_app.celery_app
 echo Python: %PYTHON_RUN%
+echo Frontend command: %FRONTEND_RUN%
 
 start "Agent Quant Backend" powershell -NoExit -ExecutionPolicy Bypass -Command "Set-Location -LiteralPath '%ROOT%backend'; if (Test-Path -LiteralPath '.\.venv\Scripts\Activate.ps1') { . '.\.venv\Scripts\Activate.ps1' }; & %PYTHON_RUN% -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000"
 
-start "Agent Quant Celery Worker" powershell -NoExit -ExecutionPolicy Bypass -Command "Set-Location -LiteralPath '%ROOT%backend'; if (Test-Path -LiteralPath '.\.venv\Scripts\Activate.ps1') { . '.\.venv\Scripts\Activate.ps1' }; & %PYTHON_RUN% -m celery -A app.tasks.celery_app.celery_app worker --loglevel=info --pool=solo"
+start "Agent Quant Frontend" powershell -NoExit -ExecutionPolicy Bypass -Command "Set-Location -LiteralPath '%ROOT%frontend'; %FRONTEND_RUN%"
 
-start "Agent Quant Frontend" powershell -NoExit -ExecutionPolicy Bypass -Command "Set-Location -LiteralPath '%ROOT%frontend'; pnpm dev --host 127.0.0.1"
-
-echo Started three windows. Keep this window open only if you want to read this message.
+echo Started backend and frontend windows.
 endlocal

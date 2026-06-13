@@ -1,0 +1,15 @@
+version: "2026.07.1"
+
+universe:
+  strategy_markets: ["主板"]
+
+history:
+  research_start_date: "2016-01-01"
+  primary_source: "BAOSTOCK"
+  fallback_sources: ["MOOTDX", "TICKFLOW"]
+  minimum_field_coverage: 0.99
+
+production:
+  allowed_listed_statuses: ["ACTIVE"]
+  required_trade_status: "TRADING"
+  exclude_st: true

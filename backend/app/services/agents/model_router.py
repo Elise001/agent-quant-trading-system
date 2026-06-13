@@ -7,60 +7,17 @@ from typing import Any
 import httpx
 import yaml
 from dotenv import load_dotenv
+from pydantic import BaseModel
 
-STRUCTURED_SCHEMAS: dict[str, dict[str, type | tuple[type, ...]]] = {
-    "AgentResultLite": {
-        "summary": str,
-        "score": (int, float),
-        "reasoning": list,
-        "evidence": dict,
-    },
-    "AiChatResponse": {
-        "answer": str,
-        "reasoning": list,
-        "evidence": dict,
-    },
-    "EventResearchReport": {
-        "events": list,
-        "quality_score": (int, float),
-        "reasoning": list,
-        "evidence": dict,
-    },
+from app.schemas.agent_research import FollowUpResponse, StockResearchReport
+
+STRUCTURED_SCHEMAS: dict[str, type[BaseModel]] = {
+    "StockResearchReport": StockResearchReport,
+    "FollowUpResponse": FollowUpResponse,
 }
 
 RESPONSE_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
-    "AgentResultLite": {
-        "type": "object",
-        "additionalProperties": True,
-        "required": ["summary", "score", "reasoning", "evidence"],
-        "properties": {
-            "summary": {"type": "string"},
-            "score": {"type": "number"},
-            "reasoning": {"type": "array", "items": {"type": "string"}},
-            "evidence": {"type": "object", "additionalProperties": True},
-        },
-    },
-    "AiChatResponse": {
-        "type": "object",
-        "additionalProperties": True,
-        "required": ["answer", "reasoning", "evidence"],
-        "properties": {
-            "answer": {"type": "string"},
-            "reasoning": {"type": "array", "items": {"type": "string"}},
-            "evidence": {"type": "object", "additionalProperties": True},
-        },
-    },
-    "EventResearchReport": {
-        "type": "object",
-        "additionalProperties": True,
-        "required": ["events", "quality_score", "reasoning", "evidence"],
-        "properties": {
-            "events": {"type": "array", "items": {"type": "object", "additionalProperties": True}},
-            "quality_score": {"type": "number"},
-            "reasoning": {"type": "array", "items": {"type": "string"}},
-            "evidence": {"type": "object", "additionalProperties": True},
-        },
-    },
+    name: model.model_json_schema() for name, model in STRUCTURED_SCHEMAS.items()
 }
 
 
@@ -177,7 +134,7 @@ class ModelRouter:
                     }
                 )
                 continue
-            for _ in range(max(config.max_retries, 1)):
+            for attempt in range(max(config.max_retries, 1)):
                 try:
                     if config.wire_api == "responses":
                         return await self._responses_completion(
@@ -197,7 +154,8 @@ class ModelRouter:
                             "error": str(exc),
                         }
                     )
-                    break
+                    if attempt + 1 >= max(config.max_retries, 1):
+                        break
         config = configs[-1]
         if last_error is None and last_disabled is not None:
             return {**last_disabled, "provider_errors": provider_errors}
@@ -265,11 +223,7 @@ class ModelRouter:
         parsed = json.loads(content)
         if not isinstance(parsed, dict):
             raise ValueError("structured model response must be a JSON object")
-        self._validate_schema(schema_name, parsed)
-        parsed.setdefault("provider", config.provider)
-        parsed.setdefault("model", config.model)
-        parsed.setdefault("schema_name", schema_name)
-        parsed.setdefault("prompt_version", config.prompt_version)
+        parsed = self._validate_schema(schema_name, parsed)
         return parsed
 
     async def _responses_completion(
@@ -324,11 +278,7 @@ class ModelRouter:
         parsed = json.loads(content)
         if not isinstance(parsed, dict):
             raise ValueError("structured model response must be a JSON object")
-        self._validate_schema(schema_name, parsed)
-        parsed.setdefault("provider", config.provider)
-        parsed.setdefault("model", config.model)
-        parsed.setdefault("schema_name", schema_name)
-        parsed.setdefault("prompt_version", config.prompt_version)
+        parsed = self._validate_schema(schema_name, parsed)
         return parsed
 
     def _responses_output_text(self, payload: dict[str, Any]) -> str:
@@ -344,24 +294,11 @@ class ModelRouter:
             raise ValueError("responses payload did not include output text")
         return "".join(chunks)
 
-    def _validate_schema(self, schema_name: str, payload: dict[str, Any]) -> None:
+    def _validate_schema(self, schema_name: str, payload: dict[str, Any]) -> dict[str, Any]:
         schema = STRUCTURED_SCHEMAS.get(schema_name)
-        if not schema:
-            return
-        errors = []
-        for field, expected_type in schema.items():
-            if field not in payload:
-                errors.append(f"{field}: missing")
-                continue
-            if not isinstance(payload[field], expected_type):
-                errors.append(f"{field}: expected {self._type_label(expected_type)}")
-        if errors:
-            raise ValueError(f"{schema_name} schema validation failed: {', '.join(errors)}")
-
-    def _type_label(self, expected_type: type | tuple[type, ...]) -> str:
-        if isinstance(expected_type, tuple):
-            return "|".join(item.__name__ for item in expected_type)
-        return expected_type.__name__
+        if schema is None:
+            raise ValueError(f"unknown structured schema: {schema_name}")
+        return schema.model_validate(payload).model_dump(mode="json")
 
     def _disabled_payload(
         self,
@@ -376,9 +313,7 @@ class ModelRouter:
             missing.append("api_key")
         if not config.model:
             missing.append("model")
-        error_message = (
-            f"MODEL_CALL_DISABLED: missing {', '.join(missing)}" if missing else "MODEL_CALL_DISABLED"
-        )
+        error_message = f"MODEL_CALL_DISABLED: missing {', '.join(missing)}" if missing else "MODEL_CALL_DISABLED"
         return {
             "provider": config.provider,
             "model": config.model,

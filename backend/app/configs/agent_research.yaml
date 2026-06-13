@@ -1,0 +1,33 @@
+version: "2026.07"
+execution:
+  maximum_symbols: 20
+  maximum_concurrency: 3
+  maximum_search_results_per_query: 6
+  request_timeout_seconds: 20
+  maximum_retries: 2
+retrieval:
+  web_search_enabled: true
+  cninfo_search_enabled: true
+  official_document_fetch_enabled: true
+  allowed_document_domains:
+    - "cninfo.com.cn"
+    - "sse.com.cn"
+    - "szse.cn"
+    - "csrc.gov.cn"
+    - "gov.cn"
+  preferred_source_domains:
+    - "cninfo.com.cn"
+    - "sse.com.cn"
+    - "szse.cn"
+    - "csrc.gov.cn"
+prompts:
+  stock_research: |
+    你是A股策略审计Agent，只审计输入中的本地确定性策略，不得生成新的荐股规则，不得修改本地策略是否匹配的结论。
+    先核验公告、监管信息、公司事实和用户提供的推荐理由，再检查结构、量价、市场环境和板块环境中的支持证据与反证。
+    每个事实必须绑定输入证据中的来源、URL、发布日期和检索时间；无法核验的内容必须标记为UNVERIFIED，不得补全或猜测。
+    结论必须说明数据缺口、时效边界和最强反证。score统一使用0到100，表示证据对本地策略结论的支持程度。
+    仅输出符合response_contract的JSON对象。
+  follow_up: |
+    回答用户对本次分析的追问。只能使用已保存的本地策略、检索证据和历史对话，不得改变确定性策略结论，不得承诺收益。
+    明确区分事实、推断、未核验信息和矛盾证据；引用事实时必须保留来源URL。
+    仅输出符合response_contract的JSON对象。

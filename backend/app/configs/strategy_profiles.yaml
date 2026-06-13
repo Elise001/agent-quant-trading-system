@@ -1,0 +1,122 @@
+version: "2026.07"
+active_profile: "a_share_main_v2"
+
+profiles:
+  a_share_main_v2:
+    data:
+      minimum_bars: 120
+      target_bars: 320
+      long_structure_bars: 320
+      baseline_bars: 30
+      chart_lookback_bars: 120
+      history_backfill_batch: 20
+    indicators:
+      trend_ma: 20
+      medium_ma: 50
+      long_ma: 200
+      trend_slope_days: 5
+      support_window: 20
+      structure_window: 60
+      pullback_window: 10
+      prior_low_window: 20
+      volume_window: 20
+      dry_volume_recent: 5
+      dry_volume_reference: 60
+      atr_window: 20
+      macd_fast: 12
+      macd_slow: 26
+      macd_signal: 9
+      macd_zero_axis_distance_pct: 0.015
+    relative_strength:
+      fast_window: 20
+      slow_window: 60
+      neutral_percentile: 50.0
+      missing_policy: "NEUTRAL_WITH_DISCLOSURE"
+    market:
+      blocked_regimes: ["DATA_INSUFFICIENT", "RISK_OFF", "CRASH"]
+      default_sector_strength: 0.5
+      allow_sector_neutral_fallback: false
+    selection:
+      maximum_recommendations: 3
+      thesis_valid_calendar_days: 8
+    signal_plan:
+      entry_low_multiplier: 0.985
+      entry_high_multiplier: 1.01
+      minimum_risk_pct: 0.03
+      take_profit_1_r_multiple: 1.8
+      take_profit_2_r_multiple: 3.0
+    chart:
+      spring_break_pct: 0.01
+      breakout_buffer_pct: 0.005
+      breakout_volume_ratio: 1.5
+      lps_min_days_after_breakout: 2
+      lps_max_days_after_breakout: 12
+      lps_support_tolerance: 0.03
+      lps_volume_ratio: 0.8
+      lps_price_tolerance: 0.06
+      support_quantile: 0.12
+      resistance_quantile: 0.88
+      accumulation_low_quantile: 0.25
+      accumulation_high_quantile: 0.55
+      maximum_markers: 12
+    strategies:
+      TREND_PULLBACK:
+        name: "趋势突破缩量回踩"
+        status: "ACTIVE"
+        match_mode: "ALL"
+        maximum_holding_days: 15
+        base_score: 58.0
+        sector_weight: 16.0
+        rps_fast_weight: 0.10
+        rps_slow_weight: 0.08
+        dry_volume_bonus: 8.0
+        macd_bonus: 6.0
+        minimum_rps_fast: 55.0
+        minimum_rps_slow: 55.0
+        higher_low_tolerance: 0.01
+        near_breakout_tolerance: 0.03
+        dry_volume_bonus_threshold: 0.8
+        overheat_change_pct: 6.0
+        stop_buffer_pct: 0.01
+      WYCKOFF_ACCUMULATION:
+        name: "威科夫吸筹结构"
+        status: "SHADOW"
+        match_mode: "ANY_PATH"
+        maximum_holding_days: 20
+        base_score: 52.0
+        sector_weight: 10.0
+        spring_bonus: 16.0
+        compression_bonus: 10.0
+        spring_support_tolerance: 0.01
+        compression_volume_ratio: 0.72
+        compression_price_position: 0.65
+        stop_buffer_pct: 0.02
+      BREAKOUT_IGNITION:
+        name: "突破后缩量确认"
+        status: "ACTIVE"
+        match_mode: "ALL"
+        maximum_holding_days: 10
+        base_score: 55.0
+        sector_weight: 18.0
+        rps_fast_weight: 0.12
+        rps_slow_weight: 0.08
+        volume_score_cap: 3.0
+        volume_score_weight: 5.0
+        minimum_rps_fast: 60.0
+        minimum_rps_slow: 55.0
+        breakout_buffer_pct: 0.005
+        breakout_volume_ratio: 1.5
+        confirmation_min_days: 2
+        confirmation_max_days: 5
+        confirmation_hold_tolerance: 0.03
+        confirmation_volume_contraction: 0.85
+        overheat_change_pct: 7.0
+        stop_buffer_pct: 0.02
+    research:
+      horizon_days: 20
+      target_samples_per_strategy: 120
+      anchor_count: 8
+      minimum_symbols: 60
+      minimum_anchors: 6
+      minimum_replay_samples: 100
+      minimum_forward_samples: 20

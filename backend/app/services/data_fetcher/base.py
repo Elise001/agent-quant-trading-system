@@ -32,6 +32,6 @@ class FetcherRouter:
         return self._default_daily_fetcher().fetch_daily(symbol, asset_type, trade_date)
 
     def _default_daily_fetcher(self) -> MarketDataFetcher:
-        from app.services.data_fetcher.tushare_daily import TushareDailyFetcher
+        from app.services.data_fetcher.baostock_daily import BaoStockDailyFetcher
 
-        return TushareDailyFetcher()
+        return BaoStockDailyFetcher()
