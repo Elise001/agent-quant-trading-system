@@ -16,6 +16,8 @@ export const getMlReadiness = async () => (await http.get('/api/ml-readiness')).
 export const getStrategies = async () => (await http.get('/api/strategy-versions')).data;
 export const backfillHistory = async (limit = 20, bars = 3000) =>
   (await http.post('/api/data-coverage/backfill', null, { params: { limit, bars } })).data;
+export const backfillRecentDaily = async (days = 3, limit = 500) =>
+  (await http.post('/api/data-coverage/backfill-recent', null, { params: { days, limit } })).data;
 export const getDataSourceQuota = async () => (await http.get('/api/data-sources/quota')).data;
 export const getMarketOverview = async () => (await http.get('/api/market-overview')).data;
 export const getSectors = async () => (await http.get('/api/sectors')).data;

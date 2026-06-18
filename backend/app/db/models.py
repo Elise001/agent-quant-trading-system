@@ -1,6 +1,6 @@
 from datetime import date, datetime
 
-from sqlalchemy import Boolean, Date, DateTime, Float, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, Float, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -112,7 +112,16 @@ class SectorStateRecord(Base, TimestampMixin):
 
 class StrategyVersionRecord(Base, TimestampMixin):
     __tablename__ = "strategy_versions"
-    __table_args__ = (UniqueConstraint("strategy_key", "version", name="uq_strategy_versions_key_version"),)
+    __table_args__ = (
+        UniqueConstraint("strategy_key", "version", name="uq_strategy_versions_key_version"),
+        Index(
+            "uq_strategy_versions_current_key",
+            "strategy_key",
+            unique=True,
+            postgresql_where=text("retired_at IS NULL"),
+            sqlite_where=text("retired_at IS NULL"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     strategy_key: Mapped[str] = mapped_column(String(64), index=True, nullable=False)

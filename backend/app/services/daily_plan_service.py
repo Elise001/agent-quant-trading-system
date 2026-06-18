@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -28,6 +29,9 @@ from app.services.strategy_engine import StrategyEngine, valid_until
 
 
 class DailyPlanService:
+    RECENT_DAILY_MIN_COVERAGE = 0.9
+    RECENT_DAILY_BATCH_LIMIT = 500
+
     def __init__(self, db: Session):
         self.db = db
         self.data = CoreMarketDataService(db)
@@ -52,13 +56,26 @@ class DailyPlanService:
             self.db.commit()
         steps = set(run.completed_steps_json or [])
         try:
+            if refresh_history and self._needs_recent_daily_backfill(run, steps):
+                recent_backfill = self._ensure_recent_daily(run, trade_date)
+                run.summary_json = {**run.summary_json, "recent_daily_backfill": recent_backfill}
+                if int(recent_backfill.get("inserted") or 0) > 0:
+                    self._invalidate_steps(
+                        run,
+                        steps,
+                        "OUTCOME_REVIEW",
+                        "MARKET_REGIME",
+                        "STRATEGY_SCAN",
+                        "POSITION_PLAN",
+                    )
+                self._complete(run, steps, "RECENT_DAILY_BACKFILL")
             if refresh_history and "HISTORY_BACKFILL" not in steps:
                 backfill = self.data.backfill(
                     limit=self.engine.profile.data.history_backfill_batch,
                     bars=self.engine.profile.data.target_bars,
                 )
                 run.summary_json = {**run.summary_json, "backfill": backfill}
-                if backfill.get("inserted", 0) > 0:
+                if backfill.get("inserted", 0) > 0 or backfill.get("improved", 0) > 0:
                     self._invalidate_steps(run, steps, "MARKET_REGIME", "STRATEGY_SCAN", "POSITION_PLAN")
                 self._complete(run, steps, "HISTORY_BACKFILL")
             if "OUTCOME_REVIEW" not in steps:
@@ -107,6 +124,119 @@ class DailyPlanService:
             raise
         return self.get(trade_date)
 
+    def ensure_recent_daily_on_startup(self, trade_date: date) -> dict:
+        run = self.db.scalar(select(DailyPlanRunRecord).where(DailyPlanRunRecord.trade_date == trade_date))
+        if run is None:
+            run = DailyPlanRunRecord(
+                run_id=new_run_id(),
+                trade_date=trade_date,
+                status="PENDING",
+                completed_steps_json=[],
+                summary_json={},
+                started_at=beijing_now(),
+            )
+            self.db.add(run)
+            self.db.commit()
+        result = self._json_safe(self.recent_daily_preflight(trade_date))
+        run.summary_json = {**(run.summary_json or {}), "recent_daily_backfill": result}
+        self.db.commit()
+        return result
+
+    def recent_daily_preflight(self, trade_date: date) -> dict:
+        target_date = self.contexts.latest_signal_date(trade_date)
+        dates = [target_date] if target_date else []
+        coverage = self.data.recent_daily_coverage(days=1, dates=dates)
+        if not target_date:
+            return {
+                "status": "NO_MARKET_DATE",
+                "message": "暂无可补齐的历史交易日",
+                "before": coverage,
+                "after": coverage,
+            }
+        weakest = min(coverage["dates"], key=lambda row: row["coverage"], default=None)
+        ready = bool(weakest and weakest["coverage"] >= self.RECENT_DAILY_MIN_COVERAGE)
+        return {
+            "status": "READY" if ready else "MISSING",
+            "message": (
+                f"{target_date.isoformat()} 收盘数据覆盖已达标"
+                if ready
+                else f"缺少 {target_date.isoformat()} 收盘数据，运行计划时将自动获取，请勿操作"
+            ),
+            "target_date": target_date.isoformat(),
+            "target_coverage": self.RECENT_DAILY_MIN_COVERAGE,
+            "before": coverage,
+            "after": coverage,
+        }
+
+    def _ensure_recent_daily(self, run: DailyPlanRunRecord, trade_date: date) -> dict:
+        target_date = self.contexts.latest_signal_date(trade_date)
+        dates = [target_date] if target_date else []
+        before = self.data.recent_daily_coverage(days=1, dates=dates)
+        if not target_date:
+            return {
+                "status": "NO_MARKET_DATE",
+                "message": "暂无可补齐的历史交易日",
+                "before": before,
+                "after": before,
+            }
+        weakest = min(before["dates"], key=lambda row: row["coverage"], default=None)
+        if weakest and weakest["coverage"] >= self.RECENT_DAILY_MIN_COVERAGE:
+            return {
+                "status": "READY",
+                "message": f"{target_date.isoformat()} 收盘数据覆盖已达标",
+                "before": before,
+                "after": before,
+            }
+
+        def update_progress(snapshot: dict) -> None:
+            run.summary_json = {
+                **(run.summary_json or {}),
+                "recent_daily_backfill": {
+                    **self._json_safe(snapshot),
+                    "status": "RUNNING",
+                    "message": f"正在获取 {target_date.isoformat()} 收盘数据，请勿操作",
+                    "target_date": target_date.isoformat(),
+                    "target_coverage": self.RECENT_DAILY_MIN_COVERAGE,
+                },
+            }
+            self.db.commit()
+
+        result = self.data.backfill_recent_daily(
+            days=1,
+            limit=self.RECENT_DAILY_BATCH_LIMIT,
+            dates=dates,
+            progress_callback=update_progress,
+        )
+        after_date = (result.get("after") or {}).get("dates", [{}])[-1]
+        coverage = float(after_date.get("coverage") or 0)
+        return {
+            **self._json_safe(result),
+            "status": "READY" if coverage >= self.RECENT_DAILY_MIN_COVERAGE else "PARTIAL",
+            "message": (
+                f"{target_date.isoformat()} 收盘数据覆盖已达标"
+                if coverage >= self.RECENT_DAILY_MIN_COVERAGE
+                else f"{target_date.isoformat()} 收盘数据仍未达标，可继续重新运行计划自动补齐"
+            ),
+            "target_date": target_date.isoformat(),
+            "target_coverage": self.RECENT_DAILY_MIN_COVERAGE,
+        }
+
+    @staticmethod
+    def _needs_recent_daily_backfill(run: DailyPlanRunRecord, steps: set[str]) -> bool:
+        if "RECENT_DAILY_BACKFILL" not in steps:
+            return True
+        recent_status = ((run.summary_json or {}).get("recent_daily_backfill") or {}).get("status")
+        return recent_status in {"MISSING", "PARTIAL", "RUNNING", "FAILED"}
+
+    def _json_safe(self, value: Any) -> Any:
+        if isinstance(value, (date, datetime)):
+            return value.isoformat()
+        if isinstance(value, dict):
+            return {key: self._json_safe(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self._json_safe(item) for item in value]
+        return value
+
     def get(self, trade_date: date | None = None) -> dict:
         query = select(DailyPlanRunRecord).order_by(DailyPlanRunRecord.trade_date.desc())
         if trade_date:
@@ -143,31 +273,41 @@ class DailyPlanService:
 
     def seed_strategies(self) -> None:
         for key, rule in self.engine.profile.strategies.items():
-            if (
-                self.db.scalar(
-                    select(StrategyVersionRecord).where(
-                        StrategyVersionRecord.strategy_key == key, StrategyVersionRecord.version == self.engine.VERSION
-                    )
-                )
-                is None
-            ):
+            versions = self.db.scalars(
+                select(StrategyVersionRecord).where(StrategyVersionRecord.strategy_key == key)
+            ).all()
+            current = next((item for item in versions if item.version == self.engine.VERSION), None)
+            for item in versions:
+                if item.version != self.engine.VERSION and item.retired_at is None:
+                    item.status = "RETIRED"
+                    item.retired_at = beijing_now()
+            if current is None and versions:
+                self.db.flush()
+
+            parameters = {
+                **rule.model_dump(mode="json"),
+                "profile": self.engine.profile_name,
+                "config_hash": self.engine.config_hash,
+                "minimum_bars": self.engine.minimum_bars,
+            }
+            if current is None:
                 self.db.add(
                     StrategyVersionRecord(
                         strategy_key=key,
                         version=self.engine.VERSION,
                         name=rule.name,
                         status=rule.status,
-                        parameters_json={
-                            **rule.model_dump(mode="json"),
-                            "profile": self.engine.profile_name,
-                            "config_hash": self.engine.config_hash,
-                            "minimum_bars": self.engine.minimum_bars,
-                        },
+                        parameters_json=parameters,
                         backtest_json={"status": "REQUIRES_WALK_FORWARD"},
                         source_note="参考本地WyckoffTradingAgent行为进行独立重写",
                         effective_from=date.today(),
                     )
                 )
+            else:
+                current.name = rule.name
+                current.status = rule.status
+                current.parameters_json = parameters
+                current.retired_at = None
         self.db.commit()
 
     def _scan(self, run: DailyPlanRunRecord, signal_date: date) -> None:

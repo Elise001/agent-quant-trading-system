@@ -13,6 +13,7 @@ def main() -> None:
     print(
         "basic symbol initialization complete: "
         f"total={result.total}, upserted={result.upserted}, "
+        f"delisted={result.delisted}, "
         f"missing_industry_board={result.missing_industry_board}, "
         f"missing_theme={result.missing_theme}, seed_version={result.seed_version or '-'}"
     )

@@ -23,6 +23,7 @@ from app.services.daily_plan_service import DailyPlanService
 from app.services.deep_analysis_service import DeepAnalysisService
 from app.services.news_event_service import NewsEventService
 from app.services.portfolio_service import PortfolioService
+from app.services.recent_daily_backfill_worker import RecentDailyBackfillWorker
 from app.services.research_readiness_service import ResearchReadinessService
 from app.services.research_workspace_service import ResearchWorkspaceService
 from app.services.strategy_config import load_strategy_document
@@ -36,7 +37,12 @@ BACKTEST_CONFIG = load_backtest_config()
 
 @router.post("/daily-plan/run")
 def run_daily_plan(payload: DailyPlanRunRequest, db: Session = Depends(get_db)):
-    return DailyPlanService(db).run(payload.trade_date or beijing_today(), refresh_history=payload.refresh_history)
+    trade_date = payload.trade_date or beijing_today()
+    result = DailyPlanService(db).run(trade_date, refresh_history=payload.refresh_history)
+    recent_status = (((result.get("summary") or {}).get("recent_daily_backfill") or {}).get("status"))
+    if recent_status in {"MISSING", "PARTIAL", "RUNNING", "FAILED"}:
+        RecentDailyBackfillWorker.ensure_started(trade_date)
+    return result
 
 
 @router.get("/daily-plan")
@@ -177,6 +183,7 @@ def events(
     risk_level: str | None = Query(default=None),
     content_role: str | None = Query(default=None),
     verification_status: str | None = Query(default=None),
+    hard_risk_only: bool = Query(default=False),
     db: Session = Depends(get_db),
 ):
     return NewsEventService(db).list(
@@ -185,6 +192,7 @@ def events(
         risk_level=risk_level,
         content_role=content_role,
         verification_status=verification_status,
+        hard_risk_only=hard_risk_only,
     )
 
 
@@ -275,6 +283,8 @@ def strategy_versions(db: Session = Depends(get_db)):
             "backtest": row.backtest_json,
             "source_note": row.source_note,
             "effective_from": row.effective_from,
+            "retired_at": row.retired_at,
+            "is_current": row.retired_at is None,
         }
         for row in rows
     ]
@@ -284,6 +294,7 @@ def strategy_versions(db: Session = Depends(get_db)):
 def data_coverage(db: Session = Depends(get_db)):
     return {
         **CoreMarketDataService(db).coverage(),
+        "recent_daily": CoreMarketDataService(db).recent_daily_coverage(days=3),
         "research_readiness": ResearchReadinessService(db).report(),
     }
 
@@ -299,6 +310,15 @@ def backfill(
     db: Session = Depends(get_db),
 ):
     return CoreMarketDataService(db).backfill(limit=limit, bars=bars)
+
+
+@router.post("/data-coverage/backfill-recent")
+def backfill_recent_daily(
+    days: int = Query(default=3, ge=1, le=10),
+    limit: int = Query(default=500, ge=1, le=1000),
+    db: Session = Depends(get_db),
+):
+    return CoreMarketDataService(db).backfill_recent_daily(days=days, limit=limit)
 
 
 @router.get("/research-readiness")

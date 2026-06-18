@@ -73,6 +73,7 @@ Tushare、MyData、AKShare 不在运行依赖或自动任务中。没有独立�
 
 ## 策略与研究门禁
 
+- 每个策略只能有一个未退役版本；版本升级自动将旧版本标记为 `RETIRED`，历史回放和真实前向样本继续绑定原版本。
 - 生产候选必须是当前上市、策略适用市场、信号日 `TRADING` 且非 ST。
 - 历史回放按上市日和退市日还原时点股票池，不使用“今天仍上市”过滤历史。
 - 入场按次一交易日开盘，执行 T+1、停牌不可买、涨停不可买、滑点、佣金、印花税和过户费。
@@ -103,6 +104,9 @@ Tushare、MyData、AKShare 不在运行依赖或自动任务中。没有独立�
 ```powershell
 # 根目录启动
 .\start_local_stack.bat
+
+# 挂机补齐研究数据；Ctrl+C 安全停止
+.\backfill_research_data.bat
 
 # 后端
 cd backend

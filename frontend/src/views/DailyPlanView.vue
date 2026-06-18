@@ -19,6 +19,8 @@ const inactiveRecommendations = computed(() => plan.value.inactive_recommendatio
 const positions = computed(() => plan.value.positions || []);
 const scan = computed(() => plan.value.summary?.scan || {});
 const executionReport = computed(() => plan.value.summary?.execution_report || []);
+const recentBackfill = computed(() => plan.value.summary?.recent_daily_backfill || {});
+const showRecentBackfill = computed(() => ['MISSING', 'RUNNING', 'PARTIAL'].includes(recentBackfill.value.status));
 const marketRegime = computed(() => plan.value.summary?.market_regime?.regime);
 const generatedCount = computed(() => scan.value.selected ?? recommendations.value.length + inactiveRecommendations.value.length);
 const scannedCount = computed(() => scan.value.eligible ?? plan.value.summary?.coverage?.gte_120 ?? plan.value.coverage?.gte_120 ?? 0);
@@ -30,14 +32,14 @@ const decision = computed(() => {
   if (plan.value.status === 'NOT_RUN' || !plan.value.status) {
     return { tone: 'idle', eyebrow: '等待运行', title: '运行计划，生成今日决策', detail: '系统尚未完成今天的行情与策略扫描。' };
   }
-  if (eventSummary.value.hard_risks) {
-    return { tone: 'risk', eyebrow: '风险优先', title: `先核验 ${eventSummary.value.hard_risks} 条硬风险`, detail: '官方风险证据优先于候选与持仓动作。' };
-  }
   if (recommendations.value.length) {
     return { tone: 'active', eyebrow: '今日可执行', title: `${recommendations.value.length} 只候选等待处理`, detail: '先核验证据与触发条件，再确认实际成交。' };
   }
   if (scan.value.blocked) {
     return { tone: 'blocked', eyebrow: '市场总闸', title: '今日暂停新增买入', detail: `拦截原因：${中文(scan.value.reason)}` };
+  }
+  if (eventSummary.value.hard_risks) {
+    return { tone: 'risk', eyebrow: '风险提示', title: `已归档 ${eventSummary.value.hard_risks} 条官方硬风险`, detail: '这些风险只影响命中的股票，不代表查看后一定会生成推荐。' };
   }
   if (inactiveRecommendations.value.length) {
     return { tone: 'quiet', eyebrow: '今日结论', title: '暂无可执行买入候选', detail: `策略生成 ${inactiveRecommendations.value.length} 只，但竞价确认后均已错过、取消或过期。` };
@@ -61,6 +63,13 @@ async function load() {
 
 async function run() {
   loading.value = true;
+  const poller = window.setInterval(async () => {
+    try {
+      plan.value = await getDailyPlan();
+    } catch {
+      // keep the in-flight state stable while the plan request owns the real error path
+    }
+  }, 2500);
   try {
     plan.value = { ...plan.value, status: 'RUNNING' };
     plan.value = await runDailyPlan();
@@ -69,6 +78,7 @@ async function run() {
   } catch (error: any) {
     ElMessage.error(error?.response?.data?.detail || '今日计划执行失败');
   } finally {
+    window.clearInterval(poller);
     loading.value = false;
   }
 }
@@ -111,8 +121,21 @@ onMounted(load);
         <el-button type="primary" size="large" :loading="loading" @click="run">
           {{ plan.status === 'COMPLETED' ? '重新运行计划' : '运行今日计划' }}
         </el-button>
-        <small>重复运行不会重复创建记录</small>
+        <small>系统会先校验并补齐上一交易日收盘数据</small>
       </div>
+    </section>
+
+    <section v-if="showRecentBackfill" class="data-progress glass-panel section-space">
+      <div>
+        <span>收盘数据补齐</span>
+        <h2>{{ recentBackfill.message || '正在获取上一交易日收盘数据，请勿操作' }}</h2>
+      </div>
+      <el-progress :percentage="Math.round(((recentBackfill.after?.dates?.[0]?.coverage || 0) * 100))" />
+      <p>
+        已覆盖 {{ recentBackfill.after?.dates?.[0]?.covered || 0 }} /
+        {{ recentBackfill.after?.dates?.[0]?.expected || 0 }}，
+        本轮新增 {{ recentBackfill.inserted || 0 }} 条，失败 {{ recentBackfill.failed || 0 }} 只
+      </p>
     </section>
 
     <section class="overview-grid section-space">
@@ -138,7 +161,7 @@ onMounted(load);
       </el-popover>
     </section>
 
-    <el-alert v-if="eventSummary.hard_risks" class="risk-alert section-space" :title="`发现 ${eventSummary.hard_risks} 条官方硬风险，请先查看事件证据`" type="error" :closable="false" show-icon />
+    <el-alert v-if="eventSummary.hard_risks" class="risk-alert section-space" :title="`已归档 ${eventSummary.hard_risks} 条官方硬风险证据；仅命中相关股票时触发否决，不是荐股前置步骤`" type="warning" :closable="false" show-icon />
 
     <section v-if="executionReport.length" class="execution-flow section-space" aria-label="今日计划运行链路">
       <div class="flow-title"><span>运行链路</span><b>{{ executionReport.length }}/{{ executionReport.length }} 完成</b></div>

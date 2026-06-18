@@ -159,6 +159,8 @@ class ResearchWorkspaceService:
         latest = self.db.scalar(select(func.max(DailyBarRecord.trade_date)))
         if latest is None:
             return []
+        self.contexts.cross_section(latest)
+        self.contexts.strategy_context("__warmup__", None, latest)
         rows = self.db.execute(
             select(SymbolUniverseRecord, DailyBarRecord)
             .join(DailyBarRecord, DailyBarRecord.symbol == SymbolUniverseRecord.symbol)

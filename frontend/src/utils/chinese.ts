@@ -1,6 +1,6 @@
 const labels: Record<string, string> = {
   COMPLETED: '已完成', NOT_RUN: '尚未运行', FAILED: '执行失败', RUNNING: '执行中',
-  SUCCESS: '成功', SKIPPED: '已跳过', ACTIVE: '生效中', RETIRED: '已停用',
+  SUCCESS: '成功', SKIPPED: '已跳过', ACTIVE: '生效中', SHADOW: '影子运行', DISABLED: '已禁用', RETIRED: '已停用',
   NEUTRAL: '中性轮动', RISK_ON: '积极进攻', RISK_OFF: '谨慎防守', CRASH: '冻结买入',
   DATA_INSUFFICIENT: '数据不足，冻结推荐', COVERAGE_GAP: '市场覆盖不足',
   SECTOR_DATA_INSUFFICIENT: '样本不足',

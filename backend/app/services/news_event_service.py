@@ -154,8 +154,15 @@ class NewsEventService:
         risk_level: str | None = None,
         content_role: str | None = None,
         verification_status: str | None = None,
+        hard_risk_only: bool = False,
     ) -> list[dict]:
         query = select(NewsEventRecord).order_by(NewsEventRecord.published_at.desc()).limit(limit)
+        if hard_risk_only:
+            query = (
+                query.join(EventImpactRecord, EventImpactRecord.event_id == NewsEventRecord.event_id)
+                .where(EventImpactRecord.is_hard_risk.is_(True))
+                .distinct()
+            )
         if source_name:
             query = query.where(NewsEventRecord.source_name == source_name)
         if risk_level:
@@ -724,6 +731,8 @@ class NewsEventService:
             "effective_until": row.effective_until,
             "original_publisher": row.original_publisher,
             "impact_direction": impact.impact_direction if impact else "NEUTRAL",
+            "impact_target": impact.symbol or impact.sector if impact else None,
+            "is_hard_risk": bool(impact and impact.is_hard_risk),
         }
 
     def _impact_row(self, row: EventImpactRecord) -> dict:

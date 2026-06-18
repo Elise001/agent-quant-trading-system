@@ -37,6 +37,26 @@ class BaoStockDailyFetcher(MarketDataFetcher):
         finally:
             bs.logout()
 
+    def fetch_history_range(self, symbol: str, *, start_date: date, end_date: date) -> list[dict[str, Any]]:
+        try:
+            import baostock as bs
+        except ImportError as exc:
+            raise BaoStockDataFetchError("baostock dependency is not installed") from exc
+        login_result = bs.login()
+        if getattr(login_result, "error_code", "0") != "0":
+            raise BaoStockDataFetchError(f"BaoStock login failed: {getattr(login_result, 'error_msg', '')}")
+        try:
+            rows = self._fetch_history_logged_in(
+                bs,
+                symbol,
+                count=max(1, (end_date - start_date).days + 1),
+                start=start_date,
+                end=end_date,
+            )
+            return rows
+        finally:
+            bs.logout()
+
     def fetch_histories(
         self,
         symbols: list[str],

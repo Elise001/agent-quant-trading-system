@@ -34,7 +34,7 @@ from app.schemas.core_trading import ConfirmBuyRequest
 from app.services.agent_research_tools import AgentResearchRetrievalService
 from app.services.agents.model_router import ModelRouter
 from app.services.analysis_context_service import AnalysisContextService
-from app.services.core_market_data_service import CoreMarketDataService
+from app.services.core_market_data_service import CoreMarketDataService, invalidate_market_data_metrics_cache
 from app.services.daily_plan_service import DailyPlanService
 from app.services.deep_analysis_service import AI_CONFIG_PATH, DeepAnalysisService
 from app.services.market_state_service import MarketStateService
@@ -114,6 +114,67 @@ def test_baostock_universe_sync_keeps_existing_and_non_main_board(db, monkeypatc
     assert growth.market == "创业板"
 
 
+def test_baostock_universe_sync_imports_delisted_point_in_time_fields(db, monkeypatch):
+    service = BasicSymbolInitializer(db, seed_payload={})
+    monkeypatch.setattr(
+        service,
+        "_fetch_baostock_symbols",
+        lambda: [
+            {
+                "code": "sh.600001",
+                "code_name": "退市样本",
+                "ipoDate": "1990-12-19",
+                "outDate": "2020-07-01",
+                "type": "1",
+                "status": "0",
+            },
+        ],
+    )
+
+    result = service.sync_from_baostock()
+
+    assert result.upserted == 1
+    assert result.delisted == 1
+    record = db.scalar(select(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol == "600001"))
+    assert record.listed_status == "DELISTED"
+    assert record.listed_on == date(1990, 12, 19)
+    assert record.delisted_on == date(2020, 7, 1)
+
+
+def test_baostock_universe_sync_skips_non_stock_basic_rows(db, monkeypatch):
+    db.add(
+        SymbolUniverseRecord(
+            symbol="127001",
+            name="既有转债",
+            asset_type="CONVERTIBLE_BOND",
+            listed_status="ACTIVE",
+            source="TEST",
+            metadata_json={},
+        )
+    )
+    db.flush()
+    service = BasicSymbolInitializer(db, seed_payload={})
+    monkeypatch.setattr(
+        service,
+        "_fetch_baostock_symbols",
+        lambda: [
+            {
+                "code": "sz.127001",
+                "code_name": "海直转债",
+                "ipoDate": "2020-01-01",
+                "outDate": "",
+                "type": "4",
+                "status": "1",
+            },
+        ],
+    )
+
+    result = service.sync_from_baostock()
+
+    assert result.upserted == 0
+    assert db.scalar(select(func.count(SymbolUniverseRecord.id)).where(SymbolUniverseRecord.symbol == "127001")) == 1
+
+
 def test_core_history_normalization_keeps_independent_market_status(db):
     row = CoreMarketDataService(db)._normalize_row(
         "600000",
@@ -139,6 +200,522 @@ def test_core_history_normalization_keeps_independent_market_status(db):
     assert row["is_st"] is True
     assert row["qfq_close"] == 9.5
     assert row["adj_factor"] == 2
+
+
+def test_backfill_progress_uses_persisted_coverage_and_requested_target(db, monkeypatch):
+    service = CoreMarketDataService(db)
+    monkeypatch.setattr(
+        service,
+        "_backfill_coverage_rows",
+        lambda: [
+            ("000001", None, 3000, 3000, 3000, 3000),
+            ("000002", None, 1500, 1500, 1500, 1500),
+            ("000003", None, 3000, 2999, 3000, 3000),
+        ],
+    )
+
+    progress = service.backfill_progress(3000)
+
+    assert progress == {
+        "target_bars": 3000,
+        "history_tolerance": 0,
+        "total_symbols": 3,
+        "completed_symbols": 1,
+        "pending_symbols": 2,
+        "percentage": 33.33,
+        "covered_bars": 7500,
+        "total_target_bars": 9000,
+        "bars_percentage": 83.33,
+    }
+    assert service._least_covered_symbols(20, 3000) == ["000002", "000003"]
+
+
+def test_backfill_progress_can_tolerate_unavailable_tail_history(db, monkeypatch):
+    service = CoreMarketDataService(db)
+    monkeypatch.setattr(
+        service,
+        "_backfill_coverage_rows",
+        lambda: [
+            ("000001", None, 2999, 2999, 2999, 2999),
+            ("000002", None, 2997, 2997, 2997, 2997),
+            ("000003", None, 2996, 2996, 2996, 2996),
+        ],
+    )
+
+    progress = service.backfill_progress(3000, history_tolerance=3)
+
+    assert progress["completed_symbols"] == 2
+    assert progress["pending_symbols"] == 1
+    assert service._least_covered_symbols(20, 3000, history_tolerance=3) == ["000003"]
+
+
+def test_backfill_progress_uses_market_calendar_for_recent_listings(db, monkeypatch):
+    service = CoreMarketDataService(db)
+    monkeypatch.setattr(
+        service,
+        "_backfill_coverage_rows",
+        lambda: [
+            ("000001", date(2026, 1, 3), 3, 3, 3, 3),
+            ("000002", date(2026, 1, 3), 2, 2, 2, 2),
+        ],
+    )
+    monkeypatch.setattr(
+        service,
+        "_market_trade_dates",
+        lambda today: [date(2026, 1, 2), date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 7)],
+    )
+
+    progress = service.backfill_progress(3000)
+
+    assert progress["total_target_bars"] == 6
+    assert progress["completed_symbols"] == 1
+    assert service._least_covered_symbols(20, 3000) == ["000002"]
+
+
+def test_backfill_progress_stops_delisted_symbols_at_delist_date(db, monkeypatch):
+    service = CoreMarketDataService(db)
+    monkeypatch.setattr(
+        service,
+        "_backfill_coverage_rows",
+        lambda: [
+            ("600001", date(2026, 1, 1), date(2026, 1, 6), 2, 2, 2, 2),
+            ("600002", date(2026, 1, 1), date(2026, 1, 6), 1, 1, 1, 1),
+        ],
+    )
+    monkeypatch.setattr(
+        service,
+        "_market_trade_dates",
+        lambda today: [
+            date(2026, 1, 1),
+            date(2026, 1, 2),
+            date(2026, 1, 5),
+            date(2026, 1, 6),
+            date(2026, 1, 7),
+        ],
+    )
+
+    progress = service.backfill_progress(3000)
+
+    assert progress["total_target_bars"] == 8
+    assert progress["completed_symbols"] == 0
+    assert service._least_covered_symbols(20, 3000) == ["600001", "600002"]
+
+
+def test_recent_daily_backfill_targets_missing_trade_dates(db, monkeypatch):
+    db.execute(delete(DailyBarRecord).where(DailyBarRecord.symbol.in_(["009991", "009992"])))
+    db.execute(delete(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol.in_(["009991", "009992"])))
+    db.add_all(
+        [
+            SymbolUniverseRecord(
+                symbol="009991",
+                name="近期完整",
+                asset_type="A_SHARE",
+                listed_status="ACTIVE",
+                market="主板",
+                source="TEST",
+                metadata_json={},
+            ),
+            SymbolUniverseRecord(
+                symbol="009992",
+                name="近期缺口",
+                asset_type="A_SHARE",
+                listed_status="ACTIVE",
+                market="主板",
+                source="TEST",
+                metadata_json={},
+            ),
+        ]
+    )
+    for symbol in ("009991", "009992"):
+        db.add(
+            DailyBarRecord(
+                symbol=symbol,
+                trade_date=date(2026, 1, 5),
+                open=10,
+                high=11,
+                low=9,
+                close=10.5,
+                volume=1000,
+                pre_close=10,
+                trade_status="TRADING",
+                is_st=False,
+                qfq_close=10.5,
+                source="TEST",
+                quality_status="VALID",
+                raw_json={},
+            )
+        )
+    db.add(
+        DailyBarRecord(
+            symbol="009991",
+            trade_date=date(2026, 1, 6),
+            open=10.5,
+            high=11,
+            low=10,
+            close=10.8,
+            volume=1000,
+            pre_close=10.5,
+            trade_status="TRADING",
+            is_st=False,
+            qfq_close=10.8,
+            source="TEST",
+            quality_status="VALID",
+            raw_json={},
+        )
+    )
+    db.flush()
+
+    def fake_fetch_histories(self, symbols, *, count, trade_date=None):
+        assert symbols == ["009992"]
+        assert trade_date == date(2026, 1, 6)
+        return {
+            "009992": [
+                {
+                    "trade_date": "2026-01-06",
+                    "open": 10.5,
+                    "high": 11,
+                    "low": 10,
+                    "close": 10.8,
+                    "volume": 1000,
+                    "pre_close": 10.5,
+                    "qfq_close": 10.8,
+                    "trade_status": "TRADING",
+                    "is_st": False,
+                }
+            ]
+        }, {}
+
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.BaoStockDailyFetcher.fetch_histories",
+        fake_fetch_histories,
+    )
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.CoreMarketDataService._recent_daily_symbols",
+        lambda self: ["009991", "009992"],
+    )
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.CoreMarketDataService._recent_trade_dates",
+        lambda self, days, through_date=None: [date(2026, 1, 5), date(2026, 1, 6)],
+    )
+
+    result = CoreMarketDataService(db).backfill_recent_daily(days=2, limit=10)
+
+    assert result["requested"] == 1
+    assert result["inserted"] == 1
+    assert result["after"]["ready"] is True
+
+
+def test_backfill_shortfall_report_flags_listing_age_shortfall(db, monkeypatch):
+    service = CoreMarketDataService(db)
+    monkeypatch.setattr(
+        service,
+        "_backfill_coverage_rows",
+        lambda: [("000002", date(2026, 1, 3), 2, 2, 2, 2)],
+    )
+    monkeypatch.setattr(
+        service,
+        "_market_trade_dates",
+        lambda today: [date(2026, 1, 2), date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 7)],
+    )
+
+    report = service.backfill_shortfall_report(3000)
+
+    assert report == [
+        {
+            "symbol": "000002",
+            "listed_on": "2026-01-03",
+            "delisted_on": None,
+            "bars": 2,
+            "possible_bars": 3,
+            "target_bars": 3000,
+            "short_by_listing_age": True,
+            "missing_history": 1,
+            "missing_fields": 0,
+        }
+    ]
+
+
+def test_backfill_candidates_prioritize_near_completion_history_gaps(db, monkeypatch):
+    service = CoreMarketDataService(db)
+    monkeypatch.setattr(
+        service,
+        "_backfill_coverage_rows",
+        lambda: [
+            ("000001", None, 2999, 2999, 2999, 2999),
+            ("000002", None, 2800, 2800, 2800, 2800),
+            ("000003", None, 3200, 2999, 3200, 3200),
+        ],
+    )
+
+    assert service._least_covered_symbols(3, 3000) == ["000001", "000002", "000003"]
+
+
+def test_core_history_upsert_reports_real_insert_update_and_field_improvement(db):
+    db.execute(delete(DailyBarRecord).where(DailyBarRecord.symbol == "009998"))
+    db.flush()
+    service = CoreMarketDataService(db)
+    existing = DailyBarRecord(
+        symbol="009998",
+        trade_date=date(2026, 1, 5),
+        open=10,
+        high=11,
+        low=9,
+        close=10.5,
+        volume=1000,
+        trade_status="UNKNOWN",
+        source="TEST",
+        quality_status="VALID",
+        raw_json={},
+    )
+    db.add(existing)
+    db.flush()
+
+    result = service._upsert_payload(
+        "009998",
+        {
+            "source": "TEST",
+            "rows": [
+                {
+                    "trade_date": "2026-01-05",
+                    "open": 10,
+                    "high": 11,
+                    "low": 9,
+                    "close": 10.5,
+                    "volume": 1000,
+                    "qfq_close": 10.4,
+                    "trade_status": "TRADING",
+                    "is_st": False,
+                },
+                {
+                    "trade_date": "2026-01-06",
+                    "open": 10.5,
+                    "high": 11.2,
+                    "low": 10.2,
+                    "close": 11,
+                    "volume": 1200,
+                    "qfq_close": 10.9,
+                    "trade_status": "TRADING",
+                    "is_st": False,
+                },
+            ],
+        },
+    )
+
+    assert result == {
+        "fetched": 2,
+        "normalized": 2,
+        "inserted": 1,
+        "updated": 1,
+        "improved": 1,
+        "unchanged": 0,
+        "skipped_incomplete_new": 0,
+    }
+    row = db.scalar(
+        select(DailyBarRecord).where(DailyBarRecord.symbol == "009998", DailyBarRecord.trade_date == date(2026, 1, 5))
+    )
+    assert row.trade_status == "TRADING"
+    assert row.is_st is False
+    assert row.qfq_close == 10.4
+
+
+def test_market_data_metrics_cache_is_invalidated_after_upsert(db):
+    symbol = "009994"
+    db.execute(delete(DailyBarRecord).where(DailyBarRecord.symbol == symbol))
+    db.flush()
+    invalidate_market_data_metrics_cache()
+    service = CoreMarketDataService(db)
+    before = service.daily_bar_metrics()
+
+    result = service._upsert_payload(
+        symbol,
+        {
+            "source": "TEST",
+            "rows": [
+                {
+                    "trade_date": "2026-01-06",
+                    "open": 10,
+                    "high": 11,
+                    "low": 9,
+                    "close": 10.5,
+                    "volume": 1000,
+                    "pre_close": 10,
+                    "qfq_close": 10.5,
+                    "trade_status": "TRADING",
+                    "is_st": False,
+                }
+            ],
+        },
+    )
+    after = service.daily_bar_metrics()
+
+    assert result["inserted"] == 1
+    assert after["total_bars"] == before["total_bars"] + 1
+    assert after["symbols_with_history"] >= before["symbols_with_history"]
+
+
+def test_core_history_upsert_preserves_existing_good_fields_when_fallback_is_sparse(db):
+    db.execute(delete(DailyBarRecord).where(DailyBarRecord.symbol == "009997"))
+    db.flush()
+    service = CoreMarketDataService(db)
+    db.add(
+        DailyBarRecord(
+            symbol="009997",
+            trade_date=date(2026, 1, 5),
+            open=10,
+            high=11,
+            low=9,
+            close=10.5,
+            volume=1000,
+            qfq_close=10.4,
+            trade_status="TRADING",
+            is_st=False,
+            source="BAOSTOCK",
+            quality_status="VALID",
+            raw_json={},
+        )
+    )
+    db.flush()
+
+    result = service._upsert_payload(
+        "009997",
+        {
+            "source": "MOOTDX",
+            "rows": [
+                {
+                    "trade_date": "2026-01-05",
+                    "open": 10,
+                    "high": 11,
+                    "low": 9,
+                    "close": 10.5,
+                    "volume": 1000,
+                }
+            ],
+        },
+    )
+
+    assert result["inserted"] == 0
+    assert result["updated"] == 1
+    assert result["improved"] == 0
+    assert result["unchanged"] == 1
+    row = db.scalar(
+        select(DailyBarRecord).where(DailyBarRecord.symbol == "009997", DailyBarRecord.trade_date == date(2026, 1, 5))
+    )
+    assert row.trade_status == "TRADING"
+    assert row.is_st is False
+    assert row.qfq_close == 10.4
+    assert row.source == "MOOTDX"
+
+
+def test_core_history_upsert_skips_sparse_new_rows(db):
+    db.execute(delete(DailyBarRecord).where(DailyBarRecord.symbol == "009996"))
+    db.flush()
+    service = CoreMarketDataService(db)
+
+    result = service._upsert_payload(
+        "009996",
+        {
+            "source": "MOOTDX",
+            "rows": [
+                {
+                    "trade_date": "2026-01-05",
+                    "open": 10,
+                    "high": 11,
+                    "low": 9,
+                    "close": 10.5,
+                    "volume": 1000,
+                }
+            ],
+        },
+    )
+
+    assert result == {
+        "fetched": 1,
+        "normalized": 1,
+        "inserted": 0,
+        "updated": 0,
+        "improved": 0,
+        "unchanged": 0,
+        "skipped_incomplete_new": 1,
+    }
+    assert db.scalar(select(func.count(DailyBarRecord.id)).where(DailyBarRecord.symbol == "009996")) == 0
+
+
+def test_repair_missing_fields_fetches_baostock_range_and_improves_rows(db, monkeypatch):
+    db.execute(delete(DailyBarRecord).where(DailyBarRecord.symbol == "009995"))
+    db.execute(delete(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol == "009995"))
+    db.add(
+        SymbolUniverseRecord(
+            symbol="009995",
+            name="字段修复",
+            asset_type="A_SHARE",
+            listed_status="ACTIVE",
+            listed_on=date(2020, 1, 1),
+            source="TEST",
+            metadata_json={},
+        )
+    )
+    db.add(
+        DailyBarRecord(
+            symbol="009995",
+            trade_date=date(2026, 1, 5),
+            open=10,
+            high=11,
+            low=9,
+            close=10.5,
+            volume=1000,
+            trade_status="UNKNOWN",
+            is_st=None,
+            qfq_close=None,
+            source="TEST",
+            quality_status="VALID",
+            raw_json={},
+        )
+    )
+    db.flush()
+
+    def fake_fetch_range(self, symbol, *, start_date, end_date):
+        assert symbol == "009995"
+        assert start_date == date(2026, 1, 5)
+        assert end_date == date(2026, 1, 5)
+        return [
+            {
+                "trade_date": "2026-01-05",
+                "open": 10,
+                "high": 11,
+                "low": 9,
+                "close": 10.5,
+                "volume": 1000,
+                "qfq_open": 9.9,
+                "qfq_high": 10.9,
+                "qfq_low": 8.9,
+                "qfq_close": 10.4,
+                "trade_status": "TRADING",
+                "is_st": False,
+            }
+        ]
+
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.BaoStockDailyFetcher.fetch_history_range",
+        fake_fetch_range,
+    )
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.CoreMarketDataService._field_gap_symbols",
+        lambda self, *, limit, target_bars, history_tolerance=0: ["009995"],
+    )
+
+    result = CoreMarketDataService(db).repair_missing_fields(limit=1, bars=3000)
+
+    assert result["requested"] == 1
+    assert result["completed"] == 1
+    assert result["missing_dates"] == 1
+    assert result["returned_missing_dates"] == 1
+    assert result["improved"] == 1
+    row = db.scalar(
+        select(DailyBarRecord).where(DailyBarRecord.symbol == "009995", DailyBarRecord.trade_date == date(2026, 1, 5))
+    )
+    assert row.trade_status == "TRADING"
+    assert row.is_st is False
+    assert row.qfq_close == 10.4
 
 
 def synthetic_trend_history(periods: int = 280) -> pd.DataFrame:
@@ -517,14 +1094,118 @@ def test_replay_uses_next_open_costs_and_t_plus_one(db):
     assert sample["entry_date"] == dates[0]
 
 
-def test_research_and_ml_gates_block_incomplete_data(db):
+def test_research_and_ml_gates_block_incomplete_data(db, monkeypatch):
     readiness = ResearchReadinessService(db)
+    monkeypatch.setattr(
+        readiness.data,
+        "daily_bar_metrics",
+        lambda: {
+            "bars": [10],
+            "symbols_with_history": 1,
+            "maximum_bars_per_symbol": 10,
+            "first_trade_date": date(2025, 1, 1),
+            "last_trade_date": date(2025, 1, 10),
+            "total_bars": 10,
+            "adjusted_bars": 0,
+            "pre_close_bars": 0,
+            "trade_status_bars": 0,
+            "st_status_bars": 0,
+        },
+    )
     data_report = readiness.report()
     ml_report = readiness.ml_report()
     assert data_report["status"] == "BLOCKED"
     assert data_report["blockers"]
     assert ml_report["status"] == "BLOCKED"
     assert "研究数据门禁未通过" in ml_report["blockers"]
+
+
+def test_daily_plan_auto_backfills_recent_daily_before_scan(db, monkeypatch):
+    service = DailyPlanService(db)
+    called = {}
+
+    def fake_latest_signal_date(trade_date):
+        called["latest_signal_date"] = trade_date
+        return date(2098, 1, 2)
+
+    def fake_coverage(*, days=1, through_date=None, dates=None):
+        covered = 80 if "backfilled" not in called else 100
+        return {
+            "days": days,
+            "expected_symbols": 100,
+            "dates": [
+                {
+                    "trade_date": date(2098, 1, 2),
+                    "expected": 100,
+                    "covered": covered,
+                    "missing": 100 - covered,
+                    "coverage": covered / 100,
+                }
+            ],
+            "ready": covered == 100,
+        }
+
+    def fake_backfill_recent(*, days=1, limit=500, dates=None, progress_callback=None, **_):
+        called["backfilled"] = True
+        snapshot = {
+            "requested": 5,
+            "completed": 5,
+            "failed": 0,
+            "inserted": 5,
+            "before": fake_coverage(days=days, dates=dates),
+            "after": {
+                "days": days,
+                "expected_symbols": 100,
+                "dates": [
+                    {
+                        "trade_date": date(2098, 1, 2),
+                        "expected": 100,
+                        "covered": 100,
+                        "missing": 0,
+                        "coverage": 1.0,
+                    }
+                ],
+                "ready": True,
+            },
+            "errors": [],
+            "symbols": [],
+        }
+        if progress_callback:
+            progress_callback(snapshot)
+        return snapshot
+
+    monkeypatch.setattr(service.contexts, "latest_signal_date", fake_latest_signal_date)
+    monkeypatch.setattr(service.data, "recent_daily_coverage", fake_coverage)
+    monkeypatch.setattr(service.data, "backfill_recent_daily", fake_backfill_recent)
+
+    run = DailyPlanRunRecord(
+        run_id="test-auto-recent",
+        trade_date=date(2098, 1, 3),
+        status="RUNNING",
+        completed_steps_json=[],
+        summary_json={},
+    )
+    db.add(run)
+    db.flush()
+
+    result = service._ensure_recent_daily(run, date(2098, 1, 3))
+
+    assert called["latest_signal_date"] == date(2098, 1, 3)
+    assert called["backfilled"] is True
+    assert result["status"] == "READY"
+    assert result["target_date"] == "2098-01-02"
+
+
+def test_daily_plan_retries_recent_daily_when_previous_run_was_partial(db):
+    run = DailyPlanRunRecord(
+        run_id="test-retry-recent",
+        trade_date=date(2098, 1, 3),
+        status="COMPLETED",
+        completed_steps_json=["RECENT_DAILY_BACKFILL"],
+        summary_json={"recent_daily_backfill": {"status": "PARTIAL"}},
+    )
+
+    assert DailyPlanService._needs_recent_daily_backfill(run, {"RECENT_DAILY_BACKFILL"}) is True
 
 
 def test_confirm_buy_schema_enforces_single_stock_limit():
@@ -616,6 +1297,11 @@ def test_daily_plan_is_idempotent(db):
 
 def test_daily_plan_recomputes_report_after_backfill_changes(monkeypatch, db):
     service = DailyPlanService(db)
+    monkeypatch.setattr(
+        service,
+        "_ensure_recent_daily",
+        lambda run, trade_date: {"status": "READY", "inserted": 0, "message": "测试已跳过近期补齐"},
+    )
     monkeypatch.setattr(service.data, "backfill", lambda **_: {"completed": 0, "failed": 0, "inserted": 1})
     monkeypatch.setattr(service.data, "coverage", lambda: {"gte_120": 0, "gte_320": 0})
     monkeypatch.setattr(ReviewService, "mature", lambda self, trade_date: {"mature": 0, "updated": 0})
@@ -798,6 +1484,9 @@ def test_only_verified_official_event_becomes_hard_risk(db):
     )
     risks = service.hard_risks(symbol)
     assert len(risks) == 1
+    hard_risk_rows = service.list(hard_risk_only=True)
+    assert any(row["event_id"] == risks[0]["event_id"] for row in hard_risk_rows)
+    assert all(row["is_hard_risk"] for row in hard_risk_rows)
     impacts = db.scalars(select(EventImpactRecord).where(EventImpactRecord.symbol == symbol)).all()
     assert sum(item.is_hard_risk for item in impacts) == 1
 
@@ -1051,6 +1740,35 @@ def test_strategy_replay_uses_non_overlapping_mature_windows(db):
     assert all(current - previous >= 20 for previous, current in zip(positions, positions[1:], strict=False))
     assert all(item["mature_date"] > item["signal_date"] for item in trend)
     assert all(item["return_20d"] is not None for item in trend)
+
+
+def test_seed_strategies_retires_previous_versions_and_syncs_current_status(db):
+    service = DailyPlanService(db)
+    key = "TREND_PULLBACK"
+    db.execute(delete(StrategyVersionRecord).where(StrategyVersionRecord.strategy_key == key))
+    db.flush()
+    previous = StrategyVersionRecord(
+        strategy_key=key,
+        version="previous-test-version",
+        name="旧策略",
+        status="ACTIVE",
+        parameters_json={},
+        backtest_json={},
+        source_note="test",
+        effective_from=date(2020, 1, 1),
+    )
+    db.add(previous)
+    db.flush()
+
+    service.seed_strategies()
+
+    versions = db.scalars(select(StrategyVersionRecord).where(StrategyVersionRecord.strategy_key == key)).all()
+    current = next(item for item in versions if item.version == service.engine.VERSION)
+    assert current.status == service.engine.profile.strategies[key].status
+    assert current.retired_at is None
+    assert previous.status == "RETIRED"
+    assert previous.retired_at is not None
+    assert sum(item.retired_at is None for item in versions) == 1
 
 
 def test_replay_evidence_only_unlocks_shadow_stage(db):

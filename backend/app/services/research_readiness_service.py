@@ -3,8 +3,9 @@ from __future__ import annotations
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
-from app.db.models import DailyBarRecord, StrategyResearchSampleRecord, SymbolUniverseRecord
+from app.db.models import StrategyResearchSampleRecord, SymbolUniverseRecord
 from app.services.backtest_config import load_backtest_config
+from app.services.core_market_data_service import CoreMarketDataService
 from app.services.research_data_config import load_research_data_config
 
 
@@ -12,26 +13,20 @@ class ResearchReadinessService:
     def __init__(self, db: Session):
         self.db = db
         self.config = load_backtest_config()
+        self.data = CoreMarketDataService(db)
 
     def report(self) -> dict:
         gate = self.config.data_gate
         data_config = load_research_data_config()
         threshold = data_config.history.minimum_field_coverage
-        counts = self.db.execute(
-            select(DailyBarRecord.symbol, func.count(DailyBarRecord.id)).group_by(DailyBarRecord.symbol)
-        ).all()
-        bars = [int(count) for _, count in counts]
-        first_date, last_date, total, adjusted, with_pre_close, with_trade_status, with_st_status = self.db.execute(
-            select(
-                func.min(DailyBarRecord.trade_date),
-                func.max(DailyBarRecord.trade_date),
-                func.count(DailyBarRecord.id),
-                func.sum(case((DailyBarRecord.qfq_close.is_not(None), 1), else_=0)),
-                func.sum(case((DailyBarRecord.pre_close.is_not(None), 1), else_=0)),
-                func.sum(case((DailyBarRecord.trade_status.in_(["TRADING", "SUSPENDED"]), 1), else_=0)),
-                func.sum(case((DailyBarRecord.is_st.is_not(None), 1), else_=0)),
-            )
-        ).one()
+        metrics = self.data.daily_bar_metrics()
+        total = metrics["total_bars"]
+        adjusted = metrics["adjusted_bars"]
+        with_pre_close = metrics["pre_close_bars"]
+        with_trade_status = metrics["trade_status_bars"]
+        with_st_status = metrics["st_status_bars"]
+        first_date = metrics["first_trade_date"]
+        last_date = metrics["last_trade_date"]
         active = (
             self.db.scalar(
                 select(func.count(SymbolUniverseRecord.id)).where(SymbolUniverseRecord.listed_status == "ACTIVE")
@@ -58,7 +53,7 @@ class ResearchReadinessService:
         blockers = []
         if first_date is None or first_date > gate.research_start_date:
             blockers.append(f"历史起点晚于{gate.research_start_date.isoformat()}")
-        if not bars or max(bars) < gate.minimum_history_bars:
+        if metrics["maximum_bars_per_symbol"] < gate.minimum_history_bars:
             blockers.append(f"单股最长历史不足{gate.minimum_history_bars}根")
         if gate.require_adjustment_factor and (not total or adjusted / total < threshold):
             blockers.append("复权价格覆盖率不足99%")
@@ -81,8 +76,8 @@ class ResearchReadinessService:
             "first_trade_date": first_date,
             "last_trade_date": last_date,
             "active_symbols": active,
-            "symbols_with_history": len(bars),
-            "maximum_bars_per_symbol": max(bars) if bars else 0,
+            "symbols_with_history": metrics["symbols_with_history"],
+            "maximum_bars_per_symbol": metrics["maximum_bars_per_symbol"],
             "adjusted_price_coverage": adjusted / total if total else 0,
             "pre_close_coverage": with_pre_close / total if total else 0,
             "trade_status_coverage": with_trade_status / total if total else 0,
@@ -97,6 +92,51 @@ class ResearchReadinessService:
                 "使用 BaoStock 补齐交易状态和历史 ST 标记，并执行交易日完整性校验",
             ],
         }
+
+    def data_status(self) -> str:
+        gate = self.config.data_gate
+        data_config = load_research_data_config()
+        threshold = data_config.history.minimum_field_coverage
+        metrics = self.data.daily_bar_metrics()
+        total = metrics["total_bars"]
+        first_date = metrics["first_trade_date"]
+        if first_date is None or first_date > gate.research_start_date:
+            return "BLOCKED"
+        if metrics["maximum_bars_per_symbol"] < gate.minimum_history_bars:
+            return "BLOCKED"
+        if gate.require_adjustment_factor and (not total or metrics["adjusted_bars"] / total < threshold):
+            return "BLOCKED"
+        if gate.require_trade_status and (not total or metrics["trade_status_bars"] / total < threshold):
+            return "BLOCKED"
+        if not total or metrics["st_status_bars"] / total < threshold:
+            return "BLOCKED"
+        if total and metrics["pre_close_bars"] / total < threshold:
+            return "BLOCKED"
+        universe_total, with_listed_on, delisted, delisted_with_date = self.db.execute(
+            select(
+                func.count(SymbolUniverseRecord.id),
+                func.sum(case((SymbolUniverseRecord.listed_on.is_not(None), 1), else_=0)),
+                func.sum(case((SymbolUniverseRecord.listed_status == "DELISTED", 1), else_=0)),
+                func.sum(
+                    case(
+                        (
+                            (SymbolUniverseRecord.listed_status == "DELISTED")
+                            & SymbolUniverseRecord.delisted_on.is_not(None),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+            ).where(SymbolUniverseRecord.asset_type == "A_SHARE")
+        ).one()
+        if gate.require_point_in_time_universe and (
+            not universe_total
+            or with_listed_on / universe_total < threshold
+            or not delisted
+            or delisted_with_date / delisted < threshold
+        ):
+            return "BLOCKED"
+        return "READY"
 
     def ml_report(self) -> dict:
         gate = self.config.ml_gate
@@ -129,7 +169,7 @@ class ResearchReadinessService:
             blockers.append(f"样本跨度不足{gate.minimum_signal_months}个月")
         if total and top_symbol_count / total > gate.maximum_single_symbol_share:
             blockers.append("单只股票样本占比过高")
-        data_status = self.report()["status"]
+        data_status = self.data_status()
         if data_status != "READY":
             blockers.append("研究数据门禁未通过")
         return {
