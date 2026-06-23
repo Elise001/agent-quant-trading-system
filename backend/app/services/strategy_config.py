@@ -57,6 +57,13 @@ class MarketConfig(StrictConfigModel):
     allow_sector_neutral_fallback: bool
 
 
+class MarketRouterConfig(StrictConfigModel):
+    weak_breadth60_max: float = Field(ge=0, le=1)
+    repair_breadth60_max: float = Field(ge=0, le=1)
+    expansion_breadth60_max: float = Field(ge=0, le=1)
+    default_regime: Literal["WEAK", "REPAIR", "EXPANSION", "HOT"]
+
+
 class SelectionConfig(StrictConfigModel):
     maximum_recommendations: int = Field(ge=1)
     thesis_valid_calendar_days: int = Field(ge=1)
@@ -86,10 +93,33 @@ class ChartConfig(StrictConfigModel):
     maximum_markers: int = Field(ge=1)
 
 
+class HoldingWindowPolicyConfig(StrictConfigModel):
+    key: str
+    label: str
+    action: Literal["PILOT_EXIT_RULE", "DISABLE_EXIT_RULE", "FULL_WINDOW_PREFERRED", "RESEARCH_ONLY"]
+    exit_rule: str | None = None
+    sector_groups: list[str] = Field(default_factory=list)
+    signal_dates: list[str] = Field(default_factory=list)
+    min_lowvol_rank: float | None = Field(default=None, ge=0, le=1)
+    max_lowvol_rank: float | None = Field(default=None, ge=0, le=1)
+    sample_count: int = Field(ge=0)
+    base_win_rate: float | None = None
+    base_average_return: float | None = None
+    managed_win_rate: float | None = None
+    managed_average_return: float | None = None
+    damaged_ratio: float | None = None
+    evidence: str
+    note: str = ""
+
+
 class StrategyRuleConfig(StrictConfigModel):
     name: str
     status: Literal["ACTIVE", "SHADOW", "DISABLED"]
     match_mode: Literal["ALL", "ANY_PATH"]
+    allowed_route_regimes: list[str] = Field(default_factory=list)
+    shadow_route_regimes: list[str] = Field(default_factory=list)
+    allowed_sector_groups: list[str] = Field(default_factory=list)
+    pilot_position_pct: float | None = Field(default=None, ge=0, le=20)
     maximum_holding_days: int = Field(ge=1)
     base_score: float
     sector_weight: float = 0
@@ -117,6 +147,15 @@ class StrategyRuleConfig(StrictConfigModel):
     confirmation_max_days: int = 0
     confirmation_hold_tolerance: float = 0
     confirmation_volume_contraction: float = 0
+    minimum_score: float = 0
+    maximum_price_position_60: float = 1
+    minimum_drawdown_60: float = -1
+    maximum_volume_ratio: float = 0
+    minimum_amount_20: float = 0
+    minimum_lowvol_rank: float = 0
+    maximum_lowvol_rank: float = 1
+    minimum_market_breadth_60: float = 0
+    holding_window_policy: list[HoldingWindowPolicyConfig] = Field(default_factory=list)
 
 
 class ResearchConfig(StrictConfigModel):
@@ -134,6 +173,7 @@ class StrategyProfile(StrictConfigModel):
     indicators: IndicatorConfig
     relative_strength: RelativeStrengthConfig
     market: MarketConfig
+    market_router: MarketRouterConfig
     selection: SelectionConfig
     signal_plan: SignalPlanConfig
     chart: ChartConfig
@@ -152,7 +192,43 @@ class StrategyProfileDocument(StrictConfigModel):
 
     @property
     def config_hash(self) -> str:
-        payload = json.dumps(self.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
+        payload_data = self.model_dump(mode="json")
+        profiles = payload_data.get("profiles") or {}
+        active = profiles.get(self.active_profile)
+        if isinstance(active, dict):
+            active = dict(active)
+            active.pop("research", None)
+            strategies = active.get("strategies") or {}
+            if isinstance(strategies, dict):
+                active["strategies"] = {
+                    key: value for key, value in strategies.items() if (value or {}).get("status") == "ACTIVE"
+                }
+            profiles = dict(profiles)
+            profiles[self.active_profile] = active
+            payload_data["profiles"] = profiles
+        payload = json.dumps(payload_data, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def strategy_config_hash(self, strategy_key: str) -> str:
+        active = self.active
+        rule = active.strategies[strategy_key]
+        rule_payload = rule.model_dump(mode="json")
+        rule_payload.pop("name", None)
+        rule_payload.pop("status", None)
+        rule_payload.pop("pilot_position_pct", None)
+        payload_data = {
+            "active_profile": self.active_profile,
+            "data": active.data.model_dump(mode="json"),
+            "indicators": active.indicators.model_dump(mode="json"),
+            "relative_strength": active.relative_strength.model_dump(mode="json"),
+            "market": active.market.model_dump(mode="json"),
+            "market_router": active.market_router.model_dump(mode="json"),
+            "signal_plan": active.signal_plan.model_dump(mode="json"),
+            "chart": active.chart.model_dump(mode="json"),
+            "strategy_key": strategy_key,
+            "strategy_rule": rule_payload,
+        }
+        payload = json.dumps(payload_data, ensure_ascii=False, sort_keys=True)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 

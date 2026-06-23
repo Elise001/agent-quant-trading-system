@@ -160,6 +160,10 @@ class TradeThesisRecord(Base, TimestampMixin):
     origin: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     strategy_key: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     strategy_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    strategy_family: Mapped[str | None] = mapped_column(String(64), index=True)
+    route_regime: Mapped[str | None] = mapped_column(String(32), index=True)
+    filter_version: Mapped[str | None] = mapped_column(String(32), index=True)
+    market_breadth_60: Mapped[float | None] = mapped_column(Float)
     signal_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
     status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     score: Mapped[float] = mapped_column(Float, nullable=False)
@@ -217,6 +221,10 @@ class StrategyResearchSampleRecord(Base, TimestampMixin):
     sample_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
     strategy_key: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     strategy_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    strategy_family: Mapped[str | None] = mapped_column(String(64), index=True)
+    route_regime: Mapped[str | None] = mapped_column(String(32), index=True)
+    filter_version: Mapped[str | None] = mapped_column(String(32), index=True)
+    market_breadth_60: Mapped[float | None] = mapped_column(Float)
     symbol: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     signal_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
     mature_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
@@ -415,6 +423,30 @@ class MarketDataSourceHealthRecord(Base, TimestampMixin):
     quota_state_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     field_coverage_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=beijing_now, nullable=False)
+
+
+class MarketDataBackfillEventRecord(Base, TimestampMixin):
+    __tablename__ = "market_data_backfill_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    source: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    task_type: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    window_start: Mapped[date | None] = mapped_column(Date, index=True)
+    window_end: Mapped[date | None] = mapped_column(Date, index=True)
+    target_dates_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    batch_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    requested: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    completed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    inserted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    coverage_before: Mapped[float | None] = mapped_column(Float)
+    coverage_after: Mapped[float | None] = mapped_column(Float)
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    lesson_note: Mapped[str | None] = mapped_column(Text)
+    stats_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
 
 
 class DataSourceTokenStateRecord(Base, TimestampMixin):

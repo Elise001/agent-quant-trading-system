@@ -16,6 +16,8 @@ export const getMlReadiness = async () => (await http.get('/api/ml-readiness')).
 export const getStrategies = async () => (await http.get('/api/strategy-versions')).data;
 export const backfillHistory = async (limit = 20, bars = 3000) =>
   (await http.post('/api/data-coverage/backfill', null, { params: { limit, bars } })).data;
+export const startHistoryBackfill = async () =>
+  (await http.post('/api/data-coverage/backfill-history/start')).data;
 export const backfillRecentDaily = async (days = 3, limit = 500) =>
   (await http.post('/api/data-coverage/backfill-recent', null, { params: { days, limit } })).data;
 export const getDataSourceQuota = async () => (await http.get('/api/data-sources/quota')).data;
@@ -36,8 +38,11 @@ export const getEventSummary = async () => (await http.get('/api/events/summary'
 export const getEvent = async (eventId: string) => (await http.get(`/api/events/${eventId}`)).data;
 export const getReviews = async () => (await http.get('/api/reviews')).data;
 export const getReviewSummary = async () => (await http.get('/api/reviews/summary')).data;
+export const getReviewQuality = async () => (await http.get('/api/reviews/quality')).data;
 export const getReview = async (thesisId: string) => (await http.get(`/api/reviews/${thesisId}`)).data;
 export const getStrategyResearch = async () => (await http.get('/api/strategy-research')).data;
+export const getStrategyRouteResearch = async () => (await http.get('/api/strategy-research/routes')).data;
+export const getStrategyComplementarity = async () => (await http.get('/api/strategy-research/complementarity')).data;
 export const backfillStrategyResearch = async () =>
   (await http.post('/api/strategy-research/backfill')).data;
 export const askDeepAnalysis = async (runId: string, question: string) =>

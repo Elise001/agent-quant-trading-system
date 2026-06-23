@@ -67,6 +67,20 @@ class NewsEventService:
         "终止上市",
         "涉嫌信息披露违法",
     )
+    HARD_RISK_PATTERNS = (
+        r"(?:公司|本公司|发行人|控股股东|实际控制人|实控人|董事|高管|证券代码\d{6}|[\u4e00-\u9fff]{2,12})(?:因)?[^。；\n]{0,40}(?:被|遭|受到)?[^。；\n]{0,16}(?:证监会|交易所|公安|法院|监管部门)?[^。；\n]{0,24}(?:立案|退市|暂停上市|终止上市|重大违法|债务违约|实控人被查|财务造假|涉嫌信息披露违法)",
+        r"(?:立案告知书|行政处罚|纪律处分|强制退市|终止上市决定|暂停上市决定)",
+    )
+    GENERAL_DISCLOSURE_DOC_WORDS = (
+        "募集说明书",
+        "招股说明书",
+        "发行保荐书",
+        "上市保荐书",
+        "法律意见书",
+        "审计报告",
+        "年度报告",
+        "半年度报告",
+    )
     POSITIVE_WORDS = ("中标", "增持", "回购", "预增", "获批", "签订合同", "扭亏", "重大订单")
     CAUTION_TITLE_WORDS = ("风险提示", "异常波动", "问询函", "回复", "澄清", "提示性公告")
     POLICY_WORDS = ("政策", "国务院", "证监会", "央行", "发改委", "工信部", "监管")
@@ -407,7 +421,7 @@ class NewsEventService:
         self.db.flush()
 
         text = f"{title}\n{summary}\n{body_text}"
-        risk = any(word in text for word in self.RISK_WORDS)
+        risk = self._is_hard_risk_text(title, summary, body_text)
         positive = any(word in title for word in self.POSITIVE_WORDS) and not any(
             word in title for word in self.CAUTION_TITLE_WORDS
         )
@@ -638,7 +652,7 @@ class NewsEventService:
         return targets[:30]
 
     def _event_type(self, title: str, text: str) -> str:
-        if any(word in text for word in self.RISK_WORDS):
+        if self._is_hard_risk_text(title, "", text):
             return "RISK"
         if "公告" in title:
             return "ANNOUNCEMENT"
@@ -658,6 +672,18 @@ class NewsEventService:
             if position >= 0:
                 return clean[max(0, position - 80) : position + len(word) + 120]
         return clean[:240] or None
+
+    def _is_hard_risk_text(self, title: str, summary: str | None, body_text: str | None) -> bool:
+        clean_title = self._clean(title)
+        clean_summary = self._clean(summary)
+        clean_body = self._clean_body(body_text)
+        title_summary = f"{clean_title}\n{clean_summary}"
+        if any(word in title_summary for word in self.RISK_WORDS):
+            return True
+        if any(word in clean_title for word in self.GENERAL_DISCLOSURE_DOC_WORDS):
+            return False
+        text = f"{title_summary}\n{clean_body}"
+        return any(re.search(pattern, text) for pattern in self.HARD_RISK_PATTERNS)
 
     def _impact_reason(self, source: dict, verified: bool, symbol: str | None, sector: str | None) -> str:
         target = "股票" if symbol else f"板块“{sector}”"

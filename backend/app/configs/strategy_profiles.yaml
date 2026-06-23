@@ -1,4 +1,4 @@
-version: "2026.07"
+version: "2026.10"
 active_profile: "a_share_main_v2"
 
 profiles:
@@ -36,6 +36,11 @@ profiles:
       blocked_regimes: ["DATA_INSUFFICIENT", "RISK_OFF", "CRASH"]
       default_sector_strength: 0.5
       allow_sector_neutral_fallback: false
+    market_router:
+      weak_breadth60_max: 0.40
+      repair_breadth60_max: 0.55
+      expansion_breadth60_max: 0.70
+      default_regime: "REPAIR"
     selection:
       maximum_recommendations: 3
       thesis_valid_calendar_days: 8
@@ -61,61 +66,106 @@ profiles:
       maximum_markers: 12
     strategies:
       TREND_PULLBACK:
-        name: "趋势突破缩量回踩"
+        name: "过热期趋势低波精选"
         status: "ACTIVE"
         match_mode: "ALL"
-        maximum_holding_days: 15
+        allowed_route_regimes: ["HOT"]
+        shadow_route_regimes: []
+        allowed_sector_groups: ["科技成长", "先进制造", "周期资源"]
+        pilot_position_pct: 5.0
+        maximum_holding_days: 20
         base_score: 58.0
         sector_weight: 16.0
         rps_fast_weight: 0.10
         rps_slow_weight: 0.08
         dry_volume_bonus: 8.0
         macd_bonus: 6.0
-        minimum_rps_fast: 55.0
-        minimum_rps_slow: 55.0
+        minimum_rps_fast: 70.0
+        minimum_rps_slow: 58.0
         higher_low_tolerance: 0.01
-        near_breakout_tolerance: 0.03
+        near_breakout_tolerance: 0.08
         dry_volume_bonus_threshold: 0.8
         overheat_change_pct: 6.0
         stop_buffer_pct: 0.01
-      WYCKOFF_ACCUMULATION:
-        name: "威科夫吸筹结构"
-        status: "SHADOW"
-        match_mode: "ANY_PATH"
-        maximum_holding_days: 20
-        base_score: 52.0
-        sector_weight: 10.0
-        spring_bonus: 16.0
-        compression_bonus: 10.0
-        spring_support_tolerance: 0.01
-        compression_volume_ratio: 0.72
-        compression_price_position: 0.65
-        stop_buffer_pct: 0.02
-      BREAKOUT_IGNITION:
-        name: "突破后缩量确认"
+        minimum_score: 82.0
+        minimum_lowvol_rank: 0.10
+        maximum_lowvol_rank: 0.40
+        minimum_drawdown_60: -0.22
+        maximum_volume_ratio: 2.5
+        holding_window_policy:
+          - key: "hotvol_breakout_cycle_loss_cut_10d_pilot"
+            label: "周期资源10日亏损复核试运行"
+            action: "PILOT_EXIT_RULE"
+            exit_rule: "loss_cut_10d"
+            sector_groups: ["周期资源"]
+            sample_count: 12
+            base_win_rate: 83.33
+            base_average_return: 13.22
+            managed_win_rate: 75.0
+            managed_average_return: 13.92
+            damaged_ratio: 8.33
+            evidence: "2025+ amount hotvol_breakout compact 49 samples"
+            note: "仅作为结构化复核依据，不做全局强制早退。"
+          - key: "hotvol_breakout_cycle_loss3_break_5d_low_disabled"
+            label: "周期资源跌破5日低点组合早退禁用"
+            action: "DISABLE_EXIT_RULE"
+            exit_rule: "loss3_break_5d_low"
+            sector_groups: ["周期资源"]
+            sample_count: 12
+            base_win_rate: 83.33
+            base_average_return: 13.22
+            managed_win_rate: 75.0
+            managed_average_return: 13.15
+            damaged_ratio: 8.33
+            evidence: "2025+ amount hotvol_breakout compact 49 samples"
+            note: "收益差为负，强趋势后段容易被过早砍掉。"
+          - key: "hotvol_breakout_growth_lowvol_full_window_watch"
+            label: "科技成长极低波桶优先观察满窗"
+            action: "FULL_WINDOW_PREFERRED"
+            sector_groups: ["科技成长"]
+            max_lowvol_rank: 0.15
+            sample_count: 8
+            managed_win_rate: 85.71
+            managed_average_return: 11.08
+            evidence: "2025+ amount sector_group_lowvol_bucket 科技成长|lt_0_15"
+            note: "样本仍需扩展，当前不宜套用全局早退规则。"
+          - key: "hotvol_trend_20250721_loss5_break_5d_low_disabled"
+            label: "2025-07-21热市趋势5日低点早退禁用"
+            action: "DISABLE_EXIT_RULE"
+            exit_rule: "loss5_break_5d_low"
+            signal_dates: ["2025-07-21"]
+            sample_count: 13
+            base_win_rate: 30.77
+            base_average_return: -0.54
+            managed_win_rate: 30.77
+            managed_average_return: -1.24
+            damaged_ratio: 23.08
+            evidence: "2025+ amount hotvol_trend compact 21 samples"
+            note: "基础结构与早退后收益均不合格，禁止作为生产退出依据。"
+      WEAK_SUPPORT_RECLAIM:
+        name: "弱市支撑收回精选"
         status: "ACTIVE"
         match_mode: "ALL"
-        maximum_holding_days: 10
-        base_score: 55.0
-        sector_weight: 18.0
-        rps_fast_weight: 0.12
-        rps_slow_weight: 0.08
-        volume_score_cap: 3.0
-        volume_score_weight: 5.0
-        minimum_rps_fast: 60.0
-        minimum_rps_slow: 55.0
-        breakout_buffer_pct: 0.005
-        breakout_volume_ratio: 1.5
-        confirmation_min_days: 2
-        confirmation_max_days: 5
-        confirmation_hold_tolerance: 0.03
-        confirmation_volume_contraction: 0.85
-        overheat_change_pct: 7.0
-        stop_buffer_pct: 0.02
+        allowed_route_regimes: ["WEAK"]
+        shadow_route_regimes: []
+        maximum_holding_days: 20
+        base_score: 64.0
+        sector_weight: 8.0
+        rps_fast_weight: 0.08
+        rps_slow_weight: 0.12
+        spring_support_tolerance: 0.006
+        stop_buffer_pct: 0.015
+        minimum_rps_fast: 55.0
+        minimum_rps_slow: 60.0
+        minimum_lowvol_rank: 0.45
+        maximum_lowvol_rank: 0.85
+        minimum_drawdown_60: -0.20
+        maximum_price_position_60: 0.70
+        minimum_market_breadth_60: 0.35
     research:
       horizon_days: 20
-      target_samples_per_strategy: 120
-      anchor_count: 8
+      target_samples_per_strategy: 600
+      anchor_count: 256
       minimum_symbols: 60
       minimum_anchors: 6
       minimum_replay_samples: 100

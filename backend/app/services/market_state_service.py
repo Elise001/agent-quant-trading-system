@@ -6,13 +6,19 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, aliased
 
 from app.db.models import DailyBarRecord, MarketRegimeRecord, SectorStateRecord, SymbolUniverseRecord
+from app.services.strategy_config import load_strategy_document
 
 
 class MarketStateService:
-    CALCULATION_VERSION = "2026.06.12.2"
+    CALCULATION_VERSION = "2026.06.19.1"
     MIN_MARKET_SAMPLE = 500
     MIN_SECTOR_SAMPLE = 5
     MIN_SECTOR_COVERAGE = 0.6
+    CRASH_BREADTH = 0.20
+    RISK_OFF_BREADTH = 0.38
+    RISK_ON_BREADTH = 0.65
+    CRASH_LIMIT_DOWN = 30
+    RISK_ON_LIMIT_UP = 20
 
     def __init__(self, db: Session):
         self.db = db
@@ -21,10 +27,13 @@ class MarketStateService:
         existing = self.db.scalar(select(MarketRegimeRecord).where(MarketRegimeRecord.trade_date == trade_date))
         rows = self._market_rows(trade_date)
         changes = [(close / pre - 1) * 100 for close, pre in rows if pre and pre > 0]
+        route = self.selection_route(trade_date)
         if (
             existing
             and (existing.evidence_json or {}).get("calculation_version") == self.CALCULATION_VERSION
             and (existing.evidence_json or {}).get("sample_size") == len(changes)
+            and (existing.evidence_json or {}).get("selection_route", {}).get("sample_size")
+            == route.get("sample_size")
         ):
             self._calculate_sectors(trade_date)
             self.db.commit()
@@ -33,16 +42,84 @@ class MarketStateService:
         limit_up = sum(change >= 9.5 for change in changes)
         limit_down = sum(change <= -9.5 for change in changes)
         score = max(0.0, min(100.0, breadth * 70 + min(limit_up, 100) * 0.3 - min(limit_down, 100) * 0.6 + 15))
+        reasons: list[dict] = []
         if len(changes) < self.MIN_MARKET_SAMPLE:
             regime, phase, score = "DATA_INSUFFICIENT", "COVERAGE_GAP", 0.0
-        elif limit_down >= 30 or breadth < 0.2:
+            reasons.append(
+                {
+                    "code": "SAMPLE_BELOW_MINIMUM",
+                    "label": "有效样本不足",
+                    "value": len(changes),
+                    "threshold": self.MIN_MARKET_SAMPLE,
+                    "direction": "below",
+                }
+            )
+        elif limit_down >= self.CRASH_LIMIT_DOWN or breadth < self.CRASH_BREADTH:
             regime, phase = "CRASH", "PANIC"
-        elif breadth < 0.38 or limit_down > limit_up:
+            if limit_down >= self.CRASH_LIMIT_DOWN:
+                reasons.append(
+                    {
+                        "code": "LIMIT_DOWN_CRASH",
+                        "label": "跌停家数过多",
+                        "value": limit_down,
+                        "threshold": self.CRASH_LIMIT_DOWN,
+                        "direction": "above_or_equal",
+                    }
+                )
+            if breadth < self.CRASH_BREADTH:
+                reasons.append(
+                    {
+                        "code": "BREADTH_CRASH",
+                        "label": "上涨占比极低",
+                        "value": breadth,
+                        "threshold": self.CRASH_BREADTH,
+                        "direction": "below",
+                    }
+                )
+        elif breadth < self.RISK_OFF_BREADTH or limit_down > limit_up:
             regime, phase = "RISK_OFF", "RETREAT"
-        elif breadth > 0.65 and limit_up >= 20:
+            if breadth < self.RISK_OFF_BREADTH:
+                reasons.append(
+                    {
+                        "code": "BREADTH_RISK_OFF",
+                        "label": "上涨占比低于防守线",
+                        "value": breadth,
+                        "threshold": self.RISK_OFF_BREADTH,
+                        "direction": "below",
+                    }
+                )
+            if limit_down > limit_up:
+                reasons.append(
+                    {
+                        "code": "LIMIT_DOWN_DOMINATES",
+                        "label": "跌停多于涨停",
+                        "value": limit_down,
+                        "threshold": limit_up,
+                        "direction": "greater_than",
+                    }
+                )
+        elif breadth > self.RISK_ON_BREADTH and limit_up >= self.RISK_ON_LIMIT_UP:
             regime, phase = "RISK_ON", "EXPANSION"
+            reasons.append(
+                {
+                    "code": "RISK_ON_CONFIRMATION",
+                    "label": "市场扩张确认",
+                    "value": breadth,
+                    "threshold": self.RISK_ON_BREADTH,
+                    "direction": "above",
+                }
+            )
         else:
             regime, phase = "NEUTRAL", "ROTATION"
+            reasons.append(
+                {
+                    "code": "NO_BLOCKING_SIGNAL",
+                    "label": "未触发总闸阈值",
+                    "value": breadth,
+                    "threshold": self.RISK_OFF_BREADTH,
+                    "direction": "above_or_equal",
+                }
+            )
         record = existing or MarketRegimeRecord(trade_date=trade_date)
         record.regime = regime
         record.sentiment_phase = phase
@@ -53,6 +130,18 @@ class MarketStateService:
         record.evidence_json = {
             "sample_size": len(changes),
             "minimum_sample": self.MIN_MARKET_SAMPLE,
+            "breadth": breadth,
+            "limit_up_count": limit_up,
+            "limit_down_count": limit_down,
+            "thresholds": {
+                "crash_breadth": self.CRASH_BREADTH,
+                "risk_off_breadth": self.RISK_OFF_BREADTH,
+                "risk_on_breadth": self.RISK_ON_BREADTH,
+                "crash_limit_down": self.CRASH_LIMIT_DOWN,
+                "risk_on_limit_up": self.RISK_ON_LIMIT_UP,
+            },
+            "block_reasons": reasons,
+            "selection_route": route,
             "calculation_version": self.CALCULATION_VERSION,
         }
         if existing is None:
@@ -60,6 +149,79 @@ class MarketStateService:
         self._calculate_sectors(trade_date)
         self.db.commit()
         return record
+
+    def selection_route(self, trade_date: date) -> dict:
+        profile = load_strategy_document().active
+        router = profile.market_router
+        dates = list(
+            self.db.scalars(
+                select(DailyBarRecord.trade_date)
+                .where(DailyBarRecord.trade_date <= trade_date, DailyBarRecord.quality_status == "VALID")
+                .distinct()
+                .order_by(DailyBarRecord.trade_date.desc())
+                .limit(61)
+            ).all()
+        )
+        if len(dates) < 61:
+            return {
+                "route_regime": router.default_regime,
+                "breadth_60": None,
+                "sample_size": 0,
+                "reason": "INSUFFICIENT_60D_MARKET_HISTORY",
+                "thresholds": self._route_thresholds(),
+            }
+        prior_date = dates[-1]
+        current = aliased(DailyBarRecord)
+        prior = aliased(DailyBarRecord)
+        rows = self.db.execute(
+            select(current.close, prior.close)
+            .join(prior, (prior.symbol == current.symbol) & (prior.trade_date == prior_date))
+            .where(
+                current.trade_date == trade_date,
+                current.quality_status == "VALID",
+                prior.quality_status == "VALID",
+                current.close > 0,
+                prior.close > 0,
+            )
+        ).all()
+        changes = [close / prior_close - 1 for close, prior_close in rows if prior_close and prior_close > 0]
+        if not changes:
+            breadth_60 = None
+            route_regime = router.default_regime
+            reason = "NO_60D_MARKET_SAMPLE"
+        else:
+            breadth_60 = sum(value > 0 for value in changes) / len(changes)
+            route_regime = self.route_regime_for_breadth(breadth_60)
+            reason = "ROUTE_READY"
+        return {
+            "route_regime": route_regime,
+            "breadth_60": breadth_60,
+            "sample_size": len(changes),
+            "lookback_trade_date": prior_date.isoformat(),
+            "reason": reason,
+            "thresholds": self._route_thresholds(),
+        }
+
+    def route_regime_for_breadth(self, breadth_60: float | None) -> str:
+        router = load_strategy_document().active.market_router
+        if breadth_60 is None:
+            return router.default_regime
+        if breadth_60 < router.weak_breadth60_max:
+            return "WEAK"
+        if breadth_60 < router.repair_breadth60_max:
+            return "REPAIR"
+        if breadth_60 < router.expansion_breadth60_max:
+            return "EXPANSION"
+        return "HOT"
+
+    def _route_thresholds(self) -> dict:
+        router = load_strategy_document().active.market_router
+        return {
+            "weak_breadth60_max": router.weak_breadth60_max,
+            "repair_breadth60_max": router.repair_breadth60_max,
+            "expansion_breadth60_max": router.expansion_breadth60_max,
+            "default_regime": router.default_regime,
+        }
 
     def _market_rows(self, trade_date: date) -> list[tuple[float, float | None]]:
         current = aliased(DailyBarRecord)

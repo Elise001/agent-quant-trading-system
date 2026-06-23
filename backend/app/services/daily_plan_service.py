@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
@@ -10,6 +10,7 @@ from app.core.time import beijing_now, beijing_today
 from app.db.models import (
     DailyBarRecord,
     DailyPlanRunRecord,
+    MarketDataBackfillEventRecord,
     PositionRecord,
     QuoteSnapshotRecord,
     StrategyVersionRecord,
@@ -22,15 +23,23 @@ from app.services.core_market_data_service import CoreMarketDataService
 from app.services.data_fetcher.tickflow_realtime import TickFlowRealtimeFetcher
 from app.services.market_state_service import MarketStateService
 from app.services.news_event_service import NewsEventService
-from app.services.portfolio_service import PortfolioService
+from app.services.portfolio_service import (
+    MAX_POSITIONS,
+    MAX_SECTOR_POSITION_PCT,
+    MAX_SINGLE_POSITION_PCT,
+    PortfolioService,
+)
 from app.services.research_data_config import load_research_data_config
+from app.services.research_workspace_service import ResearchWorkspaceService
 from app.services.review_service import ReviewService
 from app.services.strategy_engine import StrategyEngine, valid_until
 
 
 class DailyPlanService:
-    RECENT_DAILY_MIN_COVERAGE = 0.9
-    RECENT_DAILY_BATCH_LIMIT = 500
+    RECENT_DAILY_MIN_COVERAGE = 0.95
+    RECENT_DAILY_BATCH_LIMIT = 50
+    RECENT_DAILY_WINDOW_DAYS = 8
+    PRODUCTION_WALK_FORWARD_STATUSES = {"MANUAL_REVIEW_REQUIRED", "PASSED"}
 
     def __init__(self, db: Session):
         self.db = db
@@ -70,16 +79,14 @@ class DailyPlanService:
                     )
                 self._complete(run, steps, "RECENT_DAILY_BACKFILL")
             if refresh_history and "HISTORY_BACKFILL" not in steps:
-                backfill = self.data.backfill(
-                    limit=self.engine.profile.data.history_backfill_batch,
-                    bars=self.engine.profile.data.target_bars,
-                )
+                backfill = self._prepare_history_backfill()
                 run.summary_json = {**run.summary_json, "backfill": backfill}
                 if backfill.get("inserted", 0) > 0 or backfill.get("improved", 0) > 0:
                     self._invalidate_steps(run, steps, "MARKET_REGIME", "STRATEGY_SCAN", "POSITION_PLAN")
                 self._complete(run, steps, "HISTORY_BACKFILL")
             if "OUTCOME_REVIEW" not in steps:
-                run.summary_json = {**run.summary_json, "review": ReviewService(self.db).mature(trade_date)}
+                review = ReviewService(self.db).mature(trade_date)
+                run.summary_json = {**run.summary_json, "review": review}
                 self._complete(run, steps, "OUTCOME_REVIEW")
             if "EVENT_REFRESH" not in steps:
                 if trade_date == beijing_today():
@@ -112,7 +119,7 @@ class DailyPlanService:
                     },
                 }
                 self._complete(run, steps, "POSITION_PLAN")
-            run.status, run.finished_at = "COMPLETED", beijing_now()
+            run.status, run.finished_at, run.error_message = "COMPLETED", beijing_now(), None
             run.summary_json = {**run.summary_json, "coverage": self.data.coverage()}
             run.summary_json = {**run.summary_json, "execution_report": self._execution_report(run.summary_json)}
             self.db.commit()
@@ -143,10 +150,10 @@ class DailyPlanService:
         return result
 
     def recent_daily_preflight(self, trade_date: date) -> dict:
-        target_date = self.contexts.latest_signal_date(trade_date)
-        dates = [target_date] if target_date else []
-        coverage = self.data.recent_daily_coverage(days=1, dates=dates)
-        if not target_date:
+        dates = self._recent_daily_target_dates(trade_date)
+        target_date = dates[-1] if dates else None
+        coverage = self.data.recent_daily_coverage(days=len(dates) or 1, dates=dates)
+        if not dates:
             return {
                 "status": "NO_MARKET_DATE",
                 "message": "暂无可补齐的历史交易日",
@@ -158,35 +165,37 @@ class DailyPlanService:
         return {
             "status": "READY" if ready else "MISSING",
             "message": (
-                f"{target_date.isoformat()} 收盘数据覆盖已达标"
+                f"近 {len(dates)} 个交易日收盘数据覆盖已达标"
                 if ready
-                else f"缺少 {target_date.isoformat()} 收盘数据，运行计划时将自动获取，请勿操作"
+                else f"{weakest['trade_date'].isoformat()} 收盘数据覆盖不足，运行计划时将自动获取，请勿操作"
             ),
             "target_date": target_date.isoformat(),
+            "target_dates": [item.isoformat() for item in dates],
             "target_coverage": self.RECENT_DAILY_MIN_COVERAGE,
             "before": coverage,
             "after": coverage,
         }
 
     def _ensure_recent_daily(self, run: DailyPlanRunRecord, trade_date: date) -> dict:
-        target_date = self.contexts.latest_signal_date(trade_date)
-        dates = [target_date] if target_date else []
-        before = self.data.recent_daily_coverage(days=1, dates=dates)
-        if not target_date:
-            return {
+        dates = self._recent_daily_target_dates(trade_date)
+        target_date = dates[-1] if dates else None
+        before = self.data.recent_daily_coverage(days=len(dates) or 1, dates=dates)
+        if not dates:
+            return self._json_safe({
                 "status": "NO_MARKET_DATE",
                 "message": "暂无可补齐的历史交易日",
-                "before": before,
-                "after": before,
-            }
+                "before": self._json_safe(before),
+                "after": self._json_safe(before),
+            })
         weakest = min(before["dates"], key=lambda row: row["coverage"], default=None)
         if weakest and weakest["coverage"] >= self.RECENT_DAILY_MIN_COVERAGE:
-            return {
+            return self._json_safe({
                 "status": "READY",
-                "message": f"{target_date.isoformat()} 收盘数据覆盖已达标",
-                "before": before,
-                "after": before,
-            }
+                "message": f"近 {len(dates)} 个交易日收盘数据覆盖已达标",
+                "before": self._json_safe(before),
+                "after": self._json_safe(before),
+            })
+        target_missing_date = weakest["trade_date"] if weakest else target_date
 
         def update_progress(snapshot: dict) -> None:
             run.summary_json = {
@@ -194,32 +203,42 @@ class DailyPlanService:
                 "recent_daily_backfill": {
                     **self._json_safe(snapshot),
                     "status": "RUNNING",
-                    "message": f"正在获取 {target_date.isoformat()} 收盘数据，请勿操作",
+                    "message": f"正在获取 {target_missing_date.isoformat()} 收盘数据，请勿操作",
                     "target_date": target_date.isoformat(),
+                    "target_dates": [item.isoformat() for item in dates],
                     "target_coverage": self.RECENT_DAILY_MIN_COVERAGE,
                 },
             }
             self.db.commit()
 
         result = self.data.backfill_recent_daily(
-            days=1,
-            limit=self.RECENT_DAILY_BATCH_LIMIT,
-            dates=dates,
+            days=len(dates),
+            limit=self.data.recommended_recent_daily_batch_limit(default_limit=self.RECENT_DAILY_BATCH_LIMIT),
+            dates=[target_missing_date],
             progress_callback=update_progress,
         )
-        after_date = (result.get("after") or {}).get("dates", [{}])[-1]
-        coverage = float(after_date.get("coverage") or 0)
-        return {
+        after = self.data.recent_daily_coverage(days=len(dates), dates=dates)
+        after_weakest = min(after["dates"], key=lambda row: row["coverage"], default={})
+        coverage = float(after_weakest.get("coverage") or 0)
+        return self._json_safe({
             **self._json_safe(result),
             "status": "READY" if coverage >= self.RECENT_DAILY_MIN_COVERAGE else "PARTIAL",
             "message": (
-                f"{target_date.isoformat()} 收盘数据覆盖已达标"
+                f"近 {len(dates)} 个交易日收盘数据覆盖已达标"
                 if coverage >= self.RECENT_DAILY_MIN_COVERAGE
-                else f"{target_date.isoformat()} 收盘数据仍未达标，可继续重新运行计划自动补齐"
+                else f"{after_weakest.get('trade_date', target_missing_date).isoformat()} 收盘数据仍未达标，可继续重新运行计划自动补齐"
             ),
             "target_date": target_date.isoformat(),
+            "target_dates": [item.isoformat() for item in dates],
             "target_coverage": self.RECENT_DAILY_MIN_COVERAGE,
-        }
+            "after": self._json_safe(after),
+        })
+
+    def _recent_daily_target_dates(self, trade_date: date) -> list[date]:
+        target_date = self.contexts.latest_signal_date(trade_date)
+        if not target_date:
+            return []
+        return [row["trade_date"] for row in self.data.recent_daily_coverage(days=self.RECENT_DAILY_WINDOW_DAYS, through_date=target_date)["dates"]]
 
     @staticmethod
     def _needs_recent_daily_backfill(run: DailyPlanRunRecord, steps: set[str]) -> bool:
@@ -227,6 +246,61 @@ class DailyPlanService:
             return True
         recent_status = ((run.summary_json or {}).get("recent_daily_backfill") or {}).get("status")
         return recent_status in {"MISSING", "PARTIAL", "RUNNING", "FAILED"}
+
+    def _prepare_history_backfill(self) -> dict[str, Any]:
+        target_bars = self.engine.profile.data.target_bars
+        batch_limit = self.engine.profile.data.history_backfill_batch
+        progress = self.data.backfill_progress(target_bars)
+        pending = int(progress.get("pending_symbols") or 0)
+        status = "READY" if pending == 0 else "DEFERRED"
+        lesson_note = (
+            "历史K线补齐不得阻塞每日荐股主链路。240秒超时说明外部历史API批量修复应改为后台任务，"
+            "日计划只做覆盖预检、记录缺口并继续执行策略扫描。"
+        )
+        self.db.add(
+            MarketDataBackfillEventRecord(
+                event_id=new_run_id(),
+                source="BAOSTOCK",
+                task_type="HISTORY_BACKFILL",
+                status=status,
+                batch_limit=batch_limit,
+                requested=min(pending, batch_limit),
+                completed=0,
+                failed=0,
+                inserted=0,
+                updated=0,
+                coverage_before=float(progress.get("bars_percentage") or 0) / 100,
+                coverage_after=float(progress.get("bars_percentage") or 0) / 100,
+                duration_ms=0,
+                lesson_note=lesson_note if pending else None,
+                stats_json={
+                    "mode": "DEFERRED_FROM_DAILY_PLAN",
+                    "target_bars": target_bars,
+                    "progress": progress,
+                    "next_action": (
+                        "后台或人工任务运行 CoreMarketDataService.backfill 小批量补齐"
+                        if pending
+                        else "历史深度已达标"
+                    ),
+                },
+            )
+        )
+        return {
+            "status": status,
+            "requested": min(pending, batch_limit),
+            "completed": 0,
+            "failed": 0,
+            "inserted": 0,
+            "updated": 0,
+            "improved": 0,
+            "progress": progress,
+            "message": (
+                "历史K线深度已达标"
+                if pending == 0
+                else "历史K线补齐已转为后台治理任务，避免阻塞每日荐股计划"
+            ),
+            "lesson_note": lesson_note if pending else None,
+        }
 
     def _json_safe(self, value: Any) -> Any:
         if isinstance(value, (date, datetime)):
@@ -272,6 +346,27 @@ class DailyPlanService:
         }
 
     def seed_strategies(self) -> None:
+        ReviewService(self.db).sync_forward_gate()
+        research_rows = {row["strategy_key"]: row for row in ResearchWorkspaceService(self.db).strategy_research()}
+        configured_keys = set(self.engine.profile.strategies)
+        removed_versions = self.db.scalars(
+            select(StrategyVersionRecord).where(
+                StrategyVersionRecord.version == self.engine.VERSION,
+                StrategyVersionRecord.strategy_key.notin_(configured_keys),
+                StrategyVersionRecord.retired_at.is_(None),
+            )
+        ).all()
+        for item in removed_versions:
+            item.status = "RETIRED"
+            item.retired_at = beijing_now()
+            backtest = {**(item.backtest_json or {})}
+            backtest["retired_reason"] = "策略已从当前配置删除：收益或互补价值不足。"
+            item.backtest_json = backtest
+        production_blockers = {
+            key: self._production_block_reason(row)
+            for key, row in research_rows.items()
+            if self._production_block_reason(row)
+        }
         for key, rule in self.engine.profile.strategies.items():
             versions = self.db.scalars(
                 select(StrategyVersionRecord).where(StrategyVersionRecord.strategy_key == key)
@@ -288,41 +383,109 @@ class DailyPlanService:
                 **rule.model_dump(mode="json"),
                 "profile": self.engine.profile_name,
                 "config_hash": self.engine.config_hash,
+                "strategy_config_hash": self.engine.strategy_config_hash(key),
                 "minimum_bars": self.engine.minimum_bars,
             }
+            status = "SHADOW" if rule.status == "ACTIVE" and key in production_blockers else rule.status
+            production_status_note = (
+                f"{production_blockers[key]}，运行库降为SHADOW，禁止进入正式荐股。"
+                if status != rule.status
+                else None
+            )
             if current is None:
+                holding_gate = (
+                    (research_rows.get(key) or {}).get("holding_window_audit") or {}
+                ).get("holding_recommendation")
+                holding_decision = (research_rows.get(key) or {}).get("holding_window_decision") or {}
+                holding_thesis = (research_rows.get(key) or {}).get("holding_window_thesis") or {}
                 self.db.add(
                     StrategyVersionRecord(
                         strategy_key=key,
                         version=self.engine.VERSION,
                         name=rule.name,
-                        status=rule.status,
+                        status=status,
                         parameters_json=parameters,
-                        backtest_json={"status": "REQUIRES_WALK_FORWARD"},
+                        backtest_json={
+                            "status": "REQUIRES_WALK_FORWARD",
+                            **({"production_status_note": production_status_note} if production_status_note else {}),
+                            **({"holding_window_gate": holding_gate} if holding_gate else {}),
+                            **({"holding_window_decision": holding_decision} if holding_decision else {}),
+                            **({"holding_window_thesis": holding_thesis} if holding_thesis else {}),
+                        },
                         source_note="参考本地WyckoffTradingAgent行为进行独立重写",
                         effective_from=date.today(),
                     )
                 )
             else:
                 current.name = rule.name
-                current.status = rule.status
+                current.status = status
                 current.parameters_json = parameters
+                backtest = {**(current.backtest_json or {})}
+                if production_status_note:
+                    backtest["production_status_note"] = production_status_note
+                else:
+                    backtest.pop("production_status_note", None)
+                holding_gate = (
+                    (research_rows.get(key) or {}).get("holding_window_audit") or {}
+                ).get("holding_recommendation")
+                holding_decision = (research_rows.get(key) or {}).get("holding_window_decision") or {}
+                holding_thesis = (research_rows.get(key) or {}).get("holding_window_thesis") or {}
+                if holding_gate:
+                    backtest["holding_window_gate"] = holding_gate
+                if holding_decision:
+                    backtest["holding_window_decision"] = holding_decision
+                if holding_thesis:
+                    backtest["holding_window_thesis"] = holding_thesis
+                current.backtest_json = backtest
                 current.retired_at = None
         self.db.commit()
+
+    def _production_block_reason(self, row: dict) -> str | None:
+        if ((row.get("capital_gate") or {}).get("status")) in {"CAPITAL_QUALITY_FAILED", "CAPITAL_SAMPLE_PENDING"}:
+            return "有限资金回放门禁未通过"
+        if ((row.get("recent_capital_gate") or {}).get("status")) in {
+            "CAPITAL_QUALITY_FAILED",
+            "CAPITAL_SAMPLE_PENDING",
+        }:
+            return "2025+资金回放门禁未通过"
+        if ((row.get("walk_forward_gate") or {}).get("status")) == "WALK_FORWARD_QUALITY_FAILED":
+            return "近期滚动前向路径门禁未通过"
+        return None
 
     def _scan(self, run: DailyPlanRunRecord, signal_date: date) -> None:
         self.seed_strategies()
         regime = self.market.calculate(signal_date)
+        route = (regime.evidence_json or {}).get("selection_route") or self.market.selection_route(signal_date)
         run.summary_json = {
             **run.summary_json,
             "signal_date": signal_date.isoformat(),
             "strategy_profile": self.engine.profile_name,
             "strategy_version": self.engine.VERSION,
             "strategy_config_hash": self.engine.config_hash,
+            "selection_route": route,
         }
         self._clear_unconfirmed_daily_theses(signal_date)
         if regime.regime in set(self.engine.profile.market.blocked_regimes):
-            run.summary_json = {**run.summary_json, "scan": {"blocked": True, "reason": regime.regime}}
+            paper = self._paper_observations(signal_date, reason=regime.regime)
+            run.summary_json = {
+                **run.summary_json,
+                "scan": {
+                    "blocked": True,
+                    "reason": regime.regime,
+                    "block_stage": "MARKET_GATE",
+                    "eligible": paper["eligible"],
+                    "source_eligible": paper.get("source_eligible", paper["eligible"]),
+                    "prefilter": paper.get("prefilter"),
+                    "matched": paper["matched"],
+                    "selected": 0,
+                    "shadow_matched": paper["shadow_matched"],
+                    "paper_observations": paper["created"],
+                    "production_strategy_keys": paper.get("production_strategy_keys") or [],
+                    "research_observation_keys": paper.get("research_observation_keys") or [],
+                    "paper_observation": paper,
+                    "explanation": self._market_gate_explanation(regime),
+                },
+            }
             return
         counts = (
             select(DailyBarRecord.symbol, func.count(DailyBarRecord.id).label("bars"))
@@ -347,6 +510,64 @@ class DailyPlanService:
         )
         candidates = []
         shadow_candidates = []
+        strategy_gates = self._strategy_quality_gates()
+        production_strategy_keys = {
+            key for key, gate in strategy_gates.items() if self._passes_strategy_quality_gate(gate)
+        }
+        research_observation_keys = {
+            key for key, gate in strategy_gates.items() if self._passes_research_observation_gate(gate)
+        }
+        observation_strategy_keys = production_strategy_keys | research_observation_keys
+        original_eligible = len(symbols)
+        route_blocked = self._route_blocks_production_strategies(
+            route.get("route_regime"),
+            production_strategy_keys,
+        )
+        if route.get("route_regime") == "REPAIR" or route_blocked:
+            _selected, _blocked, portfolio_gate = self._select_with_portfolio_capacity([])
+            explanation = self._strategy_scan_explanation(
+                original_eligible,
+                0,
+                0,
+                route=route,
+                route_blocked=route_blocked,
+                production_strategy_keys=production_strategy_keys,
+            )
+            run.summary_json = {
+                **run.summary_json,
+                "scan": {
+                    "eligible": original_eligible,
+                    "source_eligible": original_eligible,
+                    "prefilter": {
+                        "enabled": False,
+                        "reason": "SELECTION_ROUTE_BLOCKED",
+                        "strategy_keys": sorted(observation_strategy_keys),
+                        "source_eligible": original_eligible,
+                        "kept": original_eligible,
+                    },
+                    "matched": 0,
+                    "selected": 0,
+                    "shadow_matched": 0,
+                    "quality_blocked": 0,
+                    "capacity_blocked": 0,
+                    "portfolio_gate": portfolio_gate,
+                    "route_regime": route.get("route_regime"),
+                    "route_blocked": route_blocked,
+                    "production_strategy_keys": sorted(production_strategy_keys),
+                    "research_observation_keys": sorted(research_observation_keys),
+                    "block_stage": explanation.get("stage"),
+                    "primary_reason": explanation.get("primary_reason"),
+                    "explanation": explanation,
+                    "shadow_preview": [],
+                },
+            }
+            return
+        symbols, prefilter_summary = self._prefilter_symbols_for_production(
+            symbols,
+            signal_date,
+            observation_strategy_keys,
+        )
+        quality_blocked = 0
         event_adjustments = self.news.selection_adjustments(symbols)
         for symbol in symbols:
             bundle = self.contexts.build(symbol.symbol, symbol.industry_board, signal_date)
@@ -362,13 +583,23 @@ class DailyPlanService:
                 bundle.frame,
                 context=bundle.strategy_context,
                 include_shadow=True,
+                allowed_strategy_keys=production_strategy_keys,
             )
             active = [
-                signal for signal in signals if self.engine.profile.strategies[signal.strategy_key].status == "ACTIVE"
+                signal for signal in signals if signal.status != "SHADOW"
             ]
             shadow = [
-                signal for signal in signals if self.engine.profile.strategies[signal.strategy_key].status == "SHADOW"
+                signal for signal in signals if signal.status == "SHADOW"
             ]
+            gated_active = []
+            for signal in active:
+                gate = strategy_gates.get(signal.strategy_key) or {}
+                if not self._passes_strategy_quality_gate(gate):
+                    quality_blocked += 1
+                    shadow_candidates.append((signal.score, symbol, signal))
+                else:
+                    gated_active.append(signal)
+            active = gated_active
             if active:
                 event_evidence = event_adjustments.get(symbol.symbol) or {
                     "score_delta": 0,
@@ -377,14 +608,41 @@ class DailyPlanService:
                     "negative_titles": [],
                     "event_ids": [],
                 }
-                candidates.append((active[0].score + event_evidence["score_delta"], symbol, active[0], event_evidence))
+                ranking_score = self._candidate_ranking_score(
+                    active[0],
+                    event_evidence["score_delta"],
+                    strategy_gates.get(active[0].strategy_key) or {},
+                )
+                candidates.append((ranking_score["score"], symbol, active[0], event_evidence, ranking_score))
             if shadow:
                 shadow_candidates.append((shadow[0].score, symbol, shadow[0]))
-        selected = sorted(candidates, key=lambda item: item[0], reverse=True)[
-            : self.engine.profile.selection.maximum_recommendations
+        selected, capacity_blocked, portfolio_gate = self._select_with_portfolio_capacity(candidates, strategy_gates)
+        capital_actions = self._capital_actions_for_candidates(selected, portfolio_gate)
+        shadow_preview = [
+            {
+                "symbol": symbol.symbol,
+                "name": symbol.name,
+                "strategy_key": signal.strategy_key,
+                "score": signal.score,
+            }
+            for _, symbol, signal in sorted(shadow_candidates, key=lambda item: item[0], reverse=True)[
+                : self.engine.profile.selection.maximum_recommendations
+            ]
         ]
-        self._fetch_candidate_snapshots(run.trade_date, [symbol.symbol for _, symbol, _, _ in selected])
-        for adjusted_score, symbol, signal, event_evidence in selected:
+        shadow_preview.extend(
+            {
+                "symbol": symbol.symbol,
+                "name": symbol.name,
+                "strategy_key": signal.strategy_key,
+                "score": signal.score,
+                "reason": reason,
+            }
+            for reason, _, symbol, signal, *_ in capacity_blocked[
+                : self.engine.profile.selection.maximum_recommendations
+            ]
+        )
+        self._fetch_candidate_snapshots(run.trade_date, [symbol.symbol for _, symbol, *_ in selected])
+        for adjusted_score, symbol, signal, event_evidence, ranking_score in selected:
             existing = self.db.scalar(
                 select(TradeThesisRecord).where(
                     TradeThesisRecord.symbol == symbol.symbol,
@@ -409,6 +667,7 @@ class DailyPlanService:
                     else "WAITING"
                 )
             hard_risks = self.news.hard_risks(symbol.symbol)
+            holding_window_gate = (strategy_gates.get(signal.strategy_key) or {}).get("holding_window_gate") or {}
             counter_evidence = list(signal.counter_evidence)
             reasons = list(signal.reasons)
             reasons.extend(f"已核验正向事件：{title}" for title in event_evidence["positive_titles"])
@@ -416,6 +675,13 @@ class DailyPlanService:
             if hard_risks:
                 status = "CANCELLED"
                 counter_evidence.extend(f"官方高风险事件：{item['title']}" for item in hard_risks[:3])
+            holding_window_decision = (
+                (strategy_gates.get(signal.strategy_key) or {}).get("holding_window_decision") or {}
+            )
+            holding_window_thesis = (
+                (strategy_gates.get(signal.strategy_key) or {}).get("holding_window_thesis") or {}
+            )
+            forward_validation = self._forward_validation_eligibility(run.trade_date, signal_date)
             self.db.add(
                 TradeThesisRecord(
                     thesis_id=new_run_id(),
@@ -425,6 +691,10 @@ class DailyPlanService:
                     origin="DAILY_PLAN",
                     strategy_key=signal.strategy_key,
                     strategy_version=signal.strategy_version,
+                    strategy_family=signal.strategy_key,
+                    route_regime=(signal.features.get("strategy_context") or {}).get("route_regime"),
+                    filter_version=signal.strategy_version,
+                    market_breadth_60=(signal.features.get("strategy_context") or {}).get("market_breadth_60"),
                     signal_date=signal_date,
                     status=status,
                     score=adjusted_score,
@@ -440,39 +710,818 @@ class DailyPlanService:
                     valid_until=valid_until(signal_date),
                     reasons_json=reasons,
                     counter_evidence_json=counter_evidence,
-                    features_json={**signal.features, "event_evidence": event_evidence},
+                    features_json={
+                        **signal.features,
+                        "event_evidence": event_evidence,
+                        "capital_action": capital_actions.get(symbol.symbol) or {},
+                        "holding_window_gate": holding_window_gate,
+                        "holding_window_decision": holding_window_decision,
+                        "holding_window_thesis": holding_window_thesis,
+                        "forward_validation_eligible": forward_validation["eligible"],
+                        "forward_validation_source": forward_validation["source"],
+                        "forward_validation_note": forward_validation["note"],
+                        "ranking_score": ranking_score,
+                        "plan_trade_date": run.trade_date.isoformat(),
+                    },
                 )
             )
         self.db.commit()
+        scan_block_stage = (
+            "SELECTION_ROUTE"
+            if route.get("route_regime") == "REPAIR" or (route_blocked and not candidates and not selected)
+            else None
+            if selected
+            else "STRATEGY_FILTER"
+        )
         run.summary_json = {
             **run.summary_json,
             "scan": {
                 "eligible": len(symbols),
+                "source_eligible": original_eligible,
+                "prefilter": prefilter_summary,
                 "matched": len(candidates),
                 "selected": len(selected),
                 "shadow_matched": len(shadow_candidates),
-                "shadow_preview": [
-                    {
-                        "symbol": symbol.symbol,
-                        "name": symbol.name,
-                        "strategy_key": signal.strategy_key,
-                        "score": signal.score,
-                    }
-                    for _, symbol, signal in sorted(shadow_candidates, key=lambda item: item[0], reverse=True)[
-                        : self.engine.profile.selection.maximum_recommendations
-                    ]
-                ],
+                "quality_blocked": quality_blocked,
+                "capacity_blocked": len(capacity_blocked),
+                "portfolio_gate": portfolio_gate,
+                "route_regime": route.get("route_regime"),
+                "route_blocked": route_blocked,
+                "production_strategy_keys": sorted(production_strategy_keys),
+                "research_observation_keys": sorted(research_observation_keys),
+                "block_stage": scan_block_stage,
+                "explanation": self._strategy_scan_explanation(
+                    len(symbols),
+                    len(candidates),
+                    len(selected),
+                    route=route,
+                    route_blocked=route_blocked,
+                    production_strategy_keys=production_strategy_keys,
+                ),
+                "shadow_preview": shadow_preview,
             },
         }
+        explanation = run.summary_json["scan"]["explanation"]
+        run.summary_json["scan"]["primary_reason"] = explanation.get("primary_reason")
+        run.summary_json["scan"]["block_stage"] = explanation.get("stage") or scan_block_stage
+
+    def _forward_validation_eligibility(self, plan_trade_date: date, signal_date: date) -> dict[str, Any]:
+        run_created_date = beijing_today()
+        run_signal_date = signal_date
+        run = self.db.scalar(select(DailyPlanRunRecord).where(DailyPlanRunRecord.trade_date == plan_trade_date))
+        if run and run.created_at:
+            run_created_date = run.created_at.date()
+        if run and (run.summary_json or {}).get("signal_date"):
+            run_signal_date = date.fromisoformat((run.summary_json or {})["signal_date"])
+        eligible = run_created_date == plan_trade_date and run_signal_date == signal_date
+        return {
+            "eligible": eligible,
+            "source": "LIVE_DAILY_PLAN" if eligible else "HISTORICAL_PLAN_REPLAY",
+            "run_created_date": run_created_date.isoformat(),
+            "run_signal_date": run_signal_date.isoformat(),
+            "note": (
+                "按真实计划日运行并使用该计划信号日生成，可计入正式前向门禁。"
+                if eligible
+                else "历史补跑、补录或非该计划信号日样本，不解锁正式前向门禁。"
+            ),
+        }
+
+    def _route_blocks_production_strategies(self, route_regime: str | None, strategy_keys: set[str]) -> bool:
+        if not route_regime or not strategy_keys:
+            return False
+        rules = [self.engine.profile.strategies[key] for key in strategy_keys if key in self.engine.profile.strategies]
+        if not rules:
+            return False
+        return all(rule.allowed_route_regimes and route_regime not in rule.allowed_route_regimes for rule in rules)
+
+    def _prefilter_symbols_for_production(
+        self,
+        symbols: list[SymbolUniverseRecord],
+        signal_date: date,
+        production_strategy_keys: set[str],
+    ) -> tuple[list[SymbolUniverseRecord], dict[str, Any]]:
+        if not production_strategy_keys or not symbols:
+            return symbols, {
+                "enabled": False,
+                "reason": "NO_PRODUCTION_KEY_OR_EMPTY_UNIVERSE",
+                "strategy_keys": sorted(production_strategy_keys),
+                "source_eligible": len(symbols),
+                "kept": len(symbols),
+            }
+        if production_strategy_keys != {"WEAK_SUPPORT_RECLAIM"}:
+            allowed_groups: set[str] = set()
+            for key in production_strategy_keys:
+                rule = self.engine.profile.strategies.get(key)
+                if rule and rule.allowed_sector_groups:
+                    allowed_groups.update(rule.allowed_sector_groups)
+            if not allowed_groups:
+                return symbols, {
+                    "enabled": False,
+                    "reason": "NO_SECTOR_GROUP_RULE",
+                    "strategy_keys": sorted(production_strategy_keys),
+                    "source_eligible": len(symbols),
+                    "kept": len(symbols),
+                }
+            kept_symbols = [
+                symbol
+                for symbol in symbols
+                if AnalysisContextService._sector_group(symbol.industry_board) in allowed_groups
+            ]
+            return kept_symbols, {
+                "enabled": True,
+                "reason": "SECTOR_GROUP_PREFILTER",
+                "strategy_keys": sorted(production_strategy_keys),
+                "allowed_sector_groups": sorted(allowed_groups),
+                "source_eligible": len(symbols),
+                "kept": len(kept_symbols),
+                "rejected": {"sector_group": len(symbols) - len(kept_symbols)},
+            }
+        rule = self.engine.profile.strategies["WEAK_SUPPORT_RECLAIM"]
+        indicators = self.engine.profile.indicators
+        symbols_by_code = {symbol.symbol: symbol for symbol in symbols}
+        rows = self.db.execute(
+            select(
+                DailyBarRecord.symbol,
+                DailyBarRecord.trade_date,
+                DailyBarRecord.high,
+                DailyBarRecord.low,
+                DailyBarRecord.close,
+                DailyBarRecord.trade_status,
+                DailyBarRecord.is_st,
+            )
+            .where(
+                DailyBarRecord.symbol.in_(symbols_by_code),
+                DailyBarRecord.trade_date <= signal_date,
+                DailyBarRecord.trade_date >= signal_date - timedelta(days=260),
+                DailyBarRecord.quality_status == "VALID",
+            )
+            .order_by(DailyBarRecord.symbol, DailyBarRecord.trade_date)
+        ).all()
+        bars_by_symbol: dict[str, list[Any]] = {}
+        for row in rows:
+            bars_by_symbol.setdefault(row.symbol, []).append(row)
+
+        production = load_research_data_config().production
+        kept_symbols = []
+        rejected = {
+            "insufficient_recent_bars": 0,
+            "not_trading": 0,
+            "st": 0,
+            "support_test": 0,
+            "support_reclaim": 0,
+            "drawdown_60": 0,
+            "price_position_60": 0,
+        }
+        for symbol in symbols:
+            bars = bars_by_symbol.get(symbol.symbol) or []
+            if len(bars) < self.engine.minimum_bars:
+                rejected["insufficient_recent_bars"] += 1
+                continue
+            latest = bars[-1]
+            if str(latest.trade_status or "UNKNOWN") != production.required_trade_status:
+                rejected["not_trading"] += 1
+                continue
+            if production.exclude_st and bool(latest.is_st):
+                rejected["st"] += 1
+                continue
+            support_bars = bars[-indicators.support_window - 1 : -1]
+            structure_bars = bars[-indicators.structure_window :]
+            pullback_bars = bars[-indicators.pullback_window :]
+            if not support_bars or not structure_bars or not pullback_bars:
+                rejected["insufficient_recent_bars"] += 1
+                continue
+            support20 = min(float(bar.low) for bar in support_bars)
+            pullback_low = min(float(bar.low) for bar in pullback_bars)
+            close = float(latest.close)
+            low60 = min(float(bar.low) for bar in structure_bars)
+            high60 = max(float(bar.high) for bar in structure_bars)
+            price_position_60 = (close - low60) / max(high60 - low60, 1e-12)
+            drawdown_60 = close / max(high60, 1e-12) - 1
+            if not pullback_low < support20 * (1 + rule.spring_support_tolerance):
+                rejected["support_test"] += 1
+                continue
+            if not close > support20:
+                rejected["support_reclaim"] += 1
+                continue
+            if not drawdown_60 >= rule.minimum_drawdown_60:
+                rejected["drawdown_60"] += 1
+                continue
+            if not price_position_60 <= rule.maximum_price_position_60:
+                rejected["price_position_60"] += 1
+                continue
+            kept_symbols.append(symbol)
+
+        return kept_symbols, {
+            "enabled": True,
+            "strategy_keys": sorted(production_strategy_keys),
+            "source_eligible": len(symbols),
+            "kept": len(kept_symbols),
+            "rejected": rejected,
+        }
+
+    def _select_with_portfolio_capacity(
+        self,
+        candidates: list[tuple],
+        strategy_gates: dict[str, dict] | None = None,
+    ) -> tuple[list[tuple], list[tuple], dict]:
+        open_positions = self.db.scalars(select(PositionRecord).where(PositionRecord.status == "OPEN")).all()
+        held_symbols = {position.symbol for position in open_positions}
+        used_position_pct = sum(float(position.position_pct or 0) for position in open_positions)
+        sector_pct: dict[str, float] = {}
+        for position in open_positions:
+            if position.sector:
+                sector_pct[position.sector] = sector_pct.get(position.sector, 0.0) + float(position.position_pct or 0)
+        remaining_slots = max(0, MAX_POSITIONS - len(open_positions))
+        available_pct = max(0.0, 100.0 - used_position_pct)
+        selected = []
+        blocked = []
+        planned_sector_pct = dict(sector_pct)
+        for item in sorted(candidates, key=lambda value: value[0], reverse=True):
+            _, symbol, signal, *_ = item
+            planned_pct = self._planned_position_pct(signal)
+            reason = None
+            if symbol.symbol in held_symbols:
+                reason = "已持有该标的，优先执行持仓动作"
+            elif len(selected) >= min(self.engine.profile.selection.maximum_recommendations, remaining_slots):
+                reason = "持仓数量已达当日可新增上限"
+            elif planned_pct > available_pct - sum(self._planned_position_pct(row[2]) for row in selected):
+                reason = "剩余可用仓位不足"
+            elif symbol.industry_board and planned_sector_pct.get(symbol.industry_board, 0.0) + planned_pct > MAX_SECTOR_POSITION_PCT:
+                reason = "同板块仓位将超过上限"
+            if reason:
+                blocked.append((reason, *item))
+                continue
+            selected.append(item)
+            if symbol.industry_board:
+                planned_sector_pct[symbol.industry_board] = planned_sector_pct.get(symbol.industry_board, 0.0) + planned_pct
+        strategy_gates = strategy_gates or self._strategy_quality_gates()
+        return selected, blocked, {
+            "open_positions": len(open_positions),
+            "max_positions": MAX_POSITIONS,
+            "remaining_slots": remaining_slots,
+            "used_position_pct": used_position_pct,
+            "available_position_pct": available_pct,
+            "max_single_position_pct": MAX_SINGLE_POSITION_PCT,
+            "max_sector_position_pct": MAX_SECTOR_POSITION_PCT,
+            "hold_scores": [self._hold_score(position, strategy_gates=strategy_gates) for position in open_positions],
+            "switch_candidates": self._switch_candidates(candidates, open_positions, strategy_gates),
+        }
+
+    def _capital_actions_for_candidates(self, selected: list[tuple], portfolio_gate: dict) -> dict[str, dict]:
+        switch_by_symbol = {
+            item["candidate_symbol"]: item for item in (portfolio_gate.get("switch_candidates") or [])
+        }
+        open_positions = int(portfolio_gate.get("open_positions") or 0)
+        remaining_slots = int(portfolio_gate.get("remaining_slots") or 0)
+        output: dict[str, dict] = {}
+        for adjusted_score, symbol, signal, *_ in selected:
+            planned_pct = self._planned_position_pct(signal)
+            switch = switch_by_symbol.get(symbol.symbol)
+            if switch and switch.get("verdict") == "REVIEW_SWITCH":
+                action = "REVIEW_SWITCH"
+                message = f"相对持仓 {switch.get('against_symbol')} 有优势，需人工评估换仓"
+            elif switch and switch.get("verdict") == "WATCH_SWITCH":
+                action = "WATCH_SWITCH"
+                message = f"相对持仓 {switch.get('against_symbol')} 有优势，但当前持仓未触发退出，仅列入替换观察"
+            elif remaining_slots <= 0:
+                action = "WAIT_CAPACITY"
+                message = "无新增持仓名额，需先处理已有持仓"
+            elif switch and switch.get("verdict") == "KEEP_CURRENT":
+                action = "BUY_ONLY_IF_CAPACITY"
+                message = "可新开小仓，但不建议为它替换当前持仓"
+            else:
+                action = "BUY_CANDIDATE"
+                message = "仓位与持仓上限允许，可等待触发后人工确认"
+            output[symbol.symbol] = {
+                "action": action,
+                "message": message,
+                "planned_position_pct": planned_pct,
+                "open_positions": open_positions,
+                "remaining_slots": remaining_slots,
+                "switch_candidate": switch or {},
+                "candidate_score": adjusted_score,
+            }
+        return output
+
+    def _planned_position_pct(self, signal) -> float:
+        risk_control = (signal.features or {}).get("risk_control") if isinstance(signal.features, dict) else None
+        if isinstance(risk_control, dict) and risk_control.get("max_position_pct") is not None:
+            return min(float(risk_control["max_position_pct"]), MAX_SINGLE_POSITION_PCT)
+        return min(10.0, MAX_SINGLE_POSITION_PCT)
+
+    def _hold_score(self, position: PositionRecord, strategy_gates: dict[str, dict] | None = None) -> dict:
+        thesis = self.db.scalar(select(TradeThesisRecord).where(TradeThesisRecord.thesis_id == position.thesis_id))
+        strategy_gates = strategy_gates or {}
+        action = position.latest_action or "HOLD"
+        action_penalty = {
+            "STRUCTURE_EXIT": 35,
+            "RISK_EXIT": 35,
+            "TIME_EXIT": 25,
+            "TAKE_PROFIT": 15,
+            "TRIM": 10,
+            "RAISE_STOP": 0,
+            "HOLD": 0,
+        }.get(action, 0)
+        base_score = float(thesis.score if thesis else 60)
+        unrealized_pct = (
+            (position.current_price / position.average_cost - 1) * 100
+            if position.current_price and position.average_cost
+            else 0.0
+        )
+        upside_to_target_pct = (
+            (position.take_profit_1 / position.current_price - 1) * 100
+            if position.current_price and position.take_profit_1
+            else None
+        )
+        stop_distance_pct = (
+            (position.current_price / position.stop_loss - 1) * 100
+            if position.current_price and position.stop_loss
+            else None
+        )
+        cushion = max(-10.0, min(10.0, unrealized_pct)) * 0.35
+        trend_bonus = 0.0
+        if action in {"HOLD", "RAISE_STOP"}:
+            if upside_to_target_pct is not None and 0 <= upside_to_target_pct <= 4:
+                trend_bonus += 6.0
+            if stop_distance_pct is not None and stop_distance_pct >= 8:
+                trend_bonus += 4.0
+        strategy_hold_quality = self._position_strategy_quality_bonus(thesis, strategy_gates)
+        hold_score = max(
+            0.0,
+            min(110.0, base_score + cushion + trend_bonus + strategy_hold_quality["hold_strategy_bonus"] - action_penalty),
+        )
+        return {
+            "symbol": position.symbol,
+            "name": position.name,
+            "strategy_key": thesis.strategy_key if thesis else None,
+            "route_regime": thesis.route_regime if thesis else None,
+            "latest_action": action,
+            "base_score": base_score,
+            "unrealized_pct": unrealized_pct,
+            "upside_to_target_pct": upside_to_target_pct,
+            "stop_distance_pct": stop_distance_pct,
+            "trend_bonus": trend_bonus,
+            **strategy_hold_quality,
+            "hold_score": hold_score,
+        }
+
+    def _position_strategy_quality_bonus(
+        self,
+        thesis: TradeThesisRecord | None,
+        strategy_gates: dict[str, dict],
+    ) -> dict:
+        if thesis is None:
+            return {
+                "hold_strategy_bonus": 0.0,
+                "hold_strategy_managed_win_rate": None,
+                "hold_strategy_managed_average_return": None,
+                "hold_route_recent_gate": None,
+                "hold_route_stability_bonus": 0.0,
+            }
+        gate = strategy_gates.get(thesis.strategy_key) or {}
+        strategy_quality = self._strategy_quality_bonus(gate, route_regime=thesis.route_regime)
+        managed_win_rate = strategy_quality.get("strategy_managed_win_rate")
+        managed_average_return = strategy_quality.get("strategy_managed_average_return")
+        bonus = 0.0
+        if managed_win_rate is not None:
+            bonus += max(-4.0, min(4.0, (float(managed_win_rate) - 55.0) * 0.22))
+        if managed_average_return is not None:
+            bonus += max(-3.0, min(3.0, float(managed_average_return) * 0.45))
+        route_bonus = max(-2.0, min(2.0, float(strategy_quality.get("route_stability_bonus") or 0) * 0.35))
+        bonus += route_bonus
+        if thesis.status in {"CANCELLED", "EXPIRED"}:
+            bonus -= 5.0
+        return {
+            "hold_strategy_bonus": bonus,
+            "hold_strategy_managed_win_rate": managed_win_rate,
+            "hold_strategy_managed_average_return": managed_average_return,
+            "hold_route_recent_gate": strategy_quality.get("route_recent_gate"),
+            "hold_route_stability_bonus": route_bonus,
+        }
+
+    def _switch_candidates(
+        self,
+        candidates: list[tuple],
+        open_positions: list[PositionRecord],
+        strategy_gates: dict[str, dict] | None = None,
+    ) -> list[dict]:
+        if not candidates or not open_positions:
+            return []
+        strategy_gates = strategy_gates or {}
+        hold_scores = sorted(
+            (self._hold_score(position, strategy_gates=strategy_gates) for position in open_positions),
+            key=lambda item: item["hold_score"],
+        )
+        weakest = hold_scores[0]
+        output = []
+        for adjusted_score, symbol, signal, *_ in sorted(candidates, key=lambda item: item[0], reverse=True)[:5]:
+            candidate_score = self._candidate_switch_score(adjusted_score, signal, strategy_gates.get(signal.strategy_key) or {})
+            advantage = float(candidate_score["switch_score"]) - float(weakest["hold_score"])
+            exit_triggered = weakest["latest_action"] in {"STRUCTURE_EXIT", "RISK_EXIT", "TIME_EXIT"}
+            if exit_triggered and advantage >= 8:
+                verdict = "REVIEW_SWITCH"
+                reason = "当前持仓已触发退出信号，新候选有明显优势，可人工评估换仓"
+            elif advantage >= 18:
+                verdict = "REVIEW_SWITCH"
+                reason = "新候选优势极强，即使持仓未触发退出也需要人工复核替换"
+            elif advantage >= 8:
+                verdict = "WATCH_SWITCH"
+                reason = "新候选有优势，但持仓未触发退出，先列入替换观察"
+            else:
+                verdict = "KEEP_CURRENT"
+                reason = "新候选优势不足，继续持有当前仓位"
+            output.append(
+                {
+                    "candidate_symbol": symbol.symbol,
+                    "candidate_name": symbol.name,
+                    "candidate_score": adjusted_score,
+                    "candidate_switch_score": candidate_score["switch_score"],
+                    "candidate_risk_reward": candidate_score["risk_reward"],
+                    "candidate_quality_bonus": candidate_score["quality_bonus"],
+                    "candidate_strategy": signal.strategy_key,
+                    "against_symbol": weakest["symbol"],
+                    "against_name": weakest["name"],
+                    "against_action": weakest["latest_action"],
+                    "against_hold_score": weakest["hold_score"],
+                    "against_strategy": weakest.get("strategy_key"),
+                    "against_route_regime": weakest.get("route_regime"),
+                    "against_strategy_bonus": weakest.get("hold_strategy_bonus"),
+                    "against_route_recent_gate": weakest.get("hold_route_recent_gate"),
+                    "advantage": advantage,
+                    "exit_triggered": exit_triggered,
+                    "verdict": verdict,
+                    "reason": reason,
+                }
+            )
+        return output
+
+    def _candidate_switch_score(self, adjusted_score: float, signal, gate: dict) -> dict:
+        risk = max(signal.reference_price - signal.stop_loss, 0.01)
+        reward = max(signal.take_profit_1 - signal.reference_price, 0.0)
+        risk_reward = reward / risk
+        rr_bonus = max(-4.0, min(6.0, (risk_reward - 1.5) * 4))
+        route_regime = (signal.features.get("strategy_context") or {}).get("route_regime")
+        if route_regime is None:
+            routes = ((gate.get("complementarity") or {}).get("routes")) or []
+            if len(routes) == 1:
+                route_regime = routes[0].get("key")
+        strategy_quality = self._strategy_quality_bonus(gate, route_regime=route_regime)
+        quality_bonus = strategy_quality["quality_bonus"]
+        switch_score = max(0.0, min(110.0, float(adjusted_score) + rr_bonus + quality_bonus))
+        return {
+            "switch_score": switch_score,
+            "risk_reward": risk_reward,
+            **strategy_quality,
+        }
+
+    def _candidate_ranking_score(self, signal, event_delta: float, gate: dict) -> dict:
+        route_regime = (signal.features.get("strategy_context") or {}).get("route_regime")
+        if route_regime is None:
+            routes = ((gate.get("complementarity") or {}).get("routes")) or []
+            if len(routes) == 1:
+                route_regime = routes[0].get("key")
+        strategy_quality = self._strategy_quality_bonus(
+            gate,
+            route_regime=route_regime,
+        )
+        score = max(0.0, min(110.0, float(signal.score) + float(event_delta or 0) + strategy_quality["quality_bonus"]))
+        return {
+            "score": score,
+            "base_score": signal.score,
+            "event_delta": event_delta,
+            **strategy_quality,
+        }
+
+    def _strategy_quality_bonus(self, gate: dict, *, route_regime: str | None = None) -> dict:
+        quality_bonus = 0.0
+        if gate.get("walk_forward_status") == "MANUAL_REVIEW_REQUIRED":
+            quality_bonus += 3.0
+        if gate.get("shadow_gate") == "PASSED":
+            quality_bonus += 2.0
+        managed_win_rate = gate.get("managed_win_rate")
+        managed_average_return = gate.get("managed_average_return")
+        win_rate = gate.get("win_rate_20d")
+        average_return = gate.get("average_return_20d")
+        holding_thesis = gate.get("holding_window_thesis") or {}
+        if managed_win_rate is not None:
+            quality_bonus += max(-6.0, min(6.0, (float(managed_win_rate) - 50.0) * 0.35))
+        if managed_average_return is not None:
+            quality_bonus += max(-5.0, min(5.0, float(managed_average_return) * 0.8))
+        if holding_thesis.get("can_hold_full_window") is True:
+            quality_bonus += 2.0
+        elif holding_thesis.get("code") == "MANAGED_WINDOW_REQUIRED":
+            quality_bonus -= 1.5
+        near_full_ratio = holding_thesis.get("near_full_window_sample_ratio")
+        if near_full_ratio is not None:
+            quality_bonus += max(-2.0, min(2.0, (float(near_full_ratio) - 50.0) * 0.05))
+        if managed_win_rate is None and win_rate is not None:
+            quality_bonus += max(-3.0, min(3.0, (float(win_rate) - 50.0) * 0.18))
+        if managed_average_return is None and average_return is not None:
+            quality_bonus += max(-2.5, min(2.5, float(average_return) * 0.4))
+        route_stability = self._route_stability_bonus(gate, route_regime=route_regime)
+        quality_bonus += route_stability["route_stability_bonus"]
+        return {
+            "quality_bonus": quality_bonus,
+            "strategy_win_rate_20d": win_rate,
+            "strategy_average_return_20d": average_return,
+            "strategy_managed_win_rate": managed_win_rate,
+            "strategy_managed_average_return": managed_average_return,
+            "holding_window_thesis": holding_thesis,
+            "strategy_metric_source": gate.get("metric_source"),
+            **route_stability,
+        }
+
+    @staticmethod
+    def _route_stability_bonus(gate: dict, *, route_regime: str | None = None) -> dict:
+        routes = (gate.get("complementarity") or {}).get("routes") or []
+        route_row = next((row for row in routes if row.get("key") == route_regime), None)
+        recent_gate = (route_row or {}).get("recent_gate") or {}
+        recent_win_rate = recent_gate.get("managed_win_rate")
+        recent_average_return = recent_gate.get("managed_average_return")
+        recent_status = recent_gate.get("status")
+        if recent_status == "PASSED":
+            bonus = 1.5
+            if recent_win_rate is not None:
+                bonus += max(0.0, min(3.0, (float(recent_win_rate) - 55.0) * 0.12))
+            if recent_average_return is not None:
+                bonus += max(0.0, min(2.0, float(recent_average_return) * 0.35))
+        elif recent_status in {"FAILED", "RETURN_ONLY"}:
+            bonus = -4.0
+        elif recent_status == "SAMPLE_PENDING":
+            bonus = -1.0
+        else:
+            bonus = 0.0
+        return {
+            "route_regime": route_regime,
+            "route_recent_gate": recent_status,
+            "route_recent_managed_win_rate": recent_win_rate,
+            "route_recent_managed_average_return": recent_average_return,
+            "route_stability_bonus": bonus,
+        }
+
+    def _paper_observations(self, signal_date: date, *, reason: str) -> dict[str, Any]:
+        counts = (
+            select(DailyBarRecord.symbol, func.count(DailyBarRecord.id).label("bars"))
+            .where(DailyBarRecord.trade_date <= signal_date)
+            .group_by(DailyBarRecord.symbol)
+            .having(func.count(DailyBarRecord.id) >= self.engine.minimum_bars)
+            .subquery()
+        )
+        symbols = (
+            self.db.execute(
+                select(SymbolUniverseRecord)
+                .join(counts, counts.c.symbol == SymbolUniverseRecord.symbol)
+                .where(
+                    SymbolUniverseRecord.listed_status.in_(
+                        load_research_data_config().production.allowed_listed_statuses
+                    ),
+                    SymbolUniverseRecord.market.in_(load_research_data_config().universe.strategy_markets),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        strategy_gates = self._strategy_quality_gates()
+        production_strategy_keys = {
+            key for key, gate in strategy_gates.items() if self._passes_strategy_quality_gate(gate)
+        }
+        research_observation_keys = {
+            key for key, gate in strategy_gates.items() if self._passes_research_observation_gate(gate)
+        }
+        observation_strategy_keys = production_strategy_keys | research_observation_keys
+        original_eligible = len(symbols)
+        symbols, prefilter_summary = self._prefilter_symbols_for_production(
+            symbols,
+            signal_date,
+            observation_strategy_keys,
+        )
+        candidates = []
+        shadow_matched = 0
+        for symbol in symbols:
+            bundle = self.contexts.build(symbol.symbol, symbol.industry_board, signal_date)
+            if bundle.frame.empty:
+                continue
+            latest = bundle.frame.iloc[-1]
+            production = load_research_data_config().production
+            if str(latest.get("trade_status") or "UNKNOWN") != production.required_trade_status:
+                continue
+            if production.exclude_st and str(latest.get("is_st")).strip().lower() in {"true", "1"}:
+                continue
+            signals = self.engine.analyze(
+                bundle.frame,
+                context=bundle.strategy_context,
+                include_shadow=True,
+                allowed_strategy_keys=observation_strategy_keys,
+            )
+            for signal in signals:
+                if signal.status == "SHADOW":
+                    shadow_matched += 1
+                    continue
+                gate = strategy_gates.get(signal.strategy_key) or {}
+                production_ready = self._passes_strategy_quality_gate(gate)
+                research_observation = signal.strategy_key in research_observation_keys
+                if not production_ready and not research_observation:
+                    shadow_matched += 1
+                    continue
+                candidates.append((signal.score, symbol, signal, research_observation))
+                break
+        selected = sorted(candidates, key=lambda item: item[0], reverse=True)[
+            : self.engine.profile.selection.maximum_recommendations
+        ]
+        created = 0
+        for score, symbol, signal, research_observation in selected:
+            existing = self.db.scalar(
+                select(TradeThesisRecord).where(
+                    TradeThesisRecord.symbol == symbol.symbol,
+                    TradeThesisRecord.signal_date == signal_date,
+                    TradeThesisRecord.strategy_key == signal.strategy_key,
+                )
+            )
+            if existing:
+                continue
+            self.db.add(
+                self._thesis_from_signal(
+                    symbol,
+                    signal,
+                    signal_date,
+                    score=score,
+                    status="PAPER_BLOCKED",
+                    origin="PAPER_OBSERVATION",
+                    reasons=[*signal.reasons, f"市场总闸{reason}拦截，记录为纸面观察样本"],
+                    counter_evidence=[*signal.counter_evidence, "纸面观察样本不能确认买入"],
+                    features={
+                        **signal.features,
+                        "holding_window_gate": gate.get("holding_window_gate") or {},
+                        "paper_observation": {
+                            "blocked_by": reason,
+                            "observation_gate": "RESEARCH_OBSERVATION"
+                            if research_observation
+                            else "PRODUCTION_QUALITY_PASSED",
+                        },
+                    },
+                )
+            )
+            created += 1
+        if created:
+            self.db.commit()
+        return {
+            "eligible": len(symbols),
+            "source_eligible": original_eligible,
+            "prefilter": prefilter_summary,
+            "matched": len(candidates),
+            "shadow_matched": shadow_matched,
+            "created": created,
+            "production_strategy_keys": sorted(production_strategy_keys),
+            "research_observation_keys": sorted(research_observation_keys),
+        }
+
+    def _thesis_from_signal(
+        self,
+        symbol: SymbolUniverseRecord,
+        signal,
+        signal_date: date,
+        *,
+        score: float,
+        status: str,
+        origin: str,
+        reasons: list[str],
+        counter_evidence: list[str],
+        features: dict,
+    ) -> TradeThesisRecord:
+        features = {
+            **features,
+            "strategy_config_hash": self.engine.strategy_config_hash(signal.strategy_key),
+            "profile_config_hash": self.engine.config_hash,
+        }
+        return TradeThesisRecord(
+            thesis_id=new_run_id(),
+            symbol=symbol.symbol,
+            name=symbol.name,
+            sector=symbol.industry_board,
+            origin=origin,
+            strategy_key=signal.strategy_key,
+            strategy_version=signal.strategy_version,
+            strategy_family=signal.strategy_key,
+            route_regime=(signal.features.get("strategy_context") or {}).get("route_regime"),
+            filter_version=signal.strategy_version,
+            market_breadth_60=(signal.features.get("strategy_context") or {}).get("market_breadth_60"),
+            signal_date=signal_date,
+            status=status,
+            score=score,
+            reference_price=signal.reference_price,
+            entry_low=signal.entry_low,
+            entry_high=signal.entry_high,
+            stop_loss=signal.stop_loss,
+            take_profit_1=signal.take_profit_1,
+            take_profit_2=signal.take_profit_2,
+            expected_return=(signal.take_profit_1 / signal.reference_price - 1) * 100,
+            expected_drawdown=(signal.stop_loss / signal.reference_price - 1) * 100,
+            max_holding_days=signal.max_holding_days,
+            valid_until=valid_until(signal_date),
+            reasons_json=reasons,
+            counter_evidence_json=counter_evidence,
+            features_json=features,
+        )
+
+    def _strategy_quality_gates(self) -> dict[str, dict]:
+        rows = self.db.scalars(
+            select(StrategyVersionRecord).where(
+                StrategyVersionRecord.version == self.engine.VERSION,
+                StrategyVersionRecord.retired_at.is_(None),
+            )
+        ).all()
+        gates = {
+            row.strategy_key: {
+                "strategy_status": row.status,
+                "forward_status": ((row.backtest_json or {}).get("forward_gate") or {}).get("status"),
+                "walk_forward_status": ((row.backtest_json or {}).get("walk_forward_gate") or {}).get("status"),
+            }
+            for row in rows
+        }
+        research = ResearchWorkspaceService(self.db)
+        complementarity = research.strategy_complementarity()
+        complementarity_by_strategy = {
+            row["key"]: {
+                "status": complementarity.get("status"),
+                "covered_routes": complementarity.get("covered_routes"),
+                "missing_routes": complementarity.get("missing_routes"),
+                "routes": [
+                    route
+                    for route in complementarity.get("routes") or []
+                    if row["key"] in (route.get("strategies") or [])
+                ],
+            }
+            for row in complementarity.get("strategies") or []
+        }
+        for row in research.strategy_research():
+            gates.setdefault(row["strategy_key"], {})
+            gates[row["strategy_key"]].update(
+                {
+                    "shadow_gate": row.get("shadow_gate"),
+                    "publish_gate": row.get("publish_gate"),
+                    "replay_sample_count": row.get("replay_sample_count"),
+                    "replay_anchor_count": row.get("replay_anchor_count"),
+                    "win_rate_20d": row.get("win_rate_20d"),
+                    "average_return_20d": row.get("average_return_20d"),
+                    "managed_win_rate": ((row.get("replay_metrics") or {}).get("managed_win_rate")),
+                    "managed_average_return": ((row.get("replay_metrics") or {}).get("managed_average_return")),
+                    "metric_source": row.get("metric_source"),
+                    "capital_gate_status": ((row.get("capital_gate") or {}).get("status")),
+                    "recent_capital_gate_status": ((row.get("recent_capital_gate") or {}).get("status")),
+                    "capital_managed_win_rate": ((row.get("capital_gate") or {}).get("managed_win_rate")),
+                    "capital_managed_average_return": ((row.get("capital_gate") or {}).get("managed_average_return")),
+                    "recent_capital_managed_win_rate": ((row.get("recent_capital_gate") or {}).get("managed_win_rate")),
+                    "recent_capital_managed_average_return": (
+                        (row.get("recent_capital_gate") or {}).get("managed_average_return")
+                    ),
+                    "forward_early_warning": row.get("forward_early_warning") or {},
+                    "holding_window_gate": (
+                        ((row.get("holding_window_audit") or {}).get("holding_recommendation")) or {}
+                    ),
+                    "holding_window_decision": row.get("holding_window_decision") or {},
+                    "holding_window_thesis": row.get("holding_window_thesis") or {},
+                    "complementarity": complementarity_by_strategy.get(row["strategy_key"]) or {},
+                }
+            )
+        return gates
+
+    def _passes_strategy_quality_gate(self, gate: dict) -> bool:
+        return (
+            gate.get("strategy_status") == "ACTIVE"
+            and gate.get("shadow_gate") == "PASSED"
+            and gate.get("walk_forward_status") in self.PRODUCTION_WALK_FORWARD_STATUSES
+            and gate.get("capital_gate_status") in {None, "PASSED"}
+            and gate.get("recent_capital_gate_status") in {None, "PASSED"}
+            and not self._forward_early_warning_blocks(gate)
+        )
+
+    def _passes_research_observation_gate(self, gate: dict) -> bool:
+        return (
+            gate.get("strategy_status") == "ACTIVE"
+            and gate.get("shadow_gate") == "HISTORICAL_REPLAY_REQUIRED"
+            and gate.get("capital_gate_status") == "PASSED"
+            and gate.get("recent_capital_gate_status") == "PASSED"
+            and int(gate.get("replay_sample_count") or 0) >= 40
+            and int(gate.get("replay_anchor_count") or 0) >= 6
+            and float(gate.get("managed_win_rate") or 0) >= 70
+            and float(gate.get("managed_average_return") or 0) >= 5
+            and bool((gate.get("holding_window_thesis") or {}).get("code"))
+            and not self._forward_early_warning_blocks(gate)
+        )
+
+    @staticmethod
+    def _forward_early_warning_blocks(gate: dict) -> bool:
+        warning = gate.get("forward_early_warning") or {}
+        return warning.get("code") == "FORWARD_EARLY_RISK"
 
     def _clear_unconfirmed_daily_theses(self, signal_date: date) -> None:
         rows = self.db.scalars(
             select(TradeThesisRecord).where(
                 TradeThesisRecord.signal_date == signal_date,
-                TradeThesisRecord.origin == "DAILY_PLAN",
+                TradeThesisRecord.origin.in_(["DAILY_PLAN", "PAPER_OBSERVATION"]),
                 ~TradeThesisRecord.thesis_id.in_(select(PositionRecord.thesis_id)),
                 TradeThesisRecord.status.in_(
-                    ["WAITING", "TRIGGERABLE", "RECOMMENDED", "MISSED", "CANCELLED", "EXPIRED"]
+                    ["WAITING", "TRIGGERABLE", "RECOMMENDED", "MISSED", "CANCELLED", "EXPIRED", "PAPER_BLOCKED"]
                 ),
             )
         ).all()
@@ -554,15 +1603,26 @@ class DailyPlanService:
         self.db.commit()
 
     def _regime_row(self, row):
+        evidence = row.evidence_json or {}
         return {
             "trade_date": row.trade_date.isoformat(),
             "regime": row.regime,
             "sentiment_phase": row.sentiment_phase,
             "breadth": row.breadth,
+            "limit_up_count": row.limit_up_count,
+            "limit_down_count": row.limit_down_count,
             "score": row.score,
+            "sample_size": evidence.get("sample_size"),
+            "minimum_sample": evidence.get("minimum_sample"),
+            "thresholds": evidence.get("thresholds") or {},
+            "block_reasons": evidence.get("block_reasons") or [],
         }
 
     def _thesis_row(self, row):
+        features = row.features_json or {}
+        holding_window_policy = features.get("holding_window_policy") or {}
+        holding_window_decision = features.get("holding_window_decision") or {}
+        holding_window_thesis = self._thesis_holding_window_thesis(row, features)
         return {
             key: getattr(row, key)
             for key in (
@@ -570,8 +1630,13 @@ class DailyPlanService:
                 "symbol",
                 "name",
                 "sector",
+                "origin",
                 "strategy_key",
                 "strategy_version",
+                "strategy_family",
+                "route_regime",
+                "filter_version",
+                "market_breadth_60",
                 "signal_date",
                 "status",
                 "score",
@@ -589,6 +1654,49 @@ class DailyPlanService:
                 "reasons_json",
                 "counter_evidence_json",
             )
+        } | {
+            "capital_action": features.get("capital_action")
+            or {
+                "action": "NO_CAPITAL_CONTEXT",
+                "message": "旧推荐未记录资金取舍建议",
+                "planned_position_pct": None,
+                "switch_candidate": {},
+            },
+            "holding_window_gate": features.get("holding_window_gate") or {},
+            "holding_window_decision": holding_window_decision,
+            "holding_window_thesis": holding_window_thesis,
+            "holding_window_policy": holding_window_policy,
+            "holding_window_policy_counts": {
+                "pilot_exit_rules": len(holding_window_policy.get("pilot_exit_rules") or []),
+                "disabled_exit_rules": len(holding_window_policy.get("disabled_exit_rules") or []),
+                "full_window_preferred": len(holding_window_policy.get("full_window_preferred") or []),
+            },
+        }
+
+    def _thesis_holding_window_thesis(self, row, features: dict) -> dict:
+        if isinstance(features, dict):
+            thesis_payload = features.get("holding_window_thesis")
+            if isinstance(thesis_payload, dict) and thesis_payload:
+                return thesis_payload
+        version = self.db.scalar(
+            select(StrategyVersionRecord).where(
+                StrategyVersionRecord.strategy_key == row.strategy_key,
+                StrategyVersionRecord.version == row.strategy_version,
+            )
+        )
+        version_payload = ((version.backtest_json or {}).get("holding_window_thesis") if version else None)
+        if isinstance(version_payload, dict) and version_payload:
+            return {**version_payload, "source": "strategy_version_fallback"}
+        return {
+            "code": "WINDOW_EVIDENCE_PENDING",
+            "horizon_days": row.max_holding_days,
+            "role": "EVALUATION_HORIZON_AND_MAX_WINDOW",
+            "can_hold_full_window": False,
+            "near_full_window_sample_ratio": 0,
+            "time_exit_sample_ratio": 0,
+            "decision_code": "LEGACY_SIGNAL_WITHOUT_THESIS",
+            "source": "legacy_signal_fallback",
+            "message": "这条推荐未记录20日论点，不能证明一只股票适合拿满20天。",
         }
 
     def _execution_report(self, summary: dict) -> list[dict]:
@@ -646,7 +1754,78 @@ class DailyPlanService:
 
     def _scan_report(self, scan: dict) -> str:
         if scan.get("blocked"):
-            return f"市场总闸拦截：{scan.get('reason', '未知原因')}"
+            reason = (scan.get("explanation") or {}).get("primary_reason")
+            return f"市场总闸拦截：{reason or scan.get('reason', '未知原因')}"
         return (
             f"可扫描 {scan.get('eligible', 0)} 只，匹配 {scan.get('matched', 0)} 只，输出 {scan.get('selected', 0)} 只"
         )
+
+    def _market_gate_explanation(self, regime) -> dict:
+        evidence = regime.evidence_json or {}
+        reasons = evidence.get("block_reasons") or []
+        primary = reasons[0]["label"] if reasons else "市场状态触发新增买入保护"
+        return {
+            "primary_reason": primary,
+            "stage": "MARKET_GATE",
+            "headline": f"{regime.regime}：{primary}",
+            "message": "市场总闸只暂停新增买入，持仓管理与事件证据仍继续更新。",
+            "metrics": {
+                "breadth": regime.breadth,
+                "limit_up_count": regime.limit_up_count,
+                "limit_down_count": regime.limit_down_count,
+                "sample_size": evidence.get("sample_size"),
+                "minimum_sample": evidence.get("minimum_sample"),
+            },
+            "reasons": reasons,
+        }
+
+    def _strategy_scan_explanation(
+        self,
+        eligible: int,
+        matched: int,
+        selected: int,
+        *,
+        route: dict | None = None,
+        route_blocked: bool = False,
+        production_strategy_keys: set[str] | None = None,
+    ) -> dict:
+        route_regime = (route or {}).get("route_regime")
+        if route_regime == "REPAIR":
+            headline = "市场处于修复过渡区，暂停新增推荐"
+            primary = "REPAIR路由空仓"
+            stage = "SELECTION_ROUTE"
+        elif route_blocked:
+            headline = f"当前{route_regime or '未知'}路由未启用正式策略"
+            primary = "生产策略路由不匹配"
+            stage = "SELECTION_ROUTE"
+        elif selected:
+            headline = f"策略扫描输出 {selected} 只候选"
+            primary = "候选已生成"
+            stage = "STRATEGY_FILTER"
+        elif matched:
+            headline = "策略有匹配但未进入最终名额"
+            primary = "排序或后续校验后未输出"
+            stage = "STRATEGY_FILTER"
+        elif eligible:
+            headline = "市场未拦截，但策略条件没有命中"
+            primary = "策略形态未满足"
+            stage = "STRATEGY_FILTER"
+        else:
+            headline = "没有达到最低历史长度的可扫描股票"
+            primary = "历史样本不足"
+            stage = "STRATEGY_FILTER"
+        return {
+            "primary_reason": primary,
+            "stage": stage,
+            "headline": headline,
+            "message": "该阶段由市场状态路由和策略条件共同决定，不代表硬风险是荐股前置步骤。",
+            "metrics": {
+                "eligible": eligible,
+                "matched": matched,
+                "selected": selected,
+                "route_regime": route_regime,
+                "breadth_60": (route or {}).get("breadth_60"),
+                "production_strategy_keys": sorted(production_strategy_keys or []),
+            },
+            "reasons": [],
+        }

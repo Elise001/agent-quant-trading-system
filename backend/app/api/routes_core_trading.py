@@ -21,6 +21,7 @@ from app.services.backtest_config import load_backtest_config
 from app.services.core_market_data_service import CoreMarketDataService
 from app.services.daily_plan_service import DailyPlanService
 from app.services.deep_analysis_service import DeepAnalysisService
+from app.services.history_backfill_worker import HistoryBackfillWorker
 from app.services.news_event_service import NewsEventService
 from app.services.portfolio_service import PortfolioService
 from app.services.recent_daily_backfill_worker import RecentDailyBackfillWorker
@@ -42,6 +43,9 @@ def run_daily_plan(payload: DailyPlanRunRequest, db: Session = Depends(get_db)):
     recent_status = (((result.get("summary") or {}).get("recent_daily_backfill") or {}).get("status"))
     if recent_status in {"MISSING", "PARTIAL", "RUNNING", "FAILED"}:
         RecentDailyBackfillWorker.ensure_started(trade_date)
+    history_status = (((result.get("summary") or {}).get("backfill") or {}).get("status"))
+    if history_status in {"DEFERRED", "PARTIAL", "FAILED"}:
+        HistoryBackfillWorker.ensure_started(trade_date)
     return result
 
 
@@ -219,6 +223,11 @@ def review_summary(db: Session = Depends(get_db)):
     return ResearchWorkspaceService(db).review_summary()
 
 
+@router.get("/reviews/quality")
+def review_quality(db: Session = Depends(get_db)):
+    return ResearchWorkspaceService(db).review_quality()
+
+
 @router.get("/reviews")
 def reviews(limit: int = Query(default=100, ge=1, le=500), db: Session = Depends(get_db)):
     return ResearchWorkspaceService(db).reviews(limit)
@@ -238,24 +247,40 @@ def strategy_research(db: Session = Depends(get_db)):
     return ResearchWorkspaceService(db).strategy_research()
 
 
+@router.get("/strategy-research/routes")
+def strategy_route_research(db: Session = Depends(get_db)):
+    DailyPlanService(db).seed_strategies()
+    return ResearchWorkspaceService(db).strategy_route_research()
+
+
+@router.get("/strategy-research/complementarity")
+def strategy_complementarity(db: Session = Depends(get_db)):
+    DailyPlanService(db).seed_strategies()
+    return ResearchWorkspaceService(db).strategy_complementarity()
+
+
 @router.post("/strategy-research/backfill")
 def backfill_strategy_research(
     target_per_strategy: int = Query(
         default=STRATEGY_PROFILE.research.target_samples_per_strategy,
         ge=STRATEGY_PROFILE.research.minimum_replay_samples,
-        le=500,
+        le=2000,
     ),
     anchor_count: int = Query(
         default=STRATEGY_PROFILE.research.anchor_count,
         ge=STRATEGY_PROFILE.research.minimum_anchors,
         le=16,
     ),
+    max_symbols: int | None = Query(default=None, ge=1, le=1000),
+    symbol_after: str | None = Query(default=None, min_length=1, max_length=16),
     db: Session = Depends(get_db),
 ):
     DailyPlanService(db).seed_strategies()
     return StrategyResearchService(db).backfill(
         target_per_strategy=target_per_strategy,
         anchor_count=anchor_count,
+        max_symbols=max_symbols,
+        symbol_after=symbol_after,
     )
 
 
@@ -292,9 +317,14 @@ def strategy_versions(db: Session = Depends(get_db)):
 
 @router.get("/data-coverage")
 def data_coverage(db: Session = Depends(get_db)):
+    market_data = CoreMarketDataService(db)
+    history_status = market_data.history_backfill_status(STRATEGY_PROFILE.data.target_bars)
     return {
-        **CoreMarketDataService(db).coverage(),
-        "recent_daily": CoreMarketDataService(db).recent_daily_coverage(days=3),
+        **market_data.coverage(),
+        "history_backfill": history_status["progress"],
+        "history_backfill_status": history_status,
+        "recent_daily": market_data.recent_daily_coverage(days=DailyPlanService.RECENT_DAILY_WINDOW_DAYS),
+        "recent_backfill_policy": market_data.recent_backfill_policy(),
         "research_readiness": ResearchReadinessService(db).report(),
     }
 
@@ -315,10 +345,16 @@ def backfill(
 @router.post("/data-coverage/backfill-recent")
 def backfill_recent_daily(
     days: int = Query(default=3, ge=1, le=10),
-    limit: int = Query(default=500, ge=1, le=1000),
+    limit: int = Query(default=50, ge=1, le=1000),
     db: Session = Depends(get_db),
 ):
     return CoreMarketDataService(db).backfill_recent_daily(days=days, limit=limit)
+
+
+@router.post("/data-coverage/backfill-history/start")
+def start_history_backfill_worker(trade_date: date | None = Query(default=None)):
+    started = HistoryBackfillWorker.ensure_started(trade_date or beijing_today())
+    return {"started": started, "trade_date": (trade_date or beijing_today()).isoformat()}
 
 
 @router.get("/research-readiness")

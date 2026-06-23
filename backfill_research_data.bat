@@ -11,19 +11,24 @@ if not exist "%PYTHON%" (
 )
 
 echo Research data backfill is starting.
-echo Default: 20 symbols per batch, 3000 bars, 10 seconds between batches.
-echo Press Ctrl+C to stop safely. Logs are written to backend\logs.
+echo Usage: backfill_research_data.bat [all^|status^|recent^|history^|strategy^|strategy-diagnose^|strategy-experiment^|strategy-experiment-summary^|legacy-history] [options]
+echo Default: all loops until no missing data, recent/history small batches, strategy uses ranked 5-symbol cursor batches.
+echo Strategy research supports --strategy-anchor-start YYYY-MM-DD for 2025+ era-only replay/experiments.
+echo Strategy research supports --strategy-order trend/amount for hot-market candidate recall experiments.
+echo Strategy experiment summary supports --summary-file backend\logs\strategy_experiment_2025*.jsonl.
+echo Strategy experiment summary supports --summary-compact for machine-readable action queues.
 echo.
 
-if not "%~1"=="" (
+if /I "%~1"=="legacy-history" (
+  shift /1
   "%PYTHON%" -m app.scripts.repair_research_history %*
 ) else (
-  "%PYTHON%" -m app.scripts.repair_research_history --batches 0 --batch-size 20 --bars 3000 --interval 10
+  "%PYTHON%" -m app.scripts.backfill_research_data %*
 )
 
 set "EXIT_CODE=%ERRORLEVEL%"
 echo.
 if not "%EXIT_CODE%"=="0" echo [ERROR] Backfill exited with code %EXIT_CODE%.
 echo Backfill process has stopped.
-pause
+if /I not "%BACKFILL_NO_PAUSE%"=="1" pause
 exit /b %EXIT_CODE%

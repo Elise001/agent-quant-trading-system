@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 class RecentDailyBackfillWorker:
-    BATCH_LIMIT = 500
+    BATCH_LIMIT = 50
     MAX_BATCHES = 12
     _lock = threading.Lock()
     _running: set[date] = set()
@@ -43,16 +43,17 @@ class RecentDailyBackfillWorker:
                     result = service.recent_daily_preflight(trade_date)
                     cls._write_progress(db, run, service._json_safe(result))
                     return
-                dates = [target_date]
+                dates = service._recent_daily_target_dates(trade_date)
                 last_result: dict[str, Any] | None = None
                 for _ in range(cls.MAX_BATCHES):
-                    coverage = service.data.recent_daily_coverage(days=1, dates=dates)
+                    coverage = service.data.recent_daily_coverage(days=len(dates), dates=dates)
                     weakest = min(coverage["dates"], key=lambda row: row["coverage"], default=None)
                     if weakest and weakest["coverage"] >= service.RECENT_DAILY_MIN_COVERAGE:
                         ready = {
                             "status": "READY",
-                            "message": f"{target_date.isoformat()} 收盘数据覆盖已达标",
+                            "message": f"近 {len(dates)} 个交易日收盘数据覆盖已达标",
                             "target_date": target_date.isoformat(),
+                            "target_dates": [item.isoformat() for item in dates],
                             "target_coverage": service.RECENT_DAILY_MIN_COVERAGE,
                             "before": coverage,
                             "after": coverage,
@@ -67,23 +68,24 @@ class RecentDailyBackfillWorker:
                             {
                                 **service._json_safe(snapshot),
                                 "status": "RUNNING",
-                                "message": f"正在获取 {target_date.isoformat()} 收盘数据，请勿操作",
+                                "message": f"正在获取 {weakest['trade_date'].isoformat()} 收盘数据，请勿操作",
                                 "target_date": target_date.isoformat(),
+                                "target_dates": [item.isoformat() for item in dates],
                                 "target_coverage": service.RECENT_DAILY_MIN_COVERAGE,
                             },
                         )
 
                     last_result = service.data.backfill_recent_daily(
-                        days=1,
-                        limit=cls.BATCH_LIMIT,
-                        dates=dates,
+                        days=len(dates),
+                        limit=service.data.recommended_recent_daily_batch_limit(default_limit=cls.BATCH_LIMIT),
+                        dates=[weakest["trade_date"]],
                         progress_callback=update_progress,
                     )
                     if not int(last_result.get("inserted") or 0):
                         break
 
-                after = service.data.recent_daily_coverage(days=1, dates=dates)
-                after_date = after["dates"][-1] if after["dates"] else {}
+                after = service.data.recent_daily_coverage(days=len(dates), dates=dates)
+                after_date = min(after["dates"], key=lambda row: row["coverage"], default={})
                 coverage_value = float(after_date.get("coverage") or 0)
                 cls._write_progress(
                     db,
@@ -92,11 +94,12 @@ class RecentDailyBackfillWorker:
                         **service._json_safe(last_result or {}),
                         "status": "READY" if coverage_value >= service.RECENT_DAILY_MIN_COVERAGE else "PARTIAL",
                         "message": (
-                            f"{target_date.isoformat()} 收盘数据覆盖已达标"
+                            f"近 {len(dates)} 个交易日收盘数据覆盖已达标"
                             if coverage_value >= service.RECENT_DAILY_MIN_COVERAGE
-                            else f"{target_date.isoformat()} 收盘数据仍未达标，后台补齐已暂停"
+                            else f"{after_date.get('trade_date', target_date).isoformat()} 收盘数据仍未达标，后台补齐已暂停"
                         ),
                         "target_date": target_date.isoformat(),
+                        "target_dates": [item.isoformat() for item in dates],
                         "target_coverage": service.RECENT_DAILY_MIN_COVERAGE,
                         "after": service._json_safe(after),
                     },

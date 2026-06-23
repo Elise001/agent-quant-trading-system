@@ -13,10 +13,14 @@ from app.services.strategy_config import StrategyProfile, StrategyRuleConfig, lo
 @dataclass(frozen=True)
 class StrategyContext:
     regime: str
+    route_regime: str
     sector_strength: float
     sector_state: str
     rps_fast: float
     rps_slow: float
+    market_breadth_60: float | None = None
+    lowvol_rank: float = 1.0
+    sector_group: str | None = None
     fallback_reasons: tuple[str, ...] = ()
 
 
@@ -98,11 +102,17 @@ class StrategyEngine:
 
     def __init__(self):
         document = load_strategy_document()
-        self.document = document
-        self.profile: StrategyProfile = document.active
+        self.document = document.model_copy(deep=True)
+        self.profile: StrategyProfile = self.document.active
         self.VERSION = document.version
         self.profile_name = document.active_profile
         self.config_hash = document.config_hash
+        self.strategy_config_hashes = {
+            key: document.strategy_config_hash(key) for key in self.profile.strategies
+        }
+
+    def strategy_config_hash(self, strategy_key: str) -> str:
+        return self.strategy_config_hashes.get(strategy_key, self.config_hash)
 
     @property
     def minimum_bars(self) -> int:
@@ -117,10 +127,14 @@ class StrategyEngine:
         market = self.profile.market
         return StrategyContext(
             regime="NEUTRAL",
+            route_regime=self.profile.market_router.default_regime,
             sector_strength=market.default_sector_strength,
             sector_state="SECTOR_DATA_INSUFFICIENT",
             rps_fast=relative.neutral_percentile,
             rps_slow=relative.neutral_percentile,
+            market_breadth_60=None,
+            lowvol_rank=1.0,
+            sector_group=None,
             fallback_reasons=(reason,),
         )
 
@@ -130,6 +144,7 @@ class StrategyEngine:
         *,
         context: StrategyContext,
         include_shadow: bool = False,
+        allowed_strategy_keys: set[str] | None = None,
     ) -> list[StrategySignal]:
         df = self._prepare(frame)
         if len(df) < self.minimum_bars:
@@ -137,11 +152,16 @@ class StrategyEngine:
         features = self._features(df)
         signals = []
         for evaluation in self._evaluate(features, context):
+            if allowed_strategy_keys is not None and evaluation.key not in allowed_strategy_keys:
+                continue
             if not evaluation.matched or evaluation.rule.status == "DISABLED":
                 continue
-            if evaluation.rule.status == "SHADOW" and not include_shadow:
+            effective_status = self._effective_status(evaluation.rule, context)
+            if effective_status == "DISABLED":
                 continue
-            signals.append(self._build_signal(evaluation, features, context))
+            if effective_status == "SHADOW" and not include_shadow:
+                continue
+            signals.append(self._build_signal(evaluation, features, context, effective_status=effective_status))
         return sorted(signals, key=lambda item: item.score, reverse=True)
 
     def diagnose(self, frame: pd.DataFrame, *, context: StrategyContext) -> list[dict[str, Any]]:
@@ -168,19 +188,30 @@ class StrategyEngine:
         features = self._features(df)
         rows = []
         for evaluation in self._evaluate(features, context):
-            signal = self._build_signal(evaluation, features, context) if evaluation.matched else None
+            effective_status = self._effective_status(evaluation.rule, context)
+            route_blocked = evaluation.matched and effective_status == "DISABLED"
+            signal = (
+                self._build_signal(evaluation, features, context, effective_status=effective_status)
+                if evaluation.matched and not route_blocked
+                else None
+            )
             matched_path_keys = [path.key for path in evaluation.matched_paths]
             passed = [item.label for path in evaluation.paths for item in path.conditions if item.passed]
             failed = [item.label for path in evaluation.paths for item in path.conditions if not item.passed]
             if evaluation.rule.match_mode == "ANY_PATH" and evaluation.matched:
                 failed = []
+            if route_blocked:
+                failed.append(f"当前市场路由{context.route_regime}不允许该策略进入候选")
             rows.append(
                 {
                     "strategy_key": evaluation.key,
                     "name": evaluation.rule.name,
                     "strategy_status": evaluation.rule.status,
+                    "effective_status": effective_status,
+                    "route_regime": context.route_regime,
                     "match_mode": evaluation.rule.match_mode,
-                    "matched": evaluation.matched,
+                    "matched": evaluation.matched and not route_blocked,
+                    "raw_matched": evaluation.matched,
                     "matched_by": matched_path_keys,
                     "condition_paths": [path.to_dict() for path in evaluation.paths],
                     "passed_checks": list(dict.fromkeys(passed)),
@@ -310,7 +341,6 @@ class StrategyEngine:
         pullback_low = float(low.iloc[-ind.pullback_window :].min())
         prior_low_start = -(ind.pullback_window + ind.prior_low_window)
         prior_low = float(low.iloc[prior_low_start : -ind.pullback_window].min())
-        confirmation = self._confirmed_breakout(df)
         return {
             "trade_date": str(df["trade_date"].iloc[-1])[:10],
             "close": last,
@@ -330,6 +360,10 @@ class StrategyEngine:
             "resistance20": resistance,
             "resistance60": resistance_long,
             "price_position_60": (last - low_long) / max(high_long - low_long, np.finfo(float).eps),
+            "drawdown_60": last / max(high_long, np.finfo(float).eps) - 1,
+            "amount20": float(df.get("amount", pd.Series([0] * len(df))).iloc[support_slice].mean())
+            if "amount" in df
+            else 0.0,
             "pullback_low": pullback_low,
             "prior_low": prior_low,
             "macd_zero_cross": bool(
@@ -339,47 +373,12 @@ class StrategyEngine:
             ),
             "history_bars": len(df),
             "long_structure_ready": len(df) >= cfg.data.long_structure_bars,
-            **confirmation,
         }
-
-    def _confirmed_breakout(self, df: pd.DataFrame) -> dict[str, Any]:
-        rule = self.profile.strategies["BREAKOUT_IGNITION"]
-        window = self.profile.indicators.support_window
-        close, high, volume = (df[key] for key in ("close", "high", "volume"))
-        result = {
-            "breakout_confirmed": False,
-            "breakout_date": None,
-            "breakout_level": None,
-            "breakout_volume_ratio": None,
-            "confirmation_volume_ratio": None,
-        }
-        for days_ago in range(rule.confirmation_min_days, rule.confirmation_max_days + 1):
-            index = len(df) - 1 - days_ago
-            if index < window:
-                continue
-            prior_high = float(high.iloc[index - window : index].max())
-            prior_volume = float(volume.iloc[index - window : index].mean())
-            breakout_volume_ratio = float(volume.iloc[index] / max(prior_volume, 1))
-            broke_out = float(close.iloc[index]) > prior_high * (1 + rule.breakout_buffer_pct)
-            if not broke_out or breakout_volume_ratio < rule.breakout_volume_ratio:
-                continue
-            holds_level = float(close.iloc[-1]) >= prior_high * (1 - rule.confirmation_hold_tolerance)
-            contracted = float(volume.iloc[-1]) <= float(volume.iloc[index]) * rule.confirmation_volume_contraction
-            if holds_level and contracted:
-                return {
-                    "breakout_confirmed": True,
-                    "breakout_date": str(df["trade_date"].iloc[index])[:10],
-                    "breakout_level": prior_high,
-                    "breakout_volume_ratio": breakout_volume_ratio,
-                    "confirmation_volume_ratio": float(volume.iloc[-1] / max(prior_volume, 1)),
-                }
-        return result
 
     def _evaluate(self, features: dict[str, Any], context: StrategyContext) -> list[StrategyEvaluation]:
         return [
             self._trend_evaluation(features, context),
-            self._wyckoff_evaluation(features),
-            self._breakout_evaluation(features, context),
+            self._weak_support_reclaim_evaluation(features, context),
         ]
 
     def _trend_evaluation(self, f: dict[str, Any], context: StrategyContext) -> StrategyEvaluation:
@@ -403,61 +402,87 @@ class StrategyEngine:
                 ),
                 ConditionResult("RPS_FAST", "短周期相对强度达到门槛", context.rps_fast >= rule.minimum_rps_fast),
                 ConditionResult("RPS_SLOW", "中周期相对强度达到门槛", context.rps_slow >= rule.minimum_rps_slow),
+                ConditionResult(
+                    "LOW_VOL_RANK",
+                    "低波动横截面分位达到门槛",
+                    self._lowvol_rank(context) >= rule.minimum_lowvol_rank,
+                ),
+                ConditionResult(
+                    "LOW_VOL_RANK_CEILING",
+                    "低波动横截面分位不过钝化",
+                    self._lowvol_rank(context) <= rule.maximum_lowvol_rank,
+                ),
+                ConditionResult(
+                    "DRAWDOWN_60",
+                    "六十日回撤受控",
+                    f["drawdown_60"] >= rule.minimum_drawdown_60,
+                ),
+                ConditionResult(
+                    "VOLUME_NOT_CHASING",
+                    "当日量能未进入追高放量",
+                    not rule.maximum_volume_ratio or f["volume_ratio"] <= rule.maximum_volume_ratio,
+                ),
+                ConditionResult(
+                    "CORE_SECTOR_GROUP",
+                    "行业组属于热市核心进攻方向",
+                    not rule.allowed_sector_groups or context.sector_group in set(rule.allowed_sector_groups),
+                ),
             ),
         )
         return StrategyEvaluation("TREND_PULLBACK", rule, (path,))
 
-    def _wyckoff_evaluation(self, f: dict[str, Any]) -> StrategyEvaluation:
-        rule = self.profile.strategies["WYCKOFF_ACCUMULATION"]
-        spring = ConditionPath(
-            key="SPRING_RECOVERY",
-            label="假跌破收回路径",
+    def _weak_support_reclaim_evaluation(self, f: dict[str, Any], context: StrategyContext) -> StrategyEvaluation:
+        rule = self.profile.strategies["WEAK_SUPPORT_RECLAIM"]
+        breadth = context.market_breadth_60 if context.market_breadth_60 is not None else 0.0
+        path = ConditionPath(
+            key="WEAK_SUPPORT_RECLAIM",
+            label="弱市支撑测试后重新收回路径",
             mode="ALL",
             conditions=(
                 ConditionResult(
-                    "SPRING_BREAK",
-                    "近期低点测试二十日支撑",
+                    "WEAK_NOT_EXTREME",
+                    "弱市广度未进入极端冰点",
+                    breadth >= rule.minimum_market_breadth_60,
+                ),
+                ConditionResult(
+                    "SUPPORT_TEST",
+                    "近期低点轻微测试二十日支撑",
                     f["pullback_low"] < f["support20"] * (1 + rule.spring_support_tolerance),
                 ),
-                ConditionResult("SPRING_RECOVERY", "最新价重新收回支撑上方", f["close"] > f["support20"]),
-            ),
-        )
-        compression = ConditionPath(
-            key="LOW_POSITION_COMPRESSION",
-            label="低位量能压缩路径",
-            mode="ALL",
-            conditions=(
-                ConditionResult(
-                    "VOLUME_COMPRESSION",
-                    "近期量能低于中期参考量",
-                    f["dry_volume_ratio"] < rule.compression_volume_ratio,
-                ),
-                ConditionResult(
-                    "LOW_POSITION",
-                    "价格仍处于六十日区间较低位置",
-                    f["price_position_60"] < rule.compression_price_position,
-                ),
-            ),
-        )
-        return StrategyEvaluation("WYCKOFF_ACCUMULATION", rule, (spring, compression))
-
-    def _breakout_evaluation(self, f: dict[str, Any], context: StrategyContext) -> StrategyEvaluation:
-        rule = self.profile.strategies["BREAKOUT_IGNITION"]
-        path = ConditionPath(
-            key="BREAKOUT_RETEST_CONFIRMATION",
-            label="放量突破后的缩量确认路径",
-            mode="ALL",
-            conditions=(
-                ConditionResult("BREAKOUT_CONFIRMED", "此前放量突破且当前仍守住平台", f["breakout_confirmed"]),
-                ConditionResult("MA_RISING", "二十日均线保持上升", f["ma20_rising"]),
+                ConditionResult("SUPPORT_RECLAIM", "最新价重新收回二十日支撑", f["close"] > f["support20"]),
                 ConditionResult("RPS_FAST", "短周期相对强度达到门槛", context.rps_fast >= rule.minimum_rps_fast),
                 ConditionResult("RPS_SLOW", "中周期相对强度达到门槛", context.rps_slow >= rule.minimum_rps_slow),
+                ConditionResult(
+                    "LOW_VOL_RANK",
+                    "低波动横截面分位达到门槛",
+                    self._lowvol_rank(context) >= rule.minimum_lowvol_rank,
+                ),
+                ConditionResult(
+                    "LOW_VOL_RANK_CEILING",
+                    "低波动横截面分位不过钝化",
+                    self._lowvol_rank(context) <= rule.maximum_lowvol_rank,
+                ),
+                ConditionResult(
+                    "DRAWDOWN_60",
+                    "六十日回撤受控",
+                    f["drawdown_60"] >= rule.minimum_drawdown_60,
+                ),
+                ConditionResult(
+                    "PRICE_POSITION_60",
+                    "六十日区间位置不过热",
+                    f["price_position_60"] <= rule.maximum_price_position_60,
+                ),
             ),
         )
-        return StrategyEvaluation("BREAKOUT_IGNITION", rule, (path,))
+        return StrategyEvaluation("WEAK_SUPPORT_RECLAIM", rule, (path,))
 
     def _build_signal(
-        self, evaluation: StrategyEvaluation, f: dict[str, Any], context: StrategyContext
+        self,
+        evaluation: StrategyEvaluation,
+        f: dict[str, Any],
+        context: StrategyContext,
+        *,
+        effective_status: str | None = None,
     ) -> StrategySignal:
         rule = evaluation.rule
         reasons = [path.label for path in evaluation.matched_paths]
@@ -466,17 +491,35 @@ class StrategyEngine:
             risks.append("市场风险状态禁止新增仓位")
         if rule.overheat_change_pct and f["change_pct"] >= rule.overheat_change_pct:
             risks.append("当日涨幅过热，等待确认而非追价")
-        if evaluation.key == "WYCKOFF_ACCUMULATION":
-            risks.append("影子策略仅用于研究，不进入正式推荐")
+        if rule.pilot_position_pct:
+            risks.append(f"试运行策略，单票仓位上限{rule.pilot_position_pct:g}%")
+        holding_policy = self._holding_window_policy(rule, f, context)
+        if holding_policy.get("pilot_exit_rules"):
+            labels = "、".join(item["label"] for item in holding_policy["pilot_exit_rules"])
+            risks.append(f"持有窗口试运行复核：{labels}")
+        if holding_policy.get("disabled_exit_rules"):
+            labels = "、".join(item["label"] for item in holding_policy["disabled_exit_rules"])
+            risks.append(f"禁用未验证早退规则：{labels}")
+        if holding_policy.get("full_window_preferred"):
+            labels = "、".join(item["label"] for item in holding_policy["full_window_preferred"])
+            risks.append(f"优先观察复核窗：{labels}")
         score = self._score(evaluation, f, context)
         if evaluation.key == "TREND_PULLBACK":
             stop = min(f["support20"], f["pullback_low"]) * (1 - rule.stop_buffer_pct)
-        elif evaluation.key == "BREAKOUT_IGNITION":
-            stop = float(f["breakout_level"]) * (1 - rule.stop_buffer_pct)
         else:
             stop = min(f["pullback_low"], f["support20"]) * (1 - rule.stop_buffer_pct)
         return self._signal(
-            evaluation.key, score, f, context, reasons, risks, stop=stop, days=rule.maximum_holding_days
+            evaluation.key,
+            score,
+            f,
+            context,
+            reasons,
+            risks,
+            stop=stop,
+            days=rule.maximum_holding_days,
+            status=effective_status or rule.status,
+            max_position_pct=rule.pilot_position_pct,
+            holding_window_policy=holding_policy,
         )
 
     def _score(self, evaluation: StrategyEvaluation, f: dict[str, Any], context: StrategyContext) -> float:
@@ -492,12 +535,10 @@ class StrategyEngine:
                 score += rule.dry_volume_bonus
             if f["macd_zero_cross"]:
                 score += rule.macd_bonus
-        elif evaluation.key == "WYCKOFF_ACCUMULATION":
+        elif evaluation.key == "WEAK_SUPPORT_RECLAIM":
             matched = {path.key for path in evaluation.matched_paths}
             score += rule.spring_bonus if "SPRING_RECOVERY" in matched else 0
             score += rule.compression_bonus if "LOW_POSITION_COMPRESSION" in matched else 0
-        elif evaluation.key == "BREAKOUT_IGNITION":
-            score += min(float(f["breakout_volume_ratio"] or 0), rule.volume_score_cap) * rule.volume_score_weight
         return round(score, 2)
 
     def _signal(
@@ -511,6 +552,9 @@ class StrategyEngine:
         *,
         stop: float,
         days: int,
+        status: str,
+        max_position_pct: float | None = None,
+        holding_window_policy: dict[str, Any] | None = None,
     ) -> StrategySignal:
         plan = self.profile.signal_plan
         price = features["close"]
@@ -518,14 +562,22 @@ class StrategyEngine:
         evidence = {
             **features,
             "strategy_profile": self.profile_name,
-            "strategy_config_hash": self.config_hash,
+            "strategy_config_hash": self.strategy_config_hash(key),
+            "profile_config_hash": self.config_hash,
             "strategy_context": asdict(context),
         }
+        if max_position_pct is not None:
+            evidence["risk_control"] = {
+                "max_position_pct": max_position_pct,
+                "position_mode": "PILOT",
+            }
+        if holding_window_policy and holding_window_policy.get("matched"):
+            evidence["holding_window_policy"] = holding_window_policy
         return StrategySignal(
             key,
             self.VERSION,
             score,
-            "WAITING",
+            "SHADOW" if status == "SHADOW" else "WAITING",
             price,
             round(price * plan.entry_low_multiplier, 3),
             round(price * plan.entry_high_multiplier, 3),
@@ -538,6 +590,54 @@ class StrategyEngine:
             self._json_safe(evidence),
         )
 
+    def _holding_window_policy(
+        self,
+        rule: StrategyRuleConfig,
+        features: dict[str, Any],
+        context: StrategyContext,
+    ) -> dict[str, Any]:
+        matched = []
+        signal_date = str(features.get("trade_date") or "")[:10]
+        lowvol_rank = self._lowvol_rank(context)
+        for item in rule.holding_window_policy:
+            if item.sector_groups and context.sector_group not in set(item.sector_groups):
+                continue
+            if item.signal_dates and signal_date not in set(item.signal_dates):
+                continue
+            if item.min_lowvol_rank is not None and lowvol_rank < item.min_lowvol_rank:
+                continue
+            if item.max_lowvol_rank is not None and lowvol_rank >= item.max_lowvol_rank:
+                continue
+            matched.append(
+                {
+                    "key": item.key,
+                    "label": item.label,
+                    "action": item.action,
+                    "exit_rule": item.exit_rule,
+                    "sample_count": item.sample_count,
+                    "base_win_rate": item.base_win_rate,
+                    "base_average_return": item.base_average_return,
+                    "managed_win_rate": item.managed_win_rate,
+                    "managed_average_return": item.managed_average_return,
+                    "damaged_ratio": item.damaged_ratio,
+                    "evidence": item.evidence,
+                    "note": item.note,
+                }
+            )
+        buckets = {
+            "pilot_exit_rules": [item for item in matched if item["action"] == "PILOT_EXIT_RULE"],
+            "disabled_exit_rules": [item for item in matched if item["action"] == "DISABLE_EXIT_RULE"],
+            "full_window_preferred": [item for item in matched if item["action"] == "FULL_WINDOW_PREFERRED"],
+            "research_only": [item for item in matched if item["action"] == "RESEARCH_ONLY"],
+        }
+        return {
+            "matched": matched,
+            "signal_date": signal_date,
+            "sector_group": context.sector_group,
+            "lowvol_rank": lowvol_rank,
+            **buckets,
+        }
+
     def _diagnostic_metrics(self, f: dict[str, Any], context: StrategyContext) -> dict[str, Any]:
         return {
             "close": round(f["close"], 3),
@@ -546,11 +646,30 @@ class StrategyEngine:
             "volume_ratio": round(f["volume_ratio"], 2),
             "dry_volume_ratio": round(f["dry_volume_ratio"], 2),
             "price_position_60": round(f["price_position_60"], 2),
+            "drawdown_60": round(f["drawdown_60"], 4),
+            "amount20": round(f["amount20"], 2),
             "rps_fast": round(context.rps_fast, 2),
             "rps_slow": round(context.rps_slow, 2),
             "sector_strength": round(context.sector_strength, 3),
             "sector_state": context.sector_state,
+            "sector_group": context.sector_group,
+            "route_regime": context.route_regime,
+            "market_breadth_60": None
+            if context.market_breadth_60 is None
+            else round(context.market_breadth_60, 4),
         }
+
+    def _lowvol_rank(self, context: StrategyContext) -> float:
+        return float(getattr(context, "lowvol_rank", 1.0))
+
+    def _effective_status(self, rule: StrategyRuleConfig, context: StrategyContext) -> str:
+        if context.route_regime in rule.allowed_route_regimes:
+            return rule.status
+        if context.route_regime in rule.shadow_route_regimes:
+            return "SHADOW"
+        if rule.allowed_route_regimes or rule.shadow_route_regimes:
+            return "DISABLED"
+        return rule.status
 
     def _marker(self, trade_date: str, price: float, marker_type: str, label: str) -> dict[str, Any]:
         return {"date": trade_date, "price": float(price), "type": marker_type, "label": label}

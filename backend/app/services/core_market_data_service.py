@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from datetime import date
+from datetime import date, timedelta
 import time
 from typing import Any
 
@@ -10,7 +10,8 @@ from sqlalchemy import Integer, case, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from app.db.models import DailyBarRecord, SymbolUniverseRecord
+from app.db.models import DailyBarRecord, MarketDataBackfillEventRecord, SymbolUniverseRecord
+from app.schemas.common import new_run_id
 from app.services.data_fetcher.baostock_daily import BaoStockDailyFetcher
 from app.services.data_fetcher.mootdx_daily import MootdxDailyFetcher
 from app.services.data_fetcher.tickflow_daily import TickFlowDailyFetcher
@@ -153,6 +154,113 @@ class CoreMarketDataService:
             "ready": all(row["missing"] == 0 for row in date_rows) if date_rows else False,
         }
 
+    def recent_external_trade_dates(
+        self,
+        *,
+        days: int,
+        through_date: date,
+        lookback_calendar_days: int = 45,
+    ) -> dict[str, Any]:
+        start_date = through_date - timedelta(days=max(7, lookback_calendar_days))
+        try:
+            dates = BaoStockDailyFetcher().fetch_a_share_trade_dates(
+                start_date=start_date,
+                end_date=through_date,
+            )
+        except Exception as exc:
+            return {
+                "source": "BAOSTOCK",
+                "available": False,
+                "error": str(exc)[:180],
+                "dates": self._recent_trade_dates(days, through_date=through_date),
+            }
+        return {
+            "source": "BAOSTOCK",
+            "available": True,
+            "dates": dates[-max(1, days):],
+        }
+
+    def recent_backfill_policy(self, *, default_limit: int = 50, lookback: int = 30) -> dict[str, Any]:
+        events = list(
+            self.db.scalars(
+                select(MarketDataBackfillEventRecord)
+                .where(MarketDataBackfillEventRecord.task_type == "RECENT_DAILY")
+                .order_by(MarketDataBackfillEventRecord.id.desc())
+                .limit(max(1, lookback))
+            ).all()
+        )
+        batch_stats: dict[int, dict[str, Any]] = {}
+        for event in events:
+            bucket = batch_stats.setdefault(
+                event.batch_limit,
+                {
+                    "batch_limit": event.batch_limit,
+                    "events": 0,
+                    "requested": 0,
+                    "completed": 0,
+                    "failed": 0,
+                    "duration_ms_total": 0,
+                    "duration_ms_count": 0,
+                },
+            )
+            bucket["events"] += 1
+            bucket["requested"] += int(event.requested or 0)
+            bucket["completed"] += int(event.completed or 0)
+            bucket["failed"] += int(event.failed or 0)
+            if event.duration_ms is not None:
+                bucket["duration_ms_total"] += int(event.duration_ms)
+                bucket["duration_ms_count"] += 1
+
+        batches = []
+        for bucket in batch_stats.values():
+            attempts = bucket["completed"] + bucket["failed"]
+            avg_ms = (
+                bucket["duration_ms_total"] / bucket["duration_ms_count"]
+                if bucket["duration_ms_count"]
+                else None
+            )
+            batches.append(
+                {
+                    "batch_limit": bucket["batch_limit"],
+                    "events": bucket["events"],
+                    "requested": bucket["requested"],
+                    "completed": bucket["completed"],
+                    "failed": bucket["failed"],
+                    "success_rate": bucket["completed"] / attempts if attempts else None,
+                    "average_duration_ms": avg_ms,
+                }
+            )
+        batches.sort(key=lambda item: item["batch_limit"])
+
+        recommended = default_limit
+        reason = "暂无足够运行事件，沿用默认小批量补齐。"
+        stable = [
+            item
+            for item in batches
+            if item["events"] >= 3
+            and item["requested"] > 0
+            and item["failed"] == 0
+            and (item["average_duration_ms"] or 0) < 90000
+        ]
+        if stable:
+            recommended = min(int(item["batch_limit"]) for item in stable)
+            reason = "最近补数事件显示该批量连续成功且耗时低于超时风险线，优先采用更稳的小批量。"
+        elif events:
+            recommended = min(default_limit, 20)
+            reason = "已有补数事件但稳定性不足，降到单批20只以降低长事务和超时风险。"
+
+        return {
+            "recommended_limit": recommended,
+            "default_limit": default_limit,
+            "lookback_events": len(events),
+            "timeout_risk_ms": 90000,
+            "reason": reason,
+            "batches": batches,
+        }
+
+    def recommended_recent_daily_batch_limit(self, *, default_limit: int = 50) -> int:
+        return int(self.recent_backfill_policy(default_limit=default_limit)["recommended_limit"])
+
     def backfill_recent_daily(
         self,
         *,
@@ -162,6 +270,7 @@ class CoreMarketDataService:
         dates: list[date] | None = None,
         progress_callback: Any | None = None,
     ) -> dict[str, Any]:
+        started_at = time.monotonic()
         dates = dates or self._recent_trade_dates(days, through_date=through_date)
         symbols = self._recent_daily_symbols()
         missing_by_symbol = self._recent_missing_by_symbol(dates, symbols)
@@ -183,6 +292,12 @@ class CoreMarketDataService:
         }
         if not requested_symbols or not dates:
             stats["after"] = stats["before"]
+            self._record_recent_daily_backfill_event(
+                dates=dates,
+                limit=limit,
+                stats=stats,
+                duration_ms=int((time.monotonic() - started_at) * 1000),
+            )
             return stats
         wanted_by_symbol = {
             symbol: {day.isoformat() for day in missing_by_symbol[symbol]}
@@ -236,6 +351,12 @@ class CoreMarketDataService:
                 stats["after"] = self.recent_daily_coverage(days=days, dates=dates)
                 progress_callback(dict(stats))
         stats["after"] = self.recent_daily_coverage(days=days, dates=dates)
+        self._record_recent_daily_backfill_event(
+            dates=dates,
+            limit=limit,
+            stats=stats,
+            duration_ms=int((time.monotonic() - started_at) * 1000),
+        )
         return stats
 
     def backfill(
@@ -246,6 +367,8 @@ class CoreMarketDataService:
         exclude_symbols: set[str] | None = None,
         history_tolerance: int = 0,
     ) -> dict[str, Any]:
+        started_at = time.monotonic()
+        progress_before = self.backfill_progress(bars, history_tolerance=history_tolerance)
         symbols = self._least_covered_symbols(
             limit,
             bars,
@@ -311,11 +434,23 @@ class CoreMarketDataService:
             limit=max(20, limit),
             history_tolerance=history_tolerance,
         )
+        self._record_history_backfill_event(
+            limit=limit,
+            target_bars=bars,
+            history_tolerance=history_tolerance,
+            stats=stats,
+            progress_before=progress_before,
+            duration_ms=int((time.monotonic() - started_at) * 1000),
+        )
         return stats
 
     def backfill_progress(self, target_bars: int, *, history_tolerance: int = 0) -> dict[str, Any]:
         rows = self._backfill_coverage_rows()
-        candidates = self._backfill_candidates(rows, target_bars, history_tolerance=history_tolerance)
+        candidates = self._backfill_candidates(
+            rows,
+            target_bars,
+            history_tolerance=history_tolerance,
+        )
         total_symbols = len(rows)
         pending_symbols = len(candidates)
         completed_symbols = total_symbols - pending_symbols
@@ -323,8 +458,15 @@ class CoreMarketDataService:
         covered_bars = 0
         today = date.today()
         market_dates = self._market_trade_dates(today)
+        shortfall_summary = self._history_shortfall_summary(
+            rows,
+            target_bars,
+            history_tolerance=history_tolerance,
+            today=today,
+            market_dates=market_dates,
+        )
         for row in rows:
-            symbol, listed_on, delisted_on, bars, _, _, _ = self._coverage_tuple(row)
+            symbol, listed_on, delisted_on, _, _, bars, _, _, _ = self._coverage_tuple(row)
             possible = self._possible_bars(
                 target_bars,
                 listed_on,
@@ -344,6 +486,20 @@ class CoreMarketDataService:
             "covered_bars": covered_bars,
             "total_target_bars": total_target_bars,
             "bars_percentage": round(covered_bars / total_target_bars * 100, 2) if total_target_bars else 100.0,
+            "shortfall_summary": shortfall_summary,
+        }
+
+    def history_backfill_status(self, target_bars: int, *, history_tolerance: int = 0) -> dict[str, Any]:
+        events = self.db.scalars(
+            select(MarketDataBackfillEventRecord)
+            .where(MarketDataBackfillEventRecord.task_type == "HISTORY_BACKFILL")
+            .order_by(MarketDataBackfillEventRecord.id.desc())
+            .limit(5)
+        ).all()
+        return {
+            "progress": self.backfill_progress(target_bars, history_tolerance=history_tolerance),
+            "latest_event": self._backfill_event_row(events[0]) if events else None,
+            "recent_events": [self._backfill_event_row(event) for event in events],
         }
 
     def repair_missing_fields(self, *, limit: int = 20, bars: int = 3000, history_tolerance: int = 0) -> dict[str, Any]:
@@ -419,6 +575,57 @@ class CoreMarketDataService:
         )
         return stats
 
+    def backfill_symbol_range(self, symbol: str, *, start_date: date, end_date: date) -> dict[str, Any]:
+        if start_date > end_date:
+            return {
+                "symbol": symbol,
+                "requested": 0,
+                "completed": 0,
+                "failed": 0,
+                "fetched": 0,
+                "normalized": 0,
+                "inserted": 0,
+                "updated": 0,
+                "improved": 0,
+                "unchanged": 0,
+                "skipped_incomplete_new": 0,
+                "errors": [],
+            }
+        stats = {
+            "symbol": symbol,
+            "requested": 1,
+            "completed": 0,
+            "failed": 0,
+            "fetched": 0,
+            "normalized": 0,
+            "inserted": 0,
+            "updated": 0,
+            "improved": 0,
+            "unchanged": 0,
+            "skipped_incomplete_new": 0,
+            "errors": [],
+        }
+        fetcher = BaoStockDailyFetcher()
+        try:
+            rows = fetcher.fetch_history_range(symbol, start_date=start_date, end_date=end_date)
+            upsert_stats = self._upsert_payload(symbol, {"source": fetcher.source_name, "rows": rows})
+            stats["completed"] = 1
+            for key in (
+                "fetched",
+                "normalized",
+                "inserted",
+                "updated",
+                "improved",
+                "unchanged",
+                "skipped_incomplete_new",
+            ):
+                stats[key] = int(upsert_stats.get(key, 0))
+        except Exception as exc:
+            self.db.rollback()
+            stats["failed"] = 1
+            stats["errors"].append({"symbol": symbol, "error": str(exc)[:180]})
+        return stats
+
     def _least_covered_symbols(
         self,
         limit: int,
@@ -445,12 +652,17 @@ class CoreMarketDataService:
         today = date.today()
         market_dates = self._market_trade_dates(today)
         rows = self._backfill_coverage_rows()
-        candidates = self._backfill_candidates(rows, target_bars, history_tolerance=history_tolerance)
+        candidates = self._backfill_candidates(
+            rows,
+            target_bars,
+            history_tolerance=history_tolerance,
+            actionable_only=False,
+        )
         rows_by_symbol = {row[0]: row for row in rows}
         report = []
         for _, _, symbol in candidates[:limit]:
             row = rows_by_symbol[symbol]
-            _, listed_on, delisted_on, bars, status_bars, st_bars, adjusted_bars = self._coverage_tuple(row)
+            _, listed_on, delisted_on, _, _, bars, status_bars, st_bars, adjusted_bars = self._coverage_tuple(row)
             possible = self._possible_bars(
                 target_bars,
                 listed_on,
@@ -470,8 +682,73 @@ class CoreMarketDataService:
                     "missing_history": max(0, possible - int(bars) - max(0, history_tolerance)),
                     "missing_fields": max(0, int(bars) - min(int(status_bars), int(st_bars), int(adjusted_bars))),
                 }
-            )
+        )
         return report
+
+    def _history_shortfall_summary(
+        self,
+        rows: list[Any],
+        target_bars: int,
+        *,
+        history_tolerance: int = 0,
+        today: date,
+        market_dates: list[date],
+    ) -> dict[str, Any]:
+        config = load_research_data_config()
+        allowed_statuses = set(config.production.allowed_listed_statuses)
+        strategy_markets = set(config.universe.strategy_markets)
+        summary = {
+            "actionable_symbols": 0,
+            "actionable_missing_symbols": 0,
+            "actionable_missing_history_bars": 0,
+            "actionable_missing_field_symbols": 0,
+            "actionable_missing_field_bars": 0,
+            "natural_short_history_symbols": 0,
+            "natural_short_history_bars": 0,
+            "delisted_or_inactive_symbols": 0,
+            "non_strategy_market_symbols": 0,
+        }
+        for row in rows:
+            (
+                _symbol,
+                listed_on,
+                delisted_on,
+                listed_status,
+                market,
+                bars,
+                status_bars,
+                st_bars,
+                adjusted_bars,
+            ) = self._coverage_tuple(row)
+            possible = self._possible_bars(
+                target_bars,
+                listed_on,
+                today,
+                market_dates=market_dates,
+                delisted_on=delisted_on,
+            )
+            missing_history = max(0, possible - int(bars) - max(0, history_tolerance))
+            missing_fields = max(0, int(bars) - min(int(status_bars), int(st_bars), int(adjusted_bars)))
+            if listed_status not in allowed_statuses or delisted_on is not None:
+                summary["delisted_or_inactive_symbols"] += 1
+                continue
+            if market not in strategy_markets:
+                summary["non_strategy_market_symbols"] += 1
+                continue
+            if possible < target_bars:
+                summary["natural_short_history_symbols"] += 1
+                summary["natural_short_history_bars"] += max(0, target_bars - possible)
+                continue
+            summary["actionable_symbols"] += 1
+            if missing_history > 0 or missing_fields > 0:
+                summary["actionable_missing_symbols"] += 1
+            if missing_history > 0:
+                summary["actionable_missing_history_bars"] += missing_history
+            if missing_fields > 0:
+                summary["actionable_missing_field_symbols"] += 1
+                summary["actionable_missing_field_bars"] += missing_fields
+        summary["ready"] = summary["actionable_missing_symbols"] == 0
+        return summary
 
     def _field_gap_symbols(self, *, limit: int, target_bars: int, history_tolerance: int = 0) -> list[str]:
         candidates = self._backfill_candidates(
@@ -517,6 +794,8 @@ class CoreMarketDataService:
                 SymbolUniverseRecord.symbol,
                 SymbolUniverseRecord.listed_on,
                 SymbolUniverseRecord.delisted_on,
+                SymbolUniverseRecord.listed_status,
+                SymbolUniverseRecord.market,
                 func.coalesce(subq.c.bars, 0),
                 func.coalesce(subq.c.status_bars, 0),
                 func.coalesce(subq.c.st_bars, 0),
@@ -526,13 +805,35 @@ class CoreMarketDataService:
         ).all())
 
     def _backfill_candidates(
-        self, rows: list[Any], target_bars: int, *, history_tolerance: int = 0
+        self,
+        rows: list[Any],
+        target_bars: int,
+        *,
+        history_tolerance: int = 0,
+        actionable_only: bool = True,
     ) -> list[tuple[int, int, str]]:
         today = date.today()
         market_dates = self._market_trade_dates(today)
+        config = load_research_data_config()
+        allowed_statuses = set(config.production.allowed_listed_statuses)
+        strategy_markets = set(config.universe.strategy_markets)
         candidates = []
         for row in rows:
-            symbol, listed_on, delisted_on, bars, status_bars, st_bars, adjusted_bars = self._coverage_tuple(row)
+            (
+                symbol,
+                listed_on,
+                delisted_on,
+                listed_status,
+                market,
+                bars,
+                status_bars,
+                st_bars,
+                adjusted_bars,
+            ) = self._coverage_tuple(row)
+            if actionable_only and (
+                listed_status not in allowed_statuses or market not in strategy_markets or delisted_on is not None
+            ):
+                continue
             possible = self._possible_bars(
                 target_bars,
                 listed_on,
@@ -540,6 +841,8 @@ class CoreMarketDataService:
                 market_dates=market_dates,
                 delisted_on=delisted_on,
             )
+            if actionable_only and possible < target_bars:
+                continue
             missing_history = max(0, possible - int(bars) - max(0, history_tolerance))
             missing_fields = max(0, int(bars) - min(int(status_bars), int(st_bars), int(adjusted_bars)))
             deficit = missing_fields + missing_history
@@ -552,7 +855,7 @@ class CoreMarketDataService:
         row = next((item for item in self._backfill_coverage_rows() if item[0] == symbol), None)
         if row is None:
             return target_bars
-        _, listed_on, delisted_on, bars, status_bars, st_bars, adjusted_bars = self._coverage_tuple(row)
+        _, listed_on, delisted_on, _, _, bars, status_bars, st_bars, adjusted_bars = self._coverage_tuple(row)
         today = date.today()
         possible = self._possible_bars(
             target_bars,
@@ -620,6 +923,136 @@ class CoreMarketDataService:
     def _chunks(values: list[str], size: int) -> list[list[str]]:
         return [values[index : index + size] for index in range(0, len(values), size)]
 
+    def _record_recent_daily_backfill_event(
+        self,
+        *,
+        dates: list[date],
+        limit: int,
+        stats: dict[str, Any],
+        duration_ms: int,
+    ) -> None:
+        before = stats.get("before") or {}
+        after = stats.get("after") or before
+        failed = int(stats.get("failed") or 0)
+        completed = int(stats.get("completed") or 0)
+        requested = int(stats.get("requested") or 0)
+        if failed and completed:
+            status = "PARTIAL"
+        elif failed:
+            status = "FAILED"
+        elif requested == 0:
+            status = "NOOP"
+        else:
+            status = "SUCCESS"
+        lesson_note = None
+        if limit > 50 or duration_ms >= 90000:
+            lesson_note = "近期日线补齐应优先使用不超过50只的小批次，长事务容易超时且不利于逐批复查。"
+        elif limit <= 20:
+            lesson_note = "后段缺口补齐采用单批20只更稳，避免连续多批脚本超时后残留临时进程。"
+        self.db.add(
+            MarketDataBackfillEventRecord(
+                event_id=new_run_id(),
+                source="BAOSTOCK",
+                task_type="RECENT_DAILY",
+                status=status,
+                window_start=min(dates) if dates else None,
+                window_end=max(dates) if dates else None,
+                target_dates_json=[trade_date.isoformat() for trade_date in dates],
+                batch_limit=limit,
+                requested=requested,
+                completed=completed,
+                failed=failed,
+                inserted=int(stats.get("inserted") or 0),
+                updated=int(stats.get("updated") or 0),
+                coverage_before=self._minimum_coverage(before),
+                coverage_after=self._minimum_coverage(after),
+                duration_ms=duration_ms,
+                lesson_note=lesson_note,
+                stats_json={key: value for key, value in stats.items() if key not in {"symbols", "before", "after"}},
+            )
+        )
+
+    def _record_history_backfill_event(
+        self,
+        *,
+        limit: int,
+        target_bars: int,
+        history_tolerance: int,
+        stats: dict[str, Any],
+        progress_before: dict[str, Any],
+        duration_ms: int,
+    ) -> None:
+        progress_after = stats.get("progress") or progress_before
+        failed = int(stats.get("failed") or 0)
+        completed = int(stats.get("completed") or 0)
+        requested = int(stats.get("requested") or 0)
+        if failed and completed:
+            status = "PARTIAL"
+        elif failed:
+            status = "FAILED"
+        elif requested == 0:
+            status = "NOOP"
+        else:
+            status = "SUCCESS"
+        lesson_note = None
+        if duration_ms >= 180000 or limit > 50:
+            lesson_note = "历史K线补齐应使用后台小批次执行，避免长事务阻塞每日荐股计划。"
+        elif limit <= 20:
+            lesson_note = "历史K线后段补齐采用单批20只更稳，便于批后复查覆盖率。"
+        self.db.add(
+            MarketDataBackfillEventRecord(
+                event_id=new_run_id(),
+                source="BAOSTOCK",
+                task_type="HISTORY_BACKFILL",
+                status=status,
+                batch_limit=limit,
+                requested=requested,
+                completed=completed,
+                failed=failed,
+                inserted=int(stats.get("inserted") or 0),
+                updated=int(stats.get("updated") or 0),
+                coverage_before=float(progress_before.get("bars_percentage") or 0) / 100,
+                coverage_after=float(progress_after.get("bars_percentage") or 0) / 100,
+                duration_ms=duration_ms,
+                lesson_note=lesson_note,
+                stats_json={
+                    "target_bars": target_bars,
+                    "history_tolerance": history_tolerance,
+                    "progress_before": progress_before,
+                    "progress_after": progress_after,
+                    "shortfall_report": stats.get("shortfall_report") or [],
+                    "symbols": stats.get("symbols") or [],
+                    "errors": stats.get("errors") or [],
+                },
+            )
+        )
+
+    @staticmethod
+    def _backfill_event_row(event: MarketDataBackfillEventRecord) -> dict[str, Any]:
+        return {
+            "event_id": event.event_id,
+            "source": event.source,
+            "task_type": event.task_type,
+            "status": event.status,
+            "batch_limit": event.batch_limit,
+            "requested": event.requested,
+            "completed": event.completed,
+            "failed": event.failed,
+            "inserted": event.inserted,
+            "updated": event.updated,
+            "coverage_before": event.coverage_before,
+            "coverage_after": event.coverage_after,
+            "duration_ms": event.duration_ms,
+            "lesson_note": event.lesson_note,
+            "created_at": event.created_at,
+        }
+
+    @staticmethod
+    def _minimum_coverage(coverage: dict[str, Any]) -> float | None:
+        rows = coverage.get("dates") or []
+        values = [float(row.get("coverage")) for row in rows if row.get("coverage") is not None]
+        return min(values) if values else None
+
     @staticmethod
     def _possible_bars(
         target_bars: int,
@@ -643,12 +1076,15 @@ class CoreMarketDataService:
         return min(target_bars, max(1, int((end - listed_on).days * 240 / 365)))
 
     @staticmethod
-    def _coverage_tuple(row: Any) -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+    def _coverage_tuple(row: Any) -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
         if len(row) == 6:
             symbol, listed_on, bars, status_bars, st_bars, adjusted_bars = row
-            return symbol, listed_on, None, bars, status_bars, st_bars, adjusted_bars
-        symbol, listed_on, delisted_on, bars, status_bars, st_bars, adjusted_bars = row
-        return symbol, listed_on, delisted_on, bars, status_bars, st_bars, adjusted_bars
+            return symbol, listed_on, None, "ACTIVE", "主板", bars, status_bars, st_bars, adjusted_bars
+        if len(row) == 7:
+            symbol, listed_on, delisted_on, bars, status_bars, st_bars, adjusted_bars = row
+            return symbol, listed_on, delisted_on, "ACTIVE", "主板", bars, status_bars, st_bars, adjusted_bars
+        symbol, listed_on, delisted_on, listed_status, market, bars, status_bars, st_bars, adjusted_bars = row
+        return symbol, listed_on, delisted_on, listed_status, market, bars, status_bars, st_bars, adjusted_bars
 
     def _fetch_history(self, symbol: str, bars: int) -> dict[str, Any]:
         errors = []
@@ -780,9 +1216,11 @@ class CoreMarketDataService:
     def _normalize_row(self, symbol: str, row: dict[str, Any], source: str) -> dict[str, Any] | None:
         try:
             trade_date = date.fromisoformat(str(row.get("date") or row.get("trade_date"))[:10])
-            open_price, high, low, close, volume = (
-                float(row.get(key)) for key in ("open", "high", "low", "close", "volume")
-            )
+            open_price, high, low, close = (float(row.get(key)) for key in ("open", "high", "low", "close"))
+            trade_status = str(row.get("trade_status") or "UNKNOWN")
+            volume = self._number(row.get("volume"))
+            if volume is None and trade_status == "SUSPENDED":
+                volume = 0.0
             if not (low > 0 and high >= max(open_price, close) and low <= min(open_price, close) and volume >= 0):
                 return None
             return {
@@ -801,7 +1239,7 @@ class CoreMarketDataService:
                 "qfq_high": self._number(row.get("qfq_high")),
                 "qfq_low": self._number(row.get("qfq_low")),
                 "qfq_close": self._number(row.get("qfq_close")),
-                "trade_status": str(row.get("trade_status") or "UNKNOWN"),
+                "trade_status": trade_status,
                 "is_st": self._boolean(row.get("is_st")),
                 "source": source or "UNKNOWN",
                 "quality_status": "VALID",

@@ -105,8 +105,17 @@ Tushare、MyData、AKShare 不在运行依赖或自动任务中。没有独立�
 # 根目录启动
 .\start_local_stack.bat
 
-# 挂机补齐研究数据；Ctrl+C 安全停止
+# 小批循环补齐复盘、荐股和策略研究数据；默认 all 会持续补到没有缺失数据
 .\backfill_research_data.bat
+
+# 只跑有限批次，便于人工观察
+.\backfill_research_data.bat all --max-batches 3 --interval 5
+
+# 只查看覆盖状态
+.\backfill_research_data.bat status
+
+# 旧的 3000 根研究历史长跑改为显式命令，避免默认入口产生长事务
+.\backfill_research_data.bat legacy-history --batches 0 --batch-size 20 --bars 3000 --interval 10
 
 # 后端
 cd backend
