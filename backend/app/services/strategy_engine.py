@@ -19,6 +19,8 @@ class StrategyContext:
     rps_fast: float
     rps_slow: float
     market_breadth_60: float | None = None
+    market_breadth_60_delta_3d: float | None = None
+    recent_risk_off_count_3d: int = 0
     lowvol_rank: float = 1.0
     sector_group: str | None = None
     fallback_reasons: tuple[str, ...] = ()
@@ -133,6 +135,8 @@ class StrategyEngine:
             rps_fast=relative.neutral_percentile,
             rps_slow=relative.neutral_percentile,
             market_breadth_60=None,
+            market_breadth_60_delta_3d=None,
+            recent_risk_off_count_3d=0,
             lowvol_rank=1.0,
             sector_group=None,
             fallback_reasons=(reason,),
@@ -341,6 +345,7 @@ class StrategyEngine:
         pullback_low = float(low.iloc[-ind.pullback_window :].min())
         prior_low_start = -(ind.pullback_window + ind.prior_low_window)
         prior_low = float(low.iloc[prior_low_start : -ind.pullback_window].min())
+        smooth_momentum = self._smooth_momentum(close, window=25)
         return {
             "trade_date": str(df["trade_date"].iloc[-1])[:10],
             "close": last,
@@ -361,6 +366,7 @@ class StrategyEngine:
             "resistance60": resistance_long,
             "price_position_60": (last - low_long) / max(high_long - low_long, np.finfo(float).eps),
             "drawdown_60": last / max(high_long, np.finfo(float).eps) - 1,
+            **smooth_momentum,
             "amount20": float(df.get("amount", pd.Series([0] * len(df))).iloc[support_slice].mean())
             if "amount" in df
             else 0.0,
@@ -379,6 +385,7 @@ class StrategyEngine:
         return [
             self._trend_evaluation(features, context),
             self._weak_support_reclaim_evaluation(features, context),
+            self._repair_strong_lowvol_reclaim_evaluation(features, context),
         ]
 
     def _trend_evaluation(self, f: dict[str, Any], context: StrategyContext) -> StrategyEvaluation:
@@ -476,6 +483,46 @@ class StrategyEngine:
         )
         return StrategyEvaluation("WEAK_SUPPORT_RECLAIM", rule, (path,))
 
+    def _repair_strong_lowvol_reclaim_evaluation(self, f: dict[str, Any], context: StrategyContext) -> StrategyEvaluation:
+        rule = self.profile.strategies["REPAIR_STRONG_LOWVOL_RECLAIM"]
+        path = ConditionPath(
+            key="REPAIR_STRONG_LOWVOL_RECLAIM",
+            label="修复路由强RS低波收回路径",
+            mode="ALL",
+            conditions=(
+                ConditionResult("ABOVE_MA20", "最新价收回二十日均线", f["close"] > f["ma20"]),
+                ConditionResult("NEAR_MA50", "最新价接近或收回五十日均线", f["close"] >= f["ma50"] * 0.985),
+                ConditionResult("RPS_FAST", "短周期相对强度达到试运行门槛", context.rps_fast >= rule.minimum_rps_fast),
+                ConditionResult("RPS_SLOW", "中周期相对强度达到试运行门槛", context.rps_slow >= rule.minimum_rps_slow),
+                ConditionResult(
+                    "LOW_VOL_RANK",
+                    "低波动横截面分位处于修复候选区间",
+                    self._lowvol_rank(context) >= rule.minimum_lowvol_rank,
+                ),
+                ConditionResult(
+                    "LOW_VOL_RANK_CEILING",
+                    "低波动横截面分位未过高",
+                    self._lowvol_rank(context) <= rule.maximum_lowvol_rank,
+                ),
+                ConditionResult(
+                    "DRAWDOWN_60",
+                    "六十日回撤处于修复区",
+                    f["drawdown_60"] >= rule.minimum_drawdown_60 and f["drawdown_60"] <= -0.03,
+                ),
+                ConditionResult(
+                    "PRICE_POSITION_60",
+                    "六十日区间位置不过热",
+                    f["price_position_60"] <= rule.maximum_price_position_60,
+                ),
+                ConditionResult(
+                    "VOLUME_NOT_OVERHEATED",
+                    "短期量能不过热",
+                    not rule.maximum_volume_ratio or f["dry_volume_ratio"] <= rule.maximum_volume_ratio,
+                ),
+            ),
+        )
+        return StrategyEvaluation("REPAIR_STRONG_LOWVOL_RECLAIM", rule, (path,))
+
     def _build_signal(
         self,
         evaluation: StrategyEvaluation,
@@ -506,6 +553,8 @@ class StrategyEngine:
         score = self._score(evaluation, f, context)
         if evaluation.key == "TREND_PULLBACK":
             stop = min(f["support20"], f["pullback_low"]) * (1 - rule.stop_buffer_pct)
+        elif evaluation.key == "REPAIR_STRONG_LOWVOL_RECLAIM":
+            stop = f["close"] * (1 - rule.stop_buffer_pct)
         else:
             stop = min(f["pullback_low"], f["support20"]) * (1 - rule.stop_buffer_pct)
         return self._signal(
@@ -647,6 +696,15 @@ class StrategyEngine:
             "dry_volume_ratio": round(f["dry_volume_ratio"], 2),
             "price_position_60": round(f["price_position_60"], 2),
             "drawdown_60": round(f["drawdown_60"], 4),
+            "smooth_momentum_25d_return_annualized": None
+            if f["smooth_momentum_25d_return_annualized"] is None
+            else round(f["smooth_momentum_25d_return_annualized"], 2),
+            "smooth_momentum_25d_r2": None
+            if f["smooth_momentum_25d_r2"] is None
+            else round(f["smooth_momentum_25d_r2"], 4),
+            "smooth_momentum_25d_score": None
+            if f["smooth_momentum_25d_score"] is None
+            else round(f["smooth_momentum_25d_score"], 2),
             "amount20": round(f["amount20"], 2),
             "rps_fast": round(context.rps_fast, 2),
             "rps_slow": round(context.rps_slow, 2),
@@ -657,6 +715,46 @@ class StrategyEngine:
             "market_breadth_60": None
             if context.market_breadth_60 is None
             else round(context.market_breadth_60, 4),
+            "market_breadth_60_delta_3d": None
+            if context.market_breadth_60_delta_3d is None
+            else round(context.market_breadth_60_delta_3d, 4),
+            "recent_risk_off_count_3d": context.recent_risk_off_count_3d,
+        }
+
+    @staticmethod
+    def _smooth_momentum(close: pd.Series, *, window: int = 25) -> dict[str, float | None]:
+        closes = pd.to_numeric(close.tail(window), errors="coerce").dropna()
+        if len(closes) < window or (closes <= 0).any():
+            return {
+                "smooth_momentum_25d_return_annualized": None,
+                "smooth_momentum_25d_r2": None,
+                "smooth_momentum_25d_score": None,
+            }
+        y = np.log(closes.to_numpy(dtype=float))
+        x = np.arange(len(y), dtype=float)
+        weights = np.linspace(1.0, 2.0, len(y), dtype=float)
+        weight_sum = float(weights.sum())
+        x_mean = float(np.dot(weights, x) / weight_sum)
+        y_mean = float(np.dot(weights, y) / weight_sum)
+        centered_x = x - x_mean
+        centered_y = y - y_mean
+        denominator = float(np.dot(weights, centered_x * centered_x))
+        if denominator <= 0:
+            return {
+                "smooth_momentum_25d_return_annualized": None,
+                "smooth_momentum_25d_r2": None,
+                "smooth_momentum_25d_score": None,
+            }
+        slope = float(np.dot(weights, centered_x * centered_y) / denominator)
+        fitted = y_mean + slope * centered_x
+        residual_ss = float(np.dot(weights, (y - fitted) ** 2))
+        total_ss = float(np.dot(weights, centered_y**2))
+        r2 = 0.0 if total_ss <= 0 else max(0.0, min(1.0, 1.0 - residual_ss / total_ss))
+        annualized_return = float((np.exp(slope * 252) - 1) * 100)
+        return {
+            "smooth_momentum_25d_return_annualized": annualized_return,
+            "smooth_momentum_25d_r2": r2,
+            "smooth_momentum_25d_score": annualized_return * r2,
         }
 
     def _lowvol_rank(self, context: StrategyContext) -> float:

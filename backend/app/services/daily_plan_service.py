@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -65,18 +66,9 @@ class DailyPlanService:
             self.db.commit()
         steps = set(run.completed_steps_json or [])
         try:
-            if refresh_history and self._needs_recent_daily_backfill(run, steps):
-                recent_backfill = self._ensure_recent_daily(run, trade_date)
+            if refresh_history and "RECENT_DAILY_BACKFILL" not in steps:
+                recent_backfill = self._recent_daily_plan_check(trade_date)
                 run.summary_json = {**run.summary_json, "recent_daily_backfill": recent_backfill}
-                if int(recent_backfill.get("inserted") or 0) > 0:
-                    self._invalidate_steps(
-                        run,
-                        steps,
-                        "OUTCOME_REVIEW",
-                        "MARKET_REGIME",
-                        "STRATEGY_SCAN",
-                        "POSITION_PLAN",
-                    )
                 self._complete(run, steps, "RECENT_DAILY_BACKFILL")
             if refresh_history and "HISTORY_BACKFILL" not in steps:
                 backfill = self._prepare_history_backfill()
@@ -85,17 +77,11 @@ class DailyPlanService:
                     self._invalidate_steps(run, steps, "MARKET_REGIME", "STRATEGY_SCAN", "POSITION_PLAN")
                 self._complete(run, steps, "HISTORY_BACKFILL")
             if "OUTCOME_REVIEW" not in steps:
-                review = ReviewService(self.db).mature(trade_date)
+                review = ReviewService(self.db).mature(trade_date, backfill_missing=False)
                 run.summary_json = {**run.summary_json, "review": review}
                 self._complete(run, steps, "OUTCOME_REVIEW")
             if "EVENT_REFRESH" not in steps:
-                if trade_date == beijing_today():
-                    try:
-                        event_result = self.news.refresh(limit_per_source=5)
-                    except Exception as exc:
-                        event_result = {"status": "FAILED", "error": str(exc)[:300]}
-                else:
-                    event_result = {"status": "SKIPPED", "reason": "仅在当日计划中刷新实时事件"}
+                event_result = self._event_refresh_result(trade_date)
                 run.summary_json = {**run.summary_json, "events": event_result}
                 self._complete(run, steps, "EVENT_REFRESH")
             latest_bar_date = self.contexts.latest_signal_date(trade_date)
@@ -130,6 +116,15 @@ class DailyPlanService:
             self.db.commit()
             raise
         return self.get(trade_date)
+
+    def _event_refresh_result(self, trade_date: date) -> dict:
+        if trade_date != beijing_today():
+            return {"status": "SKIPPED", "reason": "仅在当日计划中刷新实时事件"}
+        return {
+            "status": "DEFERRED",
+            "reason": "外部事件刷新已从今日计划主链路移出，避免慢 API 阻塞荐股和纸面观察。",
+            "summary": self.news.summary(),
+        }
 
     def ensure_recent_daily_on_startup(self, trade_date: date) -> dict:
         run = self.db.scalar(select(DailyPlanRunRecord).where(DailyPlanRunRecord.trade_date == trade_date))
@@ -174,6 +169,17 @@ class DailyPlanService:
             "target_coverage": self.RECENT_DAILY_MIN_COVERAGE,
             "before": coverage,
             "after": coverage,
+        }
+
+    def _recent_daily_plan_check(self, trade_date: date) -> dict:
+        result = self._json_safe(self.recent_daily_preflight(trade_date))
+        if result.get("status") != "MISSING":
+            return result
+        return {
+            **result,
+            "status": "DEFERRED",
+            "message": "近端日线覆盖不足，今日计划不再同步补日线；请通过 backfill_research_data.bat 或后台任务补齐后再复核。",
+            "deferred_from_daily_plan": True,
         }
 
     def _ensure_recent_daily(self, run: DailyPlanRunRecord, trade_date: date) -> dict:
@@ -448,6 +454,16 @@ class DailyPlanService:
             "CAPITAL_SAMPLE_PENDING",
         }:
             return "2025+资金回放门禁未通过"
+        if ((row.get("replacement_gate") or {}).get("status")) in {
+            "REPLACEMENT_QUALITY_FAILED",
+            "REPLACEMENT_SAMPLE_PENDING",
+        }:
+            return "持仓替换质量门禁未通过"
+        if ((row.get("recent_replacement_gate") or {}).get("status")) in {
+            "REPLACEMENT_QUALITY_FAILED",
+            "REPLACEMENT_SAMPLE_PENDING",
+        }:
+            return "2025+持仓替换质量门禁未通过"
         if ((row.get("walk_forward_gate") or {}).get("status")) == "WALK_FORWARD_QUALITY_FAILED":
             return "近期滚动前向路径门禁未通过"
         return None
@@ -467,6 +483,7 @@ class DailyPlanService:
         self._clear_unconfirmed_daily_theses(signal_date)
         if regime.regime in set(self.engine.profile.market.blocked_regimes):
             paper = self._paper_observations(signal_date, reason=regime.regime)
+            strategy_gates = self._strategy_quality_gates()
             run.summary_json = {
                 **run.summary_json,
                 "scan": {
@@ -482,7 +499,17 @@ class DailyPlanService:
                     "paper_observations": paper["created"],
                     "production_strategy_keys": paper.get("production_strategy_keys") or [],
                     "research_observation_keys": paper.get("research_observation_keys") or [],
+                    "trial_candidate_keys": paper.get("trial_candidate_keys") or [],
                     "paper_observation": paper,
+                    "strategy_combo": self._strategy_combo_summary(
+                        route,
+                        strategy_gates,
+                        set(paper.get("production_strategy_keys") or []),
+                        set(paper.get("research_observation_keys") or []),
+                        set(paper.get("trial_candidate_keys") or []),
+                        market_blocked=True,
+                        paper_observations=paper["created"],
+                    ),
                     "explanation": self._market_gate_explanation(regime),
                 },
             }
@@ -517,14 +544,36 @@ class DailyPlanService:
         research_observation_keys = {
             key for key, gate in strategy_gates.items() if self._passes_research_observation_gate(gate)
         }
-        observation_strategy_keys = production_strategy_keys | research_observation_keys
+        trial_candidate_keys = self._trial_candidate_strategy_keys(strategy_gates)
+        observation_strategy_keys = production_strategy_keys | research_observation_keys | trial_candidate_keys
         original_eligible = len(symbols)
         route_blocked = self._route_blocks_production_strategies(
             route.get("route_regime"),
             production_strategy_keys,
         )
-        if route.get("route_regime") == "REPAIR" or route_blocked:
+        if route_blocked:
             _selected, _blocked, portfolio_gate = self._select_with_portfolio_capacity([])
+            paper = (
+                self._paper_observations(signal_date, reason="SELECTION_ROUTE_BLOCKED")
+                if research_observation_keys or trial_candidate_keys
+                else {
+                    "eligible": original_eligible,
+                    "source_eligible": original_eligible,
+                    "prefilter": {
+                        "enabled": False,
+                        "reason": "SELECTION_ROUTE_BLOCKED",
+                        "strategy_keys": sorted(observation_strategy_keys),
+                        "source_eligible": original_eligible,
+                        "kept": original_eligible,
+                    },
+                    "matched": 0,
+                    "shadow_matched": 0,
+                    "created": 0,
+                    "production_strategy_keys": sorted(production_strategy_keys),
+                    "research_observation_keys": sorted(research_observation_keys),
+                    "trial_candidate_keys": sorted(trial_candidate_keys),
+                }
+            )
             explanation = self._strategy_scan_explanation(
                 original_eligible,
                 0,
@@ -545,9 +594,10 @@ class DailyPlanService:
                         "source_eligible": original_eligible,
                         "kept": original_eligible,
                     },
-                    "matched": 0,
+                    "matched": paper["matched"],
                     "selected": 0,
-                    "shadow_matched": 0,
+                    "shadow_matched": paper["shadow_matched"],
+                    "paper_observations": paper["created"],
                     "quality_blocked": 0,
                     "capacity_blocked": 0,
                     "portfolio_gate": portfolio_gate,
@@ -555,6 +605,17 @@ class DailyPlanService:
                     "route_blocked": route_blocked,
                     "production_strategy_keys": sorted(production_strategy_keys),
                     "research_observation_keys": sorted(research_observation_keys),
+                    "trial_candidate_keys": sorted(trial_candidate_keys),
+                    "paper_observation": paper,
+                    "strategy_combo": self._strategy_combo_summary(
+                        route,
+                        strategy_gates,
+                        production_strategy_keys,
+                        research_observation_keys,
+                        trial_candidate_keys,
+                        route_blocked=route_blocked,
+                        paper_observations=paper["created"],
+                    ),
                     "block_stage": explanation.get("stage"),
                     "primary_reason": explanation.get("primary_reason"),
                     "explanation": explanation,
@@ -568,6 +629,7 @@ class DailyPlanService:
             observation_strategy_keys,
         )
         quality_blocked = 0
+        paper_observation_candidates = []
         event_adjustments = self.news.selection_adjustments(symbols)
         for symbol in symbols:
             bundle = self.contexts.build(symbol.symbol, symbol.industry_board, signal_date)
@@ -583,24 +645,42 @@ class DailyPlanService:
                 bundle.frame,
                 context=bundle.strategy_context,
                 include_shadow=True,
-                allowed_strategy_keys=production_strategy_keys,
+                allowed_strategy_keys=observation_strategy_keys,
             )
-            active = [
-                signal for signal in signals if signal.status != "SHADOW"
-            ]
-            shadow = [
-                signal for signal in signals if signal.status == "SHADOW"
-            ]
-            gated_active = []
+            active = [signal for signal in signals if signal.status != "SHADOW"]
+            shadow = [signal for signal in signals if signal.status == "SHADOW"]
+            production_active = []
             for signal in active:
                 gate = strategy_gates.get(signal.strategy_key) or {}
-                if not self._passes_strategy_quality_gate(gate):
+                production_ready = self._passes_strategy_quality_gate(gate)
+                research_observation = signal.strategy_key in research_observation_keys
+                trial_matches = self._trial_candidate_matches(signal, gate)
+                if production_ready:
+                    production_active.append(signal)
+                else:
                     quality_blocked += 1
                     shadow_candidates.append((signal.score, symbol, signal))
-                else:
-                    gated_active.append(signal)
-            active = gated_active
-            if active:
+                    if research_observation or trial_matches:
+                        paper_score = self._paper_candidate_score(signal, trial_matches)
+                        paper_observation_candidates.append(
+                            self._paper_observation_row(
+                                paper_score,
+                                symbol,
+                                signal,
+                                gate,
+                                research_observation,
+                                trial_matches,
+                            )
+                        )
+            for signal in shadow:
+                gate = strategy_gates.get(signal.strategy_key) or {}
+                trial_matches = self._trial_candidate_matches(signal, gate)
+                if trial_matches:
+                    paper_score = self._paper_candidate_score(signal, trial_matches)
+                    paper_observation_candidates.append(
+                        self._paper_observation_row(paper_score, symbol, signal, gate, False, trial_matches)
+                    )
+            if production_active:
                 event_evidence = event_adjustments.get(symbol.symbol) or {
                     "score_delta": 0,
                     "eligible_events": 0,
@@ -609,11 +689,11 @@ class DailyPlanService:
                     "event_ids": [],
                 }
                 ranking_score = self._candidate_ranking_score(
-                    active[0],
+                    production_active[0],
                     event_evidence["score_delta"],
-                    strategy_gates.get(active[0].strategy_key) or {},
+                    strategy_gates.get(production_active[0].strategy_key) or {},
                 )
-                candidates.append((ranking_score["score"], symbol, active[0], event_evidence, ranking_score))
+                candidates.append((ranking_score["score"], symbol, production_active[0], event_evidence, ranking_score))
             if shadow:
                 shadow_candidates.append((shadow[0].score, symbol, shadow[0]))
         selected, capacity_blocked, portfolio_gate = self._select_with_portfolio_capacity(candidates, strategy_gates)
@@ -726,9 +806,30 @@ class DailyPlanService:
                 )
             )
         self.db.commit()
+        paper_observations_created = 0
+        selected_paper_rows = self._select_paper_observation_rows(
+            paper_observation_candidates,
+            limit=self.engine.profile.selection.maximum_recommendations,
+        )
+        for row in selected_paper_rows:
+            observation_gate = "RESEARCH_TRIAL_CANDIDATE" if row["trial_matches"] else "RESEARCH_OBSERVATION"
+            if self._create_paper_observation(
+                row["symbol"],
+                row["signal"],
+                signal_date,
+                score=row["score"],
+                gate=row["gate"],
+                blocked_by="STRATEGY_RESEARCH_TRIAL",
+                observation_gate=observation_gate,
+                note="强离线研究线索进入纸面观察，不进入正式荐股池",
+                trial_matches=row["trial_matches"],
+            ):
+                paper_observations_created += 1
+        if paper_observations_created:
+            self.db.commit()
         scan_block_stage = (
             "SELECTION_ROUTE"
-            if route.get("route_regime") == "REPAIR" or (route_blocked and not candidates and not selected)
+            if route_blocked and not candidates and not selected
             else None
             if selected
             else "STRATEGY_FILTER"
@@ -744,11 +845,25 @@ class DailyPlanService:
                 "shadow_matched": len(shadow_candidates),
                 "quality_blocked": quality_blocked,
                 "capacity_blocked": len(capacity_blocked),
+                "paper_observations": paper_observations_created,
+                "paper_trial_candidate_selection_counts": self._paper_trial_candidate_counts(selected_paper_rows),
                 "portfolio_gate": portfolio_gate,
                 "route_regime": route.get("route_regime"),
                 "route_blocked": route_blocked,
                 "production_strategy_keys": sorted(production_strategy_keys),
                 "research_observation_keys": sorted(research_observation_keys),
+                "trial_candidate_keys": sorted(trial_candidate_keys),
+                "strategy_combo": self._strategy_combo_summary(
+                    route,
+                    strategy_gates,
+                    production_strategy_keys,
+                    research_observation_keys,
+                    trial_candidate_keys,
+                    route_blocked=route_blocked,
+                    matched_count=len(candidates),
+                    selected_count=len(selected),
+                    paper_observations=paper_observations_created,
+                ),
                 "block_stage": scan_block_stage,
                 "explanation": self._strategy_scan_explanation(
                     len(symbols),
@@ -793,6 +908,292 @@ class DailyPlanService:
         if not rules:
             return False
         return all(rule.allowed_route_regimes and route_regime not in rule.allowed_route_regimes for rule in rules)
+
+    def _strategy_combo_summary(
+        self,
+        route: dict | None,
+        strategy_gates: dict[str, dict],
+        production_strategy_keys: set[str],
+        research_observation_keys: set[str],
+        trial_candidate_keys: set[str],
+        *,
+        route_blocked: bool = False,
+        market_blocked: bool = False,
+        matched_count: int = 0,
+        selected_count: int = 0,
+        paper_observations: int = 0,
+    ) -> dict[str, Any]:
+        route_regime = (route or {}).get("route_regime")
+        definitions = [
+            {
+                "role": "TREND",
+                "label": "趋势顺风",
+                "target_routes": ["HOT"],
+                "purpose": "强趋势和市场宽度支持时提供进攻候选",
+            },
+            {
+                "role": "WEAK_REPAIR",
+                "label": "弱市/修复",
+                "target_routes": ["WEAK", "REPAIR"],
+                "purpose": "弱市支撑收回、修复过渡和低波企稳",
+            },
+            {
+                "role": "RANGE_LOWVOL",
+                "label": "震荡低波",
+                "target_routes": ["EXPANSION", "REPAIR"],
+                "purpose": "趋势不强时寻找短周期高胜率位置",
+                "research_queue": [
+                    {
+                        "candidate_key": "EXPANSION_CYCLICAL_RPS80_LOWVOL_PULLBACK",
+                        "candidate_type": "COMPLEMENTARY_EXPANSION_RESEARCH",
+                        "evidence_role": "PRIMARY_NARROW_CANDIDATE",
+                        "status": "COVERAGE_REWORK_REQUIRED",
+                        "sample_count": 8,
+                        "managed_win_rate": 87.5,
+                        "managed_average_return": 10.26,
+                        "selected_sample_count": 6,
+                        "selected_managed_win_rate": 83.33,
+                        "selected_managed_average_return": 10.18,
+                        "recent_window": "2024-10+ targeted 24-anchor probe plus offset24 check",
+                        "decision": "KEEP_AS_PRIMARY_RANGE_LOWVOL_RESEARCH_LINE",
+                        "next_action": "REWORK_COVERAGE_OR_REPLACEMENT_PATH",
+                        "evidence": "logs/range_lowvol_cyclical_rps80_targeted_probe_20260625.jsonl",
+                        "positive_context": {
+                            "sector_group": "周期资源",
+                            "rps_bucket": "80_90",
+                            "sample_count": 8,
+                            "managed_win_rate": 87.5,
+                            "managed_average_return": 10.26,
+                        },
+                        "counter_evidence": {
+                            "reason": "sample_and_concentration_pending",
+                            "cursor_after_605599": {
+                                "sample_count": 0,
+                                "evidence": "logs/range_lowvol_cyclical_rps80_targeted_probe_cursor_605599_20260625.jsonl",
+                            },
+                            "offset24_window": {
+                                "sample_count": 1,
+                                "managed_win_rate": 100.0,
+                                "managed_average_return": 13.16,
+                                "evidence": "logs/range_lowvol_cyclical_rps80_targeted_probe_offset24_20260625.jsonl",
+                            },
+                            "adjacent_band_candidate": {
+                                "candidate_key": "EXPANSION_CYCLICAL_RPS75_LOWVOL_BAND_PULLBACK",
+                                "status": "CAPITAL_REWORK_REQUIRED",
+                                "rank_guard_status": "RANK_GUARD_VALIDATED",
+                                "sample_count": 20,
+                                "managed_win_rate": 80.0,
+                                "managed_average_return": 8.58,
+                                "win_rate_20d": 80.0,
+                                "average_return_20d": 10.02,
+                                "selected_sample_count": 10,
+                                "selected_managed_win_rate": 60.0,
+                                "selected_managed_average_return": 4.46,
+                                "replacement_comparable_events": 6,
+                                "replacement_helpful_rate": 66.67,
+                                "replacement_average_advantage": -0.36,
+                                "real_replacement_comparable_events": 6,
+                                "real_replacement_helpful_rate": 83.33,
+                                "real_replacement_average_advantage": 10.49,
+                                "same_symbol_rollover_events": 5,
+                                "same_symbol_rollover_helpful_rate": 20.0,
+                                "same_symbol_rollover_average_advantage": -2.04,
+                                "evidence": "logs/range_lowvol_cyclical_rps75_band_rank_guard_120_probe_20260626.jsonl",
+                                "guard_evidence": {
+                                    "symbol_limit": 120,
+                                    "source_batch_symbols": 180,
+                                    "next_symbol_after": "603696",
+                                    "sample_count": 20,
+                                    "managed_win_rate": 80.0,
+                                    "managed_average_return": 8.58,
+                                    "selected_sample_count": 10,
+                                    "selected_managed_win_rate": 60.0,
+                                    "selected_managed_average_return": 4.46,
+                                },
+                                "wider_guard_evidence": {
+                                    "symbol_limit": 140,
+                                    "source_batch_symbols": 180,
+                                    "next_symbol_after": "605358",
+                                    "sample_count": 24,
+                                    "managed_win_rate": 83.33,
+                                    "managed_average_return": 9.01,
+                                    "selected_sample_count": 10,
+                                    "selected_managed_win_rate": 60.0,
+                                    "selected_managed_average_return": 4.37,
+                                    "evidence": "logs/range_lowvol_cyclical_rps75_band_rank_guard_140_probe_20260626.jsonl",
+                                },
+                                "cursor_counter_evidence": {
+                                    "window": "ranked cursor after 603696",
+                                    "sample_count": 5,
+                                    "managed_win_rate": 40.0,
+                                    "managed_average_return": -2.54,
+                                    "average_return_20d": -11.42,
+                                    "evidence": "logs/range_lowvol_cyclical_rps75_band_rollover_probe_cursor_603696_20260625.jsonl",
+                                },
+                            },
+                            "blockers": [
+                                "SAMPLE_COUNT_PENDING",
+                                "SECTOR_GROUP_CONCENTRATION_HIGH",
+                                "PERIOD_STABILITY_SAMPLE_PENDING",
+                                "REGIME_STABILITY_SAMPLE_PENDING",
+                                "CAPITAL_RANK_REWORK_PENDING",
+                                "SAME_SYMBOL_ROLLOVER_RULE_PENDING",
+                            ],
+                        },
+                    },
+                ],
+            },
+            {
+                "role": "SECTOR_ROTATION",
+                "label": "行业/ETF轮动",
+                "target_routes": ["EXPANSION", "HOT", "REPAIR"],
+                "purpose": "风格轮动、行业强弱切换和双池动量",
+                "research_queue": [
+                    {
+                        "candidate_key": "EXPANSION_ELECTRICAL_CORE_PULLBACK",
+                        "candidate_type": "COMPLEMENTARY_SECTOR_RESEARCH",
+                        "evidence_role": "EXPAND_SAMPLE",
+                        "status": "RECENT_SAMPLE_PENDING",
+                        "sample_count": 0,
+                        "managed_win_rate": None,
+                        "managed_average_return": None,
+                        "recent_window": "2024-10+ offset12 12-anchor probe",
+                        "decision": "EXPAND_RECENT_ANCHOR_OR_SYMBOL_COVERAGE",
+                        "next_action": "EXPAND_RECENT_ANCHOR_OR_SYMBOL_COVERAGE",
+                        "evidence": "logs/sector_rotation_electrical_expansion_probe_offset12_20260625.jsonl",
+                        "counter_evidence": {
+                            "window": "2024-10+ first 12-anchor probe",
+                            "sample_count": 12,
+                            "managed_win_rate": 66.67,
+                            "managed_average_return": 6.62,
+                            "evidence": "logs/complementary_candidates_breadth_probe_summary_after_counts_20260625.jsonl",
+                        },
+                    },
+                ],
+            },
+            {
+                "role": "DEFENSIVE",
+                "label": "防守/空仓",
+                "target_routes": list(self.engine.profile.market.blocked_regimes),
+                "purpose": "市场风险较高时减少新增推荐并保留观察路径",
+            },
+        ]
+        strategies_by_role: dict[str, list[dict[str, Any]]] = {item["role"]: [] for item in definitions}
+        for key, rule in self.engine.profile.strategies.items():
+            role = self._strategy_sleeve_role(key, rule)
+            if role not in strategies_by_role:
+                continue
+            gate = strategy_gates.get(key) or {}
+            strategies_by_role[role].append(
+                {
+                    "key": key,
+                    "name": rule.name,
+                    "config_status": rule.status,
+                    "allowed_route_regimes": list(rule.allowed_route_regimes),
+                    "production_ready": key in production_strategy_keys,
+                    "research_observation": key in research_observation_keys,
+                    "trial_candidate": key in trial_candidate_keys,
+                    "shadow_gate": gate.get("shadow_gate"),
+                    "walk_forward_status": gate.get("walk_forward_status"),
+                    "capital_gate_status": gate.get("capital_gate_status"),
+                    "recent_capital_gate_status": gate.get("recent_capital_gate_status"),
+                }
+            )
+
+        sleeves = []
+        for definition in definitions:
+            role = definition["role"]
+            strategies = sorted(strategies_by_role.get(role) or [], key=lambda item: item["key"])
+            route_supported = bool(
+                route_regime
+                and any(route_regime in (strategy.get("allowed_route_regimes") or []) for strategy in strategies)
+            )
+            production_route_ready = any(
+                strategy["production_ready"] and route_regime in (strategy.get("allowed_route_regimes") or [])
+                for strategy in strategies
+            )
+            trial_route_ready = any(
+                strategy["trial_candidate"] and route_regime in (strategy.get("allowed_route_regimes") or [])
+                for strategy in strategies
+            )
+            research_route_ready = any(
+                strategy["research_observation"] and route_regime in (strategy.get("allowed_route_regimes") or [])
+                for strategy in strategies
+            )
+            if role == "DEFENSIVE":
+                status = "MARKET_BLOCKED" if market_blocked else "DEFENSIVE_GUARD_READY"
+                next_action = "RUN_HOLDING_AND_OBSERVATION_ONLY" if market_blocked else "KEEP_MARKET_GATE_ACTIVE"
+            elif not strategies:
+                status = "MISSING_SLEEVE"
+                next_action = "BUILD_COMPLEMENTARY_SLEEVE"
+            elif market_blocked:
+                status = "MARKET_BLOCKED"
+                next_action = "KEEP_PAPER_OBSERVATION_AND_WAIT_ROUTE"
+            elif production_route_ready:
+                status = "PRODUCTION_ROUTE_READY"
+                next_action = "SCAN_PRODUCTION_CANDIDATES"
+            elif trial_route_ready:
+                status = "TRIAL_ROUTE_READY"
+                next_action = "ACCUMULATE_PAPER_FORWARD_SAMPLES"
+            elif research_route_ready:
+                status = "RESEARCH_OBSERVATION_ROUTE_READY"
+                next_action = "ACCUMULATE_RESEARCH_OBSERVATIONS"
+            elif route_supported:
+                status = "QUALITY_GATE_BLOCKED"
+                next_action = "REPAIR_GATES_OR_KEEP_SHADOW"
+            elif any(strategy["production_ready"] for strategy in strategies):
+                status = "PRODUCTION_OFF_ROUTE"
+                next_action = "WAIT_MATCHING_ROUTE"
+            elif any(strategy["trial_candidate"] for strategy in strategies):
+                status = "TRIAL_OFF_ROUTE"
+                next_action = "WAIT_MATCHING_ROUTE"
+            else:
+                status = "SHADOW_OR_RESEARCH_ONLY"
+                next_action = "RUN_REPLAY_OR_FORWARD_TRIAL"
+            sleeves.append(
+                {
+                    **definition,
+                    "strategies": strategies,
+                    "configured": bool(strategies),
+                    "route_supported": route_supported,
+                    "status": status,
+                    "next_action": next_action,
+                    "research_queue": definition.get("research_queue") or [],
+                }
+            )
+        return {
+            "current_route": route_regime,
+            "route_blocked": route_blocked,
+            "market_blocked": market_blocked,
+            "matched": matched_count,
+            "selected": selected_count,
+            "paper_observations": paper_observations,
+            "production_strategy_keys": sorted(production_strategy_keys),
+            "research_observation_keys": sorted(research_observation_keys),
+            "trial_candidate_keys": sorted(trial_candidate_keys),
+            "missing_roles": [item["role"] for item in sleeves if item["status"] == "MISSING_SLEEVE"],
+            "current_route_roles": [
+                item["role"]
+                for item in sleeves
+                if route_regime and route_regime in (item.get("target_routes") or [])
+            ],
+            "sleeves": sleeves,
+        }
+
+    @staticmethod
+    def _strategy_sleeve_role(strategy_key: str, rule) -> str:
+        key = strategy_key.upper()
+        name = str(getattr(rule, "name", "") or "").upper()
+        routes = set(getattr(rule, "allowed_route_regimes", []) or [])
+        if key == "TREND_PULLBACK" or "HOT" in routes or "TREND" in key:
+            return "TREND"
+        if key == "WEAK_SUPPORT_RECLAIM" or "WEAK" in routes or "REPAIR" in routes:
+            return "WEAK_REPAIR"
+        if "RANGE" in key or "LOWVOL" in key or "低波" in name:
+            return "RANGE_LOWVOL"
+        if "ETF" in key or "SECTOR" in key or "ROTATION" in key or "行业" in name:
+            return "SECTOR_ROTATION"
+        return "RANGE_LOWVOL" if "EXPANSION" in routes else "WEAK_REPAIR"
 
     def _prefilter_symbols_for_production(
         self,
@@ -1259,7 +1660,16 @@ class DailyPlanService:
             "route_stability_bonus": bonus,
         }
 
-    def _paper_observations(self, signal_date: date, *, reason: str) -> dict[str, Any]:
+    def _paper_observations(
+        self,
+        signal_date: date,
+        *,
+        reason: str,
+        strategy_keys: set[str] | None = None,
+        symbol_after: str | None = None,
+        symbol_limit: int | None = None,
+        time_budget_seconds: float | None = None,
+    ) -> dict[str, Any]:
         counts = (
             select(DailyBarRecord.symbol, func.count(DailyBarRecord.id).label("bars"))
             .where(DailyBarRecord.trade_date <= signal_date)
@@ -1288,16 +1698,35 @@ class DailyPlanService:
         research_observation_keys = {
             key for key, gate in strategy_gates.items() if self._passes_research_observation_gate(gate)
         }
-        observation_strategy_keys = production_strategy_keys | research_observation_keys
+        trial_candidate_keys = self._trial_candidate_strategy_keys(strategy_gates)
+        if strategy_keys:
+            production_strategy_keys &= strategy_keys
+            research_observation_keys &= strategy_keys
+            trial_candidate_keys &= strategy_keys
+        observation_strategy_keys = production_strategy_keys | research_observation_keys | trial_candidate_keys
         original_eligible = len(symbols)
         symbols, prefilter_summary = self._prefilter_symbols_for_production(
             symbols,
             signal_date,
             observation_strategy_keys,
         )
+        scan_symbols = sorted(symbols, key=lambda item: item.symbol)
+        if symbol_after:
+            scan_symbols = [symbol for symbol in scan_symbols if symbol.symbol > symbol_after]
+        limited_by_count = bool(symbol_limit and symbol_limit > 0 and len(scan_symbols) > symbol_limit)
+        if symbol_limit and symbol_limit > 0:
+            scan_symbols = scan_symbols[:symbol_limit]
         candidates = []
         shadow_matched = 0
-        for symbol in symbols:
+        started_at = time.monotonic()
+        last_scanned_symbol = None
+        time_budget_reached = False
+        for symbol in scan_symbols:
+            if time_budget_seconds is not None and time_budget_seconds >= 0:
+                if time.monotonic() - started_at >= time_budget_seconds:
+                    time_budget_reached = True
+                    break
+            last_scanned_symbol = symbol.symbol
             bundle = self.contexts.build(symbol.symbol, symbol.industry_board, signal_date)
             if bundle.frame.empty:
                 continue
@@ -1315,64 +1744,320 @@ class DailyPlanService:
             )
             for signal in signals:
                 if signal.status == "SHADOW":
+                    gate = strategy_gates.get(signal.strategy_key) or {}
+                    trial_matches = self._trial_candidate_matches(signal, gate)
+                    if trial_matches:
+                        paper_score = self._paper_candidate_score(signal, trial_matches)
+                        candidates.append(
+                            self._paper_observation_row(paper_score, symbol, signal, gate, False, trial_matches)
+                        )
+                        break
                     shadow_matched += 1
                     continue
                 gate = strategy_gates.get(signal.strategy_key) or {}
                 production_ready = self._passes_strategy_quality_gate(gate)
                 research_observation = signal.strategy_key in research_observation_keys
-                if not production_ready and not research_observation:
+                trial_matches = self._trial_candidate_matches(signal, gate)
+                if not production_ready and not research_observation and not trial_matches:
                     shadow_matched += 1
                     continue
-                candidates.append((signal.score, symbol, signal, research_observation))
+                paper_score = self._paper_candidate_score(signal, trial_matches)
+                candidates.append(
+                    self._paper_observation_row(paper_score, symbol, signal, gate, research_observation, trial_matches)
+                )
                 break
-        selected = sorted(candidates, key=lambda item: item[0], reverse=True)[
-            : self.engine.profile.selection.maximum_recommendations
-        ]
+        selected = self._select_paper_observation_rows(
+            candidates,
+            limit=self.engine.profile.selection.maximum_recommendations,
+        )
         created = 0
-        for score, symbol, signal, research_observation in selected:
-            existing = self.db.scalar(
-                select(TradeThesisRecord).where(
-                    TradeThesisRecord.symbol == symbol.symbol,
-                    TradeThesisRecord.signal_date == signal_date,
-                    TradeThesisRecord.strategy_key == signal.strategy_key,
-                )
+        for row in selected:
+            symbol = row["symbol"]
+            signal = row["signal"]
+            gate = row["gate"]
+            research_observation = row["research_observation"]
+            trial_matches = row["trial_matches"]
+            observation_gate = (
+                "RESEARCH_TRIAL_CANDIDATE"
+                if trial_matches and not research_observation and not self._passes_strategy_quality_gate(gate)
+                else "RESEARCH_OBSERVATION"
+                if research_observation
+                else "PRODUCTION_QUALITY_PASSED"
             )
-            if existing:
-                continue
-            self.db.add(
-                self._thesis_from_signal(
-                    symbol,
-                    signal,
-                    signal_date,
-                    score=score,
-                    status="PAPER_BLOCKED",
-                    origin="PAPER_OBSERVATION",
-                    reasons=[*signal.reasons, f"市场总闸{reason}拦截，记录为纸面观察样本"],
-                    counter_evidence=[*signal.counter_evidence, "纸面观察样本不能确认买入"],
-                    features={
-                        **signal.features,
-                        "holding_window_gate": gate.get("holding_window_gate") or {},
-                        "paper_observation": {
-                            "blocked_by": reason,
-                            "observation_gate": "RESEARCH_OBSERVATION"
-                            if research_observation
-                            else "PRODUCTION_QUALITY_PASSED",
-                        },
-                    },
-                )
-            )
-            created += 1
+            if self._create_paper_observation(
+                symbol,
+                signal,
+                signal_date,
+                score=row["score"],
+                gate=gate,
+                blocked_by=reason,
+                observation_gate=observation_gate,
+                note=f"市场总闸{reason}拦截，记录为纸面观察样本",
+                trial_matches=trial_matches,
+            ):
+                created += 1
         if created:
             self.db.commit()
         return {
-            "eligible": len(symbols),
+            "eligible": len(scan_symbols),
             "source_eligible": original_eligible,
             "prefilter": prefilter_summary,
             "matched": len(candidates),
             "shadow_matched": shadow_matched,
             "created": created,
+            "trial_candidate_selection_counts": self._paper_trial_candidate_counts(selected),
             "production_strategy_keys": sorted(production_strategy_keys),
             "research_observation_keys": sorted(research_observation_keys),
+            "trial_candidate_keys": sorted(trial_candidate_keys),
+            "symbol_after": symbol_after,
+            "symbol_limit": symbol_limit,
+            "last_scanned_symbol": last_scanned_symbol,
+            "next_symbol_after": last_scanned_symbol if last_scanned_symbol and (limited_by_count or time_budget_reached) else None,
+            "time_budget_seconds": time_budget_seconds,
+            "time_budget_reached": time_budget_reached,
+        }
+
+    def replay_trial_paper_observations(
+        self,
+        *,
+        start: date | None = None,
+        end: date | None = None,
+        limit: int = 12,
+        strategy_keys: set[str] | None = None,
+        reason: str = "HISTORICAL_TRIAL_REPLAY",
+        symbol_after: str | None = None,
+        symbol_limit: int | None = None,
+        time_budget_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        query = (
+            select(DailyBarRecord.trade_date)
+            .where(DailyBarRecord.quality_status == "VALID")
+            .distinct()
+            .order_by(DailyBarRecord.trade_date.desc())
+        )
+        if start is not None:
+            query = query.where(DailyBarRecord.trade_date >= start)
+        if end is not None:
+            query = query.where(DailyBarRecord.trade_date <= end)
+        dates = list(self.db.scalars(query).all())
+        if limit > 0:
+            dates = dates[:limit]
+        dates = list(reversed(dates))
+        rows = []
+        total_created = 0
+        for signal_date in dates:
+            before = set(
+                self.db.scalars(
+                    select(TradeThesisRecord.thesis_id).where(
+                        TradeThesisRecord.signal_date == signal_date,
+                        TradeThesisRecord.origin == "PAPER_OBSERVATION",
+                    )
+                ).all()
+            )
+            result = self._paper_observations(
+                signal_date,
+                reason=reason,
+                strategy_keys=strategy_keys,
+                symbol_after=symbol_after,
+                symbol_limit=symbol_limit,
+                time_budget_seconds=time_budget_seconds,
+            )
+            created_rows = self.db.scalars(
+                select(TradeThesisRecord).where(
+                    TradeThesisRecord.signal_date == signal_date,
+                    TradeThesisRecord.origin == "PAPER_OBSERVATION",
+                    ~TradeThesisRecord.thesis_id.in_(before) if before else True,
+                )
+            ).all()
+            retained = []
+            for row in created_rows:
+                if strategy_keys and row.strategy_key not in strategy_keys:
+                    self.db.delete(row)
+                    continue
+                features = dict(row.features_json or {})
+                paper = dict(features.get("paper_observation") or {})
+                paper["historical_trial_replay"] = True
+                paper["replay_reason"] = reason
+                features["paper_observation"] = paper
+                features["forward_validation_eligible"] = False
+                features["forward_validation_source"] = "HISTORICAL_TRIAL_REPLAY"
+                features["forward_validation_note"] = "历史试运行回放样本，只用于研究加速，不解锁正式前向门禁"
+                row.features_json = features
+                retained.append(row)
+            if created_rows:
+                self.db.commit()
+            created = len(retained)
+            total_created += created
+            rows.append(
+                {
+                    "signal_date": signal_date,
+                    "matched": result.get("matched") or 0,
+                    "shadow_matched": result.get("shadow_matched") or 0,
+                    "created": created,
+                    "raw_created": result.get("created") or 0,
+                    "strategy_keys": sorted({row.strategy_key for row in retained}),
+                    "trial_candidate_keys": result.get("trial_candidate_keys") or [],
+                    "trial_candidate_selection_counts": result.get("trial_candidate_selection_counts") or {},
+                    "eligible": result.get("eligible") or 0,
+                    "source_eligible": result.get("source_eligible") or 0,
+                    "last_scanned_symbol": result.get("last_scanned_symbol"),
+                    "next_symbol_after": result.get("next_symbol_after"),
+                    "time_budget_reached": bool(result.get("time_budget_reached")),
+                }
+            )
+            if result.get("next_symbol_after") or result.get("time_budget_reached"):
+                break
+        return {
+            "status": "COMPLETED",
+            "start": start,
+            "end": end,
+            "limit": limit,
+            "strategy_keys": sorted(strategy_keys or []),
+            "reason": reason,
+            "symbol_after": symbol_after,
+            "symbol_limit": symbol_limit,
+            "time_budget_seconds": time_budget_seconds,
+            "next_symbol_after": rows[-1].get("next_symbol_after") if rows else None,
+            "time_budget_reached": any(row.get("time_budget_reached") for row in rows),
+            "date_count": len(dates),
+            "created": total_created,
+            "dates": rows,
+        }
+
+    def replay_offline_selected_paper_observations(
+        self,
+        *,
+        strategy_key: str,
+        candidate_key: str,
+        anchor_start: date | None = ResearchWorkspaceService.RECENT_CAPITAL_REPLAY_START,
+        limit: int = 12,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        research = ResearchWorkspaceService(self.db)
+        selected_rows = research.trial_candidate_offline_selected_rows(
+            strategy_key,
+            candidate_key,
+            anchor_start=anchor_start,
+        )
+        offset = max(0, int(offset or 0))
+        limit = max(0, int(limit or 0))
+        target_rows = selected_rows[offset : offset + limit if limit else None]
+        gates = self._strategy_quality_gates()
+        gate = gates.get(strategy_key) or {}
+        created = 0
+        retained = 0
+        skipped = []
+        rows = []
+        for sample in target_rows:
+            symbol = self.db.scalar(select(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol == sample.symbol))
+            if symbol is None:
+                skipped.append(
+                    {
+                        "symbol": sample.symbol,
+                        "signal_date": sample.signal_date,
+                        "reason": "SYMBOL_NOT_FOUND",
+                    }
+                )
+                continue
+            bundle = self.contexts.build(symbol.symbol, symbol.industry_board, sample.signal_date)
+            if bundle.frame.empty:
+                skipped.append(
+                    {
+                        "symbol": sample.symbol,
+                        "signal_date": sample.signal_date,
+                        "reason": "EMPTY_FRAME",
+                    }
+                )
+                continue
+            signals = self.engine.analyze(
+                bundle.frame,
+                context=bundle.strategy_context,
+                include_shadow=True,
+                allowed_strategy_keys={strategy_key},
+            )
+            signal = next((item for item in signals if item.strategy_key == strategy_key), None)
+            if signal is None:
+                skipped.append(
+                    {
+                        "symbol": sample.symbol,
+                        "signal_date": sample.signal_date,
+                        "reason": "SIGNAL_NOT_REPRODUCED",
+                    }
+                )
+                continue
+            trial_matches = [
+                match for match in self._trial_candidate_matches(signal, gate) if match.get("candidate_key") == candidate_key
+            ]
+            if not trial_matches:
+                skipped.append(
+                    {
+                        "symbol": sample.symbol,
+                        "signal_date": sample.signal_date,
+                        "reason": "TRIAL_CANDIDATE_NOT_MATCHED",
+                    }
+                )
+                continue
+            score = self._paper_candidate_score(signal, trial_matches)
+            changed = self._create_paper_observation(
+                symbol,
+                signal,
+                sample.signal_date,
+                score=score,
+                gate=gate,
+                blocked_by="OFFLINE_SELECTED_TRIAL_REPLAY",
+                observation_gate="RESEARCH_TRIAL_CANDIDATE",
+                note="离线资金回放入选样本定向进入纸面观察，不进入正式荐股池",
+                trial_matches=trial_matches,
+            )
+            if changed:
+                created += 1
+                self.db.flush()
+            thesis = self.db.scalar(
+                select(TradeThesisRecord).where(
+                    TradeThesisRecord.symbol == symbol.symbol,
+                    TradeThesisRecord.signal_date == sample.signal_date,
+                    TradeThesisRecord.strategy_key == strategy_key,
+                    TradeThesisRecord.origin == "PAPER_OBSERVATION",
+                )
+            )
+            if thesis is not None:
+                features = dict(thesis.features_json or {})
+                paper = dict(features.get("paper_observation") or {})
+                paper["historical_trial_replay"] = True
+                paper["replay_reason"] = "OFFLINE_SELECTED_TRIAL_REPLAY"
+                paper["offline_selected_trial_replay"] = True
+                paper["offline_sample_id"] = sample.sample_id
+                features["paper_observation"] = paper
+                features["forward_validation_eligible"] = False
+                features["forward_validation_source"] = "OFFLINE_SELECTED_TRIAL_REPLAY"
+                features["forward_validation_note"] = "离线资金回放入选样本定向纸面回放，只用于研究加速，不解锁正式前向门禁"
+                thesis.features_json = features
+                retained += 1
+            rows.append(
+                {
+                    "sample_id": sample.sample_id,
+                    "symbol": sample.symbol,
+                    "signal_date": sample.signal_date,
+                    "changed": changed,
+                    "trial_candidate_keys": [item.get("candidate_key") for item in trial_matches],
+                }
+            )
+        if created or retained:
+            self.db.commit()
+        return {
+            "status": "COMPLETED",
+            "strategy_key": strategy_key,
+            "candidate_key": candidate_key,
+            "anchor_start": anchor_start,
+            "offset": offset,
+            "limit": limit,
+            "offline_selected_count": len(selected_rows),
+            "processed": len(target_rows),
+            "created": created,
+            "retained": retained,
+            "skipped": skipped,
+            "rows": rows,
+            "next_offset": offset + len(target_rows) if offset + len(target_rows) < len(selected_rows) else None,
         }
 
     def _thesis_from_signal(
@@ -1481,6 +2166,7 @@ class DailyPlanService:
                     "holding_window_decision": row.get("holding_window_decision") or {},
                     "holding_window_thesis": row.get("holding_window_thesis") or {},
                     "complementarity": complementarity_by_strategy.get(row["strategy_key"]) or {},
+                    "trial_candidates": row.get("trial_candidates") or [],
                 }
             )
         return gates
@@ -1508,6 +2194,290 @@ class DailyPlanService:
             and bool((gate.get("holding_window_thesis") or {}).get("code"))
             and not self._forward_early_warning_blocks(gate)
         )
+
+    @staticmethod
+    def _trial_candidate_strategy_keys(strategy_gates: dict[str, dict]) -> set[str]:
+        keys = set()
+        for strategy_key, gate in strategy_gates.items():
+            for candidate in gate.get("trial_candidates") or []:
+                if candidate.get("evidence_role") in {"FORWARD_TRIAL", "EXPAND_SAMPLE"}:
+                    keys.add(strategy_key)
+                    break
+        return keys
+
+    def _trial_candidate_matches(self, signal, gate: dict) -> list[dict]:
+        context = self._trial_candidate_context(signal)
+        matches = []
+        for candidate in gate.get("trial_candidates") or []:
+            if candidate.get("evidence_role") not in {"FORWARD_TRIAL", "EXPAND_SAMPLE"}:
+                continue
+            candidate_key = str(candidate.get("candidate_key") or "")
+            filter_match = ResearchWorkspaceService.trial_candidate_filter_match(
+                signal.strategy_key,
+                candidate_key,
+                context,
+            )
+            if not filter_match or not filter_match.get("matched"):
+                continue
+            matches.append(
+                {
+                    "candidate_key": candidate_key,
+                    "candidate_type": candidate.get("candidate_type"),
+                    "label": candidate.get("label"),
+                    "evidence_role": candidate.get("evidence_role"),
+                    "status": candidate.get("status"),
+                    "gate_tier": candidate.get("gate_tier"),
+                    "next_action": candidate.get("next_action"),
+                    "base_rank_mode": candidate.get("base_rank_mode"),
+                    "trial_rank_score": self._trial_candidate_rank_score(signal, candidate),
+                    "sample_count": candidate.get("sample_count"),
+                    "selected_sample_count": candidate.get("selected_sample_count"),
+                    "managed_win_rate": candidate.get("managed_win_rate"),
+                    "managed_average_return": candidate.get("managed_average_return"),
+                    "win_rate_20d": candidate.get("win_rate_20d"),
+                    "average_return_20d": candidate.get("average_return_20d"),
+                    "filter": {
+                        "include": filter_match.get("include") or [],
+                        "exclude": filter_match.get("exclude") or [],
+                        "exclude_all": filter_match.get("exclude_all") or [],
+                    },
+                }
+            )
+        return matches
+
+    @staticmethod
+    def _trial_candidate_context(signal) -> dict:
+        features = signal.features or {}
+        context = dict(features.get("strategy_context") or {})
+        for key in (
+            "volume_ratio",
+            "dry_volume_ratio",
+            "price_position_60",
+            "smooth_momentum_25d_score",
+            "smooth_momentum_25d_r2",
+        ):
+            if context.get(key) is None and features.get(key) is not None:
+                context[key] = features.get(key)
+        return context
+
+    def _trial_candidate_rank_score(self, signal, candidate: dict) -> float:
+        rank_mode = candidate.get("base_rank_mode")
+        if rank_mode == "trend_breadth_guard_price_position_penalty":
+            context = signal.features.get("strategy_context") or {}
+            price_position = self._feature_float(signal, context, "price_position_60", 0.5)
+            return float(signal.score or 0) - max(0.0, price_position - 0.88) * 60
+        if rank_mode == "trend_breadth_guard_smooth_momentum":
+            context = signal.features.get("strategy_context") or {}
+            price_position = self._feature_float(signal, context, "price_position_60", 0.5)
+            smooth_momentum_score = self._feature_float(signal, context, "smooth_momentum_25d_score", 0.0)
+            smooth_momentum_r2 = self._feature_float(signal, context, "smooth_momentum_25d_r2", 0.0)
+            return (
+                float(signal.score or 0)
+                + min(max(smooth_momentum_score, -50.0), 120.0) * 0.12
+                + smooth_momentum_r2 * 8
+                - max(0.0, price_position - 0.88) * 42
+            )
+        if rank_mode == "trend_breadth_guard_price_position_smooth_momentum":
+            context = signal.features.get("strategy_context") or {}
+            price_position = self._feature_float(signal, context, "price_position_60", 0.5)
+            smooth_momentum_score = self._feature_float(signal, context, "smooth_momentum_25d_score", 0.0)
+            smooth_momentum_r2 = self._feature_float(signal, context, "smooth_momentum_25d_r2", 0.0)
+            return (
+                float(signal.score or 0)
+                + min(max(smooth_momentum_score, -50.0), 120.0) * 0.08
+                + smooth_momentum_r2 * 5
+                - max(0.0, price_position - 0.88) * 60
+            )
+        if rank_mode == "trend_breadth_guard_price_position_smooth_volume_guard":
+            context = signal.features.get("strategy_context") or {}
+            price_position = self._feature_float(signal, context, "price_position_60", 0.5)
+            smooth_momentum_score = self._feature_float(signal, context, "smooth_momentum_25d_score", 0.0)
+            smooth_momentum_r2 = self._feature_float(signal, context, "smooth_momentum_25d_r2", 0.0)
+            volume_ratio = self._feature_float(signal, context, "volume_ratio", 1.0)
+            dry_volume_ratio = self._feature_float(signal, context, "dry_volume_ratio", 1.0)
+            return (
+                float(signal.score or 0)
+                + min(max(smooth_momentum_score, -50.0), 120.0) * 0.08
+                + smooth_momentum_r2 * 5
+                - max(0.0, price_position - 0.88) * 60
+                - max(0.0, volume_ratio - 1.5) * 18
+                - max(0.0, dry_volume_ratio - 1.8) * 8
+            )
+        return float(signal.score or 0)
+
+    @staticmethod
+    def _paper_observation_row(
+        score: float,
+        symbol: SymbolUniverseRecord,
+        signal,
+        gate: dict,
+        research_observation: bool,
+        trial_matches: list[dict] | None,
+    ) -> dict[str, Any]:
+        return {
+            "score": float(score or 0),
+            "symbol": symbol,
+            "signal": signal,
+            "gate": gate,
+            "research_observation": bool(research_observation),
+            "trial_matches": list(trial_matches or []),
+        }
+
+    def _select_paper_observation_rows(self, rows: list[dict], *, limit: int) -> list[dict]:
+        selected: dict[tuple[str, str], dict] = {}
+
+        def add_row(row: dict, trial_matches: list[dict] | None = None) -> None:
+            symbol = row["symbol"]
+            signal = row["signal"]
+            key = (str(symbol.symbol), str(signal.strategy_key))
+            additions = list(row["trial_matches"] if trial_matches is None else trial_matches)
+            if key not in selected:
+                selected[key] = {
+                    **row,
+                    "trial_matches": self._dedupe_trial_matches(additions),
+                }
+                return
+            current = selected[key]
+            current["score"] = max(float(current.get("score") or 0), float(row.get("score") or 0))
+            current["research_observation"] = bool(current.get("research_observation") or row.get("research_observation"))
+            current["trial_matches"] = self._dedupe_trial_matches([*current.get("trial_matches", []), *additions])
+
+        bounded_limit = max(0, int(limit or 0))
+        if bounded_limit == 0:
+            return []
+        ranked_rows = sorted(rows, key=lambda item: item["score"], reverse=True)
+        for row in ranked_rows[:bounded_limit]:
+            add_row(row)
+
+        rows_by_candidate: dict[str, list[tuple[float, dict, dict]]] = {}
+        for row in rows:
+            for match in row.get("trial_matches") or []:
+                candidate_key = str(match.get("candidate_key") or "")
+                if not candidate_key:
+                    continue
+                score = self._float_or_default(match.get("trial_rank_score"), row["score"])
+                rows_by_candidate.setdefault(candidate_key, []).append((score, row, match))
+        for candidate_rows in rows_by_candidate.values():
+            ranked_candidate_rows = sorted(candidate_rows, key=lambda item: item[0], reverse=True)
+            for score, row, match in ranked_candidate_rows[:bounded_limit]:
+                candidate_match = {**match, "trial_rank_score": score}
+                add_row({**row, "score": max(float(row.get("score") or 0), score)}, [candidate_match])
+        return list(selected.values())
+
+    @staticmethod
+    def _dedupe_trial_matches(matches: list[dict]) -> list[dict]:
+        deduped: dict[str, dict] = {}
+        anonymous: list[dict] = []
+        for match in matches:
+            candidate_key = str(match.get("candidate_key") or "")
+            if not candidate_key:
+                anonymous.append(match)
+                continue
+            deduped[candidate_key] = match
+        return [*deduped.values(), *anonymous]
+
+    @staticmethod
+    def _paper_trial_candidate_counts(rows: list[dict]) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for row in rows:
+            seen = set()
+            for match in row.get("trial_matches") or []:
+                candidate_key = str(match.get("candidate_key") or "")
+                if not candidate_key or candidate_key in seen:
+                    continue
+                counts[candidate_key] = counts.get(candidate_key, 0) + 1
+                seen.add(candidate_key)
+        return counts
+
+    def _feature_float(self, signal, context: dict, key: str, default: float) -> float:
+        value = (signal.features or {}).get(key)
+        if value is None:
+            value = context.get(key)
+        return self._float_or_default(value, default)
+
+    @staticmethod
+    def _paper_candidate_score(signal, trial_matches: list[dict] | None) -> float:
+        scores = [
+            float(item.get("trial_rank_score"))
+            for item in trial_matches or []
+            if item.get("trial_rank_score") is not None
+        ]
+        if scores:
+            return max(scores)
+        return float(signal.score or 0)
+
+    @staticmethod
+    def _float_or_default(value, default: float = 0.0) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _create_paper_observation(
+        self,
+        symbol: SymbolUniverseRecord,
+        signal,
+        signal_date: date,
+        *,
+        score: float,
+        gate: dict,
+        blocked_by: str,
+        observation_gate: str,
+        note: str,
+        trial_matches: list[dict] | None = None,
+    ) -> bool:
+        existing = self.db.scalar(
+            select(TradeThesisRecord).where(
+                TradeThesisRecord.symbol == symbol.symbol,
+                TradeThesisRecord.signal_date == signal_date,
+                TradeThesisRecord.strategy_key == signal.strategy_key,
+            )
+        )
+        if existing:
+            if existing.origin != "PAPER_OBSERVATION":
+                return False
+            features = dict(existing.features_json or {})
+            paper = dict(features.get("paper_observation") or {})
+            current = list(paper.get("trial_candidates") or [])
+            seen = {str(item.get("candidate_key") or "") for item in current}
+            additions = [
+                item
+                for item in trial_matches or []
+                if str(item.get("candidate_key") or "") and str(item.get("candidate_key") or "") not in seen
+            ]
+            if not additions:
+                return False
+            paper["trial_candidates"] = [*current, *additions]
+            paper["blocked_by"] = paper.get("blocked_by") or blocked_by
+            paper["observation_gate"] = paper.get("observation_gate") or observation_gate
+            features["paper_observation"] = paper
+            existing.features_json = features
+            existing.score = max(float(existing.score or 0), float(score or 0))
+            return True
+        self.db.add(
+            self._thesis_from_signal(
+                symbol,
+                signal,
+                signal_date,
+                score=score,
+                status="PAPER_BLOCKED",
+                origin="PAPER_OBSERVATION",
+                reasons=[*signal.reasons, note],
+                counter_evidence=[*signal.counter_evidence, "纸面观察样本不能确认买入"],
+                features={
+                    **signal.features,
+                    "holding_window_gate": gate.get("holding_window_gate") or {},
+                    "holding_window_decision": gate.get("holding_window_decision") or {},
+                    "holding_window_thesis": gate.get("holding_window_thesis") or {},
+                    "paper_observation": {
+                        "blocked_by": blocked_by,
+                        "observation_gate": observation_gate,
+                        "trial_candidates": trial_matches or [],
+                    },
+                },
+            )
+        )
+        return True
 
     @staticmethod
     def _forward_early_warning_blocks(gate: dict) -> bool:
@@ -1696,7 +2666,7 @@ class DailyPlanService:
             "time_exit_sample_ratio": 0,
             "decision_code": "LEGACY_SIGNAL_WITHOUT_THESIS",
             "source": "legacy_signal_fallback",
-            "message": "这条推荐未记录20日论点，不能证明一只股票适合拿满20天。",
+            "message": "这条推荐未记录20日研究窗口论点，只能按止盈、止损、替换和路径复核管理。",
         }
 
     def _execution_report(self, summary: dict) -> list[dict]:
@@ -1790,11 +2760,7 @@ class DailyPlanService:
         production_strategy_keys: set[str] | None = None,
     ) -> dict:
         route_regime = (route or {}).get("route_regime")
-        if route_regime == "REPAIR":
-            headline = "市场处于修复过渡区，暂停新增推荐"
-            primary = "REPAIR路由空仓"
-            stage = "SELECTION_ROUTE"
-        elif route_blocked:
+        if route_blocked:
             headline = f"当前{route_regime or '未知'}路由未启用正式策略"
             primary = "生产策略路由不匹配"
             stage = "SELECTION_ROUTE"

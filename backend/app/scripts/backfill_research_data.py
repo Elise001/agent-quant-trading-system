@@ -15,6 +15,7 @@ from app.db.models import DailyBarRecord
 from app.db.session import SessionLocal
 from app.services.core_market_data_service import CoreMarketDataService
 from app.services.daily_plan_service import DailyPlanService
+from app.services.research_workspace_service import ResearchWorkspaceService
 from app.services.strategy_research_service import StrategyResearchService
 from app.services.strategy_config import load_strategy_document
 
@@ -32,6 +33,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "strategy",
             "strategy-diagnose",
             "strategy-experiment",
+            "capital-ranking-experiment",
+            "sample-factor-audit",
+            "repair-research-context",
+            "trial-paper-replay",
+            "trial-coverage-diagnostic",
+            "offline-selected-paper-replay",
             "strategy-experiment-summary",
             "legacy-history",
         ],
@@ -46,6 +53,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--strategy-anchor-count", type=int, help="策略研究锚点数量，默认读取策略配置")
     parser.add_argument("--strategy-anchor-start", type=date.fromisoformat, help="策略研究仅使用该日期及之后的锚点")
     parser.add_argument("--strategy-batch-symbols", type=int, default=5, help="策略研究单批股票数，默认 5")
+    parser.add_argument("--strategy-symbol-limit", type=int, help="策略实验从本批排序结果中仅评估前 N 个标的，用于 universe/rank 护栏验证")
+    parser.add_argument("--strategy-time-budget-seconds", type=float, help="策略研究单批最多运行秒数，达到后提交已完成标的并返回")
+    parser.add_argument("--strategy-preload-cross-sections", type=int, help="策略研究单批最多预热横截面日期数；0 表示不预热横截面")
+    parser.add_argument("--strategy-anchor-eval-limit", type=int, help="策略研究单批仅评估最近 N 个可运行锚点")
+    parser.add_argument("--strategy-anchor-eval-offset", type=int, default=0, help="策略研究从最新可运行锚点向前跳过 N 个后再取评估窗口，默认 0")
+    parser.add_argument("--factor-min-samples", type=int, default=10, help="样本因子审计最小分桶样本数，默认 10")
+    parser.add_argument("--repair-limit", type=int, help="研究样本上下文字段单次最多修复条数；默认不限制")
+    parser.add_argument("--trial-replay-start", type=date.fromisoformat, help="试运行纸面观察历史回放起始日期")
+    parser.add_argument("--trial-replay-end", type=date.fromisoformat, help="试运行纸面观察历史回放结束日期")
+    parser.add_argument("--trial-replay-limit", type=int, default=12, help="试运行纸面观察历史回放日期数，默认 12")
+    parser.add_argument("--candidate-key", help="试运行候选 key，用于覆盖诊断")
+    parser.add_argument("--offset", type=int, default=0, help="定向样本偏移量，默认 0")
     parser.add_argument(
         "--strategy-order",
         choices=["ranked", "trend", "amount", "symbol"],
@@ -59,7 +78,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--interval", type=float, default=5, help="批次间隔秒数，默认 5")
     parser.add_argument("--log-file", type=Path, help="可选 JSONL 观测日志路径")
     parser.add_argument("--summary-file", action="append", type=Path, help="策略实验 JSONL 汇总输入，可重复传入或使用通配符")
-    parser.add_argument("--summary-compact", action="store_true", help="策略实验汇总仅打印行动摘要，完整结果仍可写入 log-file")
+    parser.add_argument(
+        "--summary-compact",
+        action="store_true",
+        help="策略实验汇总/快速研究仅打印紧凑摘要，完整结果仍可写入 log-file",
+    )
     return parser.parse_args(argv)
 
 
@@ -108,6 +131,86 @@ def _managed_metrics(samples: list[dict[str, Any]]) -> dict[str, Any] | None:
         "average_holding_days": sum(holding_days) / len(holding_days),
         "exit_reasons": dict(exit_reasons.most_common()),
     }
+
+
+def _experiment_stability_slice(label_key: str, label: str, samples: list[dict[str, Any]]) -> dict[str, Any]:
+    metrics = _managed_metrics(samples) or {}
+    sample_count = int(metrics.get("sample_count") or 0)
+    included = sample_count >= 8
+    gate = (
+        "SAMPLE_PENDING"
+        if not included
+        else "PASSED"
+        if (metrics.get("managed_win_rate") or 0) >= 55.0 and (metrics.get("managed_average_return") or 0) > 0
+        else "QUALITY_FAILED"
+    )
+    return {
+        label_key: label,
+        "sample_count": sample_count,
+        "managed_win_rate": metrics.get("managed_win_rate"),
+        "managed_average_return": metrics.get("managed_average_return"),
+        "average_holding_days": metrics.get("average_holding_days"),
+        "included_in_stability": included,
+        "gate": gate,
+    }
+
+
+def _experiment_stability_summary(
+    slices: list[dict[str, Any]],
+    *,
+    passed_status: str,
+    pending_status: str,
+    failed_status: str,
+    included_count_key: str,
+    passed_count_key: str,
+) -> dict[str, Any]:
+    included = [item for item in slices if item["included_in_stability"]]
+    passed = [item for item in included if item["gate"] == "PASSED"]
+    status = pending_status if len(included) < 2 else passed_status if len(passed) >= 2 else failed_status
+    return {
+        "status": status,
+        "minimum_slice_samples": 8,
+        "minimum_stable_slices": 2,
+        included_count_key: len(included),
+        passed_count_key: len(passed),
+        "slices": slices,
+    }
+
+
+def _experiment_period_slices(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    groups: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+    for sample in samples:
+        raw = str(sample.get("signal_date") or "")
+        try:
+            signal_date = date.fromisoformat(raw[:10])
+            key = f"{signal_date.year}Q{(signal_date.month - 1) // 3 + 1}"
+        except ValueError:
+            key = "UNKNOWN"
+        groups[key].append(sample)
+    slices = [_experiment_stability_slice("period", key, rows) for key, rows in sorted(groups.items())]
+    return _experiment_stability_summary(
+        slices,
+        passed_status="EXPERIMENT_PERIOD_STABILITY_PASSED",
+        pending_status="EXPERIMENT_PERIOD_STABILITY_SAMPLE_PENDING",
+        failed_status="EXPERIMENT_PERIOD_STABILITY_FAILED",
+        included_count_key="included_period_count",
+        passed_count_key="passed_period_count",
+    )
+
+
+def _experiment_regime_slices(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    groups: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+    for sample in samples:
+        groups[str(sample.get("route_regime") or "UNKNOWN")].append(sample)
+    slices = [_experiment_stability_slice("regime", key, rows) for key, rows in sorted(groups.items())]
+    return _experiment_stability_summary(
+        slices,
+        passed_status="EXPERIMENT_REGIME_STABILITY_PASSED",
+        pending_status="EXPERIMENT_REGIME_STABILITY_SAMPLE_PENDING",
+        failed_status="EXPERIMENT_REGIME_STABILITY_FAILED",
+        included_count_key="included_regime_count",
+        passed_count_key="passed_regime_count",
+    )
 
 
 def _experiment_research_gate(
@@ -420,6 +523,66 @@ def _lowvol_bucket(value: Any) -> str:
     return "gte_0_35"
 
 
+def _factor_bucket(value: Any, cuts: tuple[float, ...]) -> str:
+    if value is None:
+        return "UNKNOWN"
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return "UNKNOWN"
+    lower = "-inf"
+    for cut in cuts:
+        if numeric < cut:
+            return f"{lower}..{cut:g}"
+        lower = f"{cut:g}"
+    return f"{lower}..inf"
+
+
+def _rps_bucket(value: Any) -> str:
+    if value is None:
+        return "UNKNOWN"
+    try:
+        rank = float(value)
+    except (TypeError, ValueError):
+        return "UNKNOWN"
+    if rank < 60:
+        return "lt_60"
+    if rank < 70:
+        return "60_70"
+    if rank < 80:
+        return "70_80"
+    if rank < 90:
+        return "80_90"
+    return "gte_90"
+
+
+def _market_breadth_bucket(value: Any) -> str:
+    if value is None:
+        return "UNKNOWN"
+    try:
+        breadth = float(value)
+    except (TypeError, ValueError):
+        return "UNKNOWN"
+    if breadth < 0.35:
+        return "lt_0_35"
+    if breadth < 0.40:
+        return "0_35_0_40"
+    if breadth < 0.45:
+        return "0_40_0_45"
+    if breadth < 0.55:
+        return "0_45_0_55"
+    return "gte_0_55"
+
+
+def _sample_context_value(sample: dict[str, Any], key: str) -> Any:
+    if sample.get(key) is not None:
+        return sample.get(key)
+    context = sample.get("strategy_context")
+    if isinstance(context, dict):
+        return context.get(key)
+    return None
+
+
 def _group_samples(samples: list[dict[str, Any]], key_fn) -> dict[str, dict[str, Any]]:
     groups: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
     for sample in samples:
@@ -427,6 +590,78 @@ def _group_samples(samples: list[dict[str, Any]], key_fn) -> dict[str, dict[str,
     return {
         key: _managed_metrics(rows)
         for key, rows in sorted(groups.items())
+    }
+
+
+def _context_slice_dimension(samples: list[dict[str, Any]], key_fn) -> dict[str, Any]:
+    groups: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+    for sample in samples:
+        groups[str(key_fn(sample))].append(sample)
+    slices = []
+    for key, rows in sorted(groups.items()):
+        metrics = _managed_metrics(rows) or {}
+        sample_count = int(metrics.get("sample_count") or 0)
+        gate = (
+            "SAMPLE_PENDING"
+            if sample_count < 8
+            else "PASSED"
+            if (metrics.get("managed_win_rate") or 0) >= 55.0 and (metrics.get("managed_average_return") or 0) > 0
+            else "QUALITY_FAILED"
+        )
+        slices.append({"key": key, "gate": gate, **metrics})
+    positive = [
+        item for item in slices
+        if item["gate"] == "PASSED" and item.get("managed_average_return") is not None
+    ]
+    risks = [
+        item for item in slices
+        if item["gate"] == "QUALITY_FAILED" and item.get("managed_average_return") is not None
+    ]
+    positive.sort(
+        key=lambda item: (
+            float(item.get("managed_average_return") or -999),
+            float(item.get("managed_win_rate") or -999),
+            int(item.get("sample_count") or 0),
+        ),
+        reverse=True,
+    )
+    risks.sort(
+        key=lambda item: (
+            float(item.get("managed_average_return") or 999),
+            float(item.get("managed_win_rate") or 999),
+            -int(item.get("sample_count") or 0),
+        )
+    )
+    return {
+        "slice_count": len(slices),
+        "top_positive": positive[:3],
+        "top_risk": risks[:3],
+        "slices": slices,
+    }
+
+
+def _experiment_context_slices(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "sector_group": _context_slice_dimension(
+            samples,
+            lambda sample: _sample_context_value(sample, "sector_group") or "UNKNOWN",
+        ),
+        "lowvol_bucket": _context_slice_dimension(
+            samples,
+            lambda sample: _lowvol_bucket(_sample_context_value(sample, "lowvol_rank")),
+        ),
+        "rps_slow_bucket": _context_slice_dimension(
+            samples,
+            lambda sample: _rps_bucket(_sample_context_value(sample, "rps_slow")),
+        ),
+        "rps_fast_bucket": _context_slice_dimension(
+            samples,
+            lambda sample: _rps_bucket(_sample_context_value(sample, "rps_fast")),
+        ),
+        "breadth_bucket": _context_slice_dimension(
+            samples,
+            lambda sample: _market_breadth_bucket(_sample_context_value(sample, "market_breadth_60")),
+        ),
     }
 
 
@@ -849,11 +1084,17 @@ def summarize_strategy_experiment_logs(paths: list[Path]) -> dict[str, Any]:
             audit=holding_window_audit,
             actions=next_research_actions,
         )
+        period_slices = _experiment_period_slices(samples)
+        regime_slices = _experiment_regime_slices(samples)
+        context_slices = _experiment_context_slices(samples)
         output[name] = {
             "diagnosed": bucket["diagnosed"],
             "matched": bucket["matched"],
             "records": bucket["records"],
             "metrics": metrics,
+            "period_slices": period_slices,
+            "regime_slices": regime_slices,
+            "context_slices": context_slices,
             "holding_window_audit": holding_window_audit,
             "holding_window_decision": holding_window_decision,
             "experiment_research_gate": _experiment_research_gate(
@@ -986,6 +1227,28 @@ def _next_experiment_scan_cursors_by_order(contributions: list[dict[str, Any]]) 
     }
 
 
+def _compact_context_slice_counts(context_slices: dict[str, Any]) -> dict[str, Any]:
+    counts = {}
+    for key, value in context_slices.items():
+        if not isinstance(value, dict):
+            continue
+        slices = value.get("slices") or []
+        counts[key] = {
+            "slice_count": value.get("slice_count"),
+            "sample_count": sum(int(item.get("sample_count") or 0) for item in slices if isinstance(item, dict)),
+            "passed_count": sum(1 for item in slices if isinstance(item, dict) and item.get("gate") == "PASSED"),
+            "risk_count": sum(
+                1 for item in slices if isinstance(item, dict) and item.get("gate") == "QUALITY_FAILED"
+            ),
+            "unknown_sample_count": sum(
+                int(item.get("sample_count") or 0)
+                for item in slices
+                if isinstance(item, dict) and item.get("key") == "UNKNOWN"
+            ),
+        }
+    return counts
+
+
 def compact_strategy_experiment_actions(summary: dict[str, Any]) -> dict[str, Any]:
     experiments = {}
     for name, payload in sorted((summary.get("experiments") or {}).items()):
@@ -994,10 +1257,28 @@ def compact_strategy_experiment_actions(summary: dict[str, Any]) -> dict[str, An
         decision = payload.get("holding_window_decision") or {}
         actions = payload.get("next_research_actions") or {}
         experiment_gate = payload.get("experiment_research_gate") or {}
+        period_slices = payload.get("period_slices") or {}
+        regime_slices = payload.get("regime_slices") or {}
+        context_slices = payload.get("context_slices") or {}
         experiments[name] = {
             "sample_count": metrics.get("sample_count") or 0,
             "managed_win_rate": metrics.get("managed_win_rate"),
             "managed_average_return": metrics.get("managed_average_return"),
+            "period_stability": period_slices.get("status"),
+            "regime_stability": regime_slices.get("status"),
+            "included_period_count": period_slices.get("included_period_count"),
+            "included_regime_count": regime_slices.get("included_regime_count"),
+            "top_positive_context": {
+                key: (value.get("top_positive") or [None])[0]
+                for key, value in context_slices.items()
+                if isinstance(value, dict)
+            },
+            "top_risk_context": {
+                key: (value.get("top_risk") or [None])[0]
+                for key, value in context_slices.items()
+                if isinstance(value, dict)
+            },
+            "context_slice_counts": _compact_context_slice_counts(context_slices),
             "experiment_research_gate": {
                 "status": experiment_gate.get("status"),
                 "production_ready": bool(experiment_gate.get("production_ready")),
@@ -1048,6 +1329,277 @@ def compact_strategy_experiment_actions(summary: dict[str, Any]) -> dict[str, An
     }
 
 
+def compact_strategy_experiment_result(result: dict[str, Any]) -> dict[str, Any]:
+    rows = []
+    for item in result.get("experiments") or []:
+        capital = item.get("capital_replay") or {}
+        selected_metrics = capital.get("selected_metrics") or {}
+        replacement = capital.get("replacement_quality") or {}
+        gate = item.get("research_gate") or {}
+        context_slices = item.get("context_slices") or {}
+        rows.append(
+            {
+                "name": item.get("name"),
+                "sample_count": item.get("sample_count") or 0,
+                "managed_win_rate": item.get("managed_win_rate"),
+                "managed_average_return": item.get("managed_average_return"),
+                "win_rate_20d": item.get("win_rate_20d"),
+                "average_return_20d": item.get("average_return_20d"),
+                "average_holding_days": item.get("average_holding_days"),
+                "period_stability": (item.get("period_slices") or {}).get("status"),
+                "regime_stability": (item.get("regime_slices") or {}).get("status"),
+                "top_positive_context": {
+                    key: (value.get("top_positive") or [None])[0]
+                    for key, value in context_slices.items()
+                    if isinstance(value, dict)
+                },
+                "top_risk_context": {
+                    key: (value.get("top_risk") or [None])[0]
+                    for key, value in context_slices.items()
+                    if isinstance(value, dict)
+                },
+                "context_slice_counts": _compact_context_slice_counts(context_slices),
+                "selected_sample_count": capital.get("selected_sample_count") or 0,
+                "selected_managed_win_rate": selected_metrics.get("managed_win_rate"),
+                "selected_managed_average_return": selected_metrics.get("managed_average_return"),
+                "opportunity_status": (capital.get("opportunity_cost") or {}).get("status"),
+                "replacement_comparable_events": replacement.get("comparable_event_count"),
+                "replacement_helpful_rate": replacement.get("replace_helpful_rate"),
+                "replacement_average_advantage": replacement.get("average_advantage"),
+                "real_replacement_comparable_events": replacement.get("replacement_comparable_event_count"),
+                "real_replacement_helpful_rate": replacement.get("replacement_helpful_rate"),
+                "real_replacement_average_advantage": replacement.get("average_replacement_advantage"),
+                "research_gate": gate.get("status"),
+                "research_blockers": gate.get("blockers") or [],
+                "top_blockers": item.get("top_blockers") or {},
+            }
+        )
+    rows.sort(
+        key=lambda row: (
+            float(row.get("managed_average_return") if row.get("managed_average_return") is not None else -999),
+            float(row.get("managed_win_rate") if row.get("managed_win_rate") is not None else -999),
+            int(row.get("sample_count") or 0),
+        ),
+        reverse=True,
+    )
+    return {
+        "status": result.get("status"),
+        "experiment_family": result.get("experiment_family"),
+        "strategy_version": result.get("strategy_version"),
+        "anchor_start": result.get("anchor_start"),
+        "next_symbol_after": result.get("next_symbol_after"),
+        "selected_symbols": result.get("selected_symbols") or [],
+        "experiments": rows,
+    }
+
+
+def compact_capital_ranking_experiment(result: dict[str, Any]) -> dict[str, Any]:
+    rows = []
+    for item in result.get("results") or []:
+        capital = item.get("capital_replay") or {}
+        selected_metrics = capital.get("selected_metrics") or {}
+        opportunity = capital.get("opportunity_cost") or {}
+        sensitivity = item.get("capacity_sensitivity") or {}
+        research_gate = item.get("research_gate") or {}
+        filter_coverage = item.get("filter_coverage") or {}
+        opportunity_diagnostics = capital.get("opportunity_feature_diagnostics") or {}
+        top_factor_diff = (opportunity_diagnostics.get("factor_diffs") or [None])[0]
+        top_category_diff = (opportunity_diagnostics.get("category_diffs") or [None])[0]
+        focus_period = opportunity_diagnostics.get("focus_period_diagnostics") or {}
+        focus_top_category = (focus_period.get("category_diffs") or [None])[0]
+        rows.append(
+            {
+                "scope": item.get("scope"),
+                "rank_mode": item.get("rank_mode"),
+                "sample_count": item.get("sample_count") or 0,
+                "selected_sample_count": capital.get("selected_sample_count") or 0,
+                "managed_win_rate": selected_metrics.get("managed_win_rate"),
+                "managed_average_return": selected_metrics.get("managed_average_return"),
+                "opportunity_status": opportunity.get("status"),
+                "opportunity_average_return_gap": opportunity.get("managed_average_return_gap"),
+                "capital_gate": (item.get("capital_gate") or {}).get("status"),
+                "recent_capital_gate": (item.get("recent_capital_gate") or {}).get("status"),
+                "replacement_gate": (item.get("replacement_gate") or {}).get("status"),
+                "period_stability": (item.get("period_slices") or {}).get("status"),
+                "regime_stability": (item.get("regime_slices") or {}).get("status"),
+                "research_status": research_gate.get("status"),
+                "gate_tier": research_gate.get("gate_tier"),
+                "next_action": research_gate.get("next_action"),
+                "hard_blockers": research_gate.get("hard_blockers") or [],
+                "expansion_blockers": research_gate.get("expansion_blockers") or [],
+                "data_blockers": research_gate.get("data_blockers") or [],
+                "missing_required_context_count": filter_coverage.get("missing_required_context_count"),
+                "capacity_sensitivity": sensitivity.get("status"),
+                "capacity_best_variant": sensitivity.get("best_variant"),
+                "capacity_best_managed_average_return": sensitivity.get("best_managed_average_return"),
+                "capacity_pass_variant_count": sensitivity.get("pass_variant_count"),
+                "capacity_opportunity_acceptable_variant_count": sensitivity.get(
+                    "opportunity_acceptable_variant_count"
+                ),
+                "selected_loser_count": opportunity_diagnostics.get("selected_loser_count"),
+                "skipped_winner_count": opportunity_diagnostics.get("skipped_winner_count"),
+                "top_opportunity_factor": (top_factor_diff or {}).get("factor"),
+                "top_opportunity_factor_gap": (top_factor_diff or {}).get("average_gap"),
+                "top_selected_loser_bucket": (top_factor_diff or {}).get("selected_loser_top_bucket"),
+                "top_skipped_winner_bucket": (top_factor_diff or {}).get("skipped_winner_top_bucket"),
+                "top_opportunity_category": (top_category_diff or {}).get("category"),
+                "top_opportunity_category_gap": (top_category_diff or {}).get("max_share_gap"),
+                "top_opportunity_category_value": (top_category_diff or {}).get("max_share_gap_category"),
+                "focus_period": focus_period.get("period"),
+                "focus_selected_loser_count": focus_period.get("selected_loser_count"),
+                "focus_skipped_winner_count": focus_period.get("skipped_winner_count"),
+                "focus_top_category": (focus_top_category or {}).get("category"),
+                "focus_top_category_value": (focus_top_category or {}).get("max_share_gap_category"),
+                "focus_top_category_gap": (focus_top_category or {}).get("max_share_gap"),
+                "focus_selected_average_holding_days": focus_period.get("selected_average_holding_days"),
+                "focus_skipped_average_holding_days": focus_period.get("skipped_average_holding_days"),
+                "focus_selected_exit_breakdown": focus_period.get("selected_exit_breakdown") or {},
+                "focus_skipped_exit_breakdown": focus_period.get("skipped_exit_breakdown") or {},
+            }
+        )
+    rows.sort(
+        key=lambda row: (
+            str(row.get("scope") or ""),
+            -float(row.get("managed_average_return") if row.get("managed_average_return") is not None else -999),
+        )
+    )
+    return {
+        "status": result.get("status"),
+        "experiment_family": result.get("experiment_family"),
+        "strategy_version": result.get("strategy_version"),
+        "anchor_start": result.get("anchor_start"),
+        "recent_start": result.get("recent_start"),
+        "results": rows,
+    }
+
+
+def compact_trial_coverage_diagnostic(result: dict[str, Any]) -> dict[str, Any]:
+    coverage = result.get("coverage") or {}
+    offline_metrics = ((result.get("offline") or {}).get("metrics") or {})
+    paper_metrics = ((result.get("paper") or {}).get("metrics") or {})
+    return {
+        "status": result.get("status"),
+        "strategy_key": result.get("strategy_key"),
+        "candidate_key": result.get("candidate_key"),
+        "rank_mode": result.get("rank_mode"),
+        "anchor_start": result.get("anchor_start"),
+        "offline_candidate_pool_count": ((result.get("offline") or {}).get("candidate_pool_count") or 0),
+        "offline_selected_sample_count": ((result.get("offline") or {}).get("selected_sample_count") or 0),
+        "offline_managed_win_rate": offline_metrics.get("managed_win_rate"),
+        "offline_managed_average_return": offline_metrics.get("managed_average_return"),
+        "paper_sample_count": ((result.get("paper") or {}).get("sample_count") or 0),
+        "paper_managed_win_rate": paper_metrics.get("managed_win_rate"),
+        "paper_managed_average_return": paper_metrics.get("managed_average_return"),
+        "overlap_count": coverage.get("overlap_count"),
+        "offline_only_count": coverage.get("offline_only_count"),
+        "paper_only_count": coverage.get("paper_only_count"),
+        "offline_selected_coverage_rate": coverage.get("offline_selected_coverage_rate"),
+        "paper_replay_overlap_rate": coverage.get("paper_replay_overlap_rate"),
+        "offline_only_metrics": coverage.get("offline_only_metrics") or {},
+        "paper_only_metrics": coverage.get("paper_only_metrics") or {},
+        "examples": result.get("examples") or {},
+    }
+
+
+def compact_sample_factor_audit(result: dict[str, Any]) -> dict[str, Any]:
+    strategies = []
+    for item in result.get("results") or []:
+        metrics = item.get("metrics") or {}
+        combinations = []
+        for combo in item.get("factor_combinations") or []:
+            combo_metrics = combo.get("metrics") or {}
+            combinations.append(
+                {
+                    "key": combo.get("key"),
+                    "sample_count": combo.get("sample_count") or 0,
+                    "anchor_count": combo.get("anchor_count") or 0,
+                    "symbol_count": combo.get("symbol_count") or 0,
+                    "win_rate_20d": combo_metrics.get("win_rate_20d"),
+                    "average_return_20d": combo_metrics.get("average_return_20d"),
+                    "managed_win_rate": combo_metrics.get("managed_win_rate"),
+                    "managed_average_return": combo_metrics.get("managed_average_return"),
+                    "period_stability": (combo.get("period_slices") or {}).get("status"),
+                    "regime_stability": (combo.get("regime_slices") or {}).get("status"),
+                    "recent_anchor_status": (combo.get("recent_anchor_coverage") or {}).get("status"),
+                    "capital_gate": (combo.get("capital_gate") or {}).get("status"),
+                    "replacement_gate": (combo.get("replacement_gate") or {}).get("status"),
+                    "replacement_comparable_events": ((combo.get("capital_replay") or {}).get("replacement_quality") or {}).get(
+                        "comparable_event_count"
+                    ),
+                    "replacement_sources": ((combo.get("capital_replay") or {}).get("replacement_quality") or {}).get(
+                        "source_breakdown"
+                    )
+                    or {},
+                    "replacement_matrix_comparable_events": (
+                        ((combo.get("capital_replay") or {}).get("replacement_matrix_quality") or {}).get(
+                            "comparable_event_count"
+                        )
+                    ),
+                    "replacement_matrix_helpful_rate": (
+                        ((combo.get("capital_replay") or {}).get("replacement_matrix_quality") or {}).get(
+                            "replace_helpful_rate"
+                        )
+                    ),
+                    "replacement_matrix_average_advantage": (
+                        ((combo.get("capital_replay") or {}).get("replacement_matrix_quality") or {}).get(
+                            "average_advantage"
+                        )
+                    ),
+                    "replacement_matrix_sources": (
+                        ((combo.get("capital_replay") or {}).get("replacement_matrix_quality") or {}).get(
+                            "source_breakdown"
+                        )
+                    )
+                    or {},
+                    "replacement_matrix_profiles": (
+                        ((combo.get("capital_replay") or {}).get("replacement_matrix_quality") or {}).get(
+                            "profile_breakdown"
+                        )
+                    )
+                    or {},
+                    "research_gate": (combo.get("research_gate") or {}).get("status"),
+                    "gate_tier": (combo.get("research_gate") or {}).get("gate_tier"),
+                    "next_action": (combo.get("research_gate") or {}).get("next_action"),
+                    "research_blockers": (combo.get("research_gate") or {}).get("blockers") or [],
+                    "hard_blockers": (combo.get("research_gate") or {}).get("hard_blockers") or [],
+                    "expansion_blockers": (combo.get("research_gate") or {}).get("expansion_blockers") or [],
+                    "recent_anchor_resolution": (combo.get("research_gate") or {}).get("recent_anchor_resolution")
+                    or {},
+                }
+            )
+        combinations.sort(
+            key=lambda combo: (
+                combo.get("period_stability") == "FACTOR_STABILITY_PASSED",
+                float(combo.get("managed_average_return") if combo.get("managed_average_return") is not None else -999),
+                float(combo.get("managed_win_rate") if combo.get("managed_win_rate") is not None else -999),
+                int(combo.get("sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        strategies.append(
+            {
+                "strategy_key": item.get("strategy_key"),
+                "raw_sample_count": item.get("raw_sample_count") or 0,
+                "current_config_sample_count": item.get("current_config_sample_count") or 0,
+                "filtered_out_by_current_config": item.get("filtered_out_by_current_config") or 0,
+                "win_rate_20d": metrics.get("win_rate_20d"),
+                "average_return_20d": metrics.get("average_return_20d"),
+                "managed_win_rate": metrics.get("managed_win_rate"),
+                "managed_average_return": metrics.get("managed_average_return"),
+                "factor_combinations": combinations,
+            }
+        )
+    return {
+        "status": result.get("status"),
+        "experiment_family": result.get("experiment_family"),
+        "strategy_version": result.get("strategy_version"),
+        "anchor_start": result.get("anchor_start"),
+        "minimum_samples": result.get("minimum_samples"),
+        "current_config_only": result.get("current_config_only"),
+        "results": strategies,
+    }
+
+
 def _latest_trade_date(db) -> date | None:
     return db.scalar(select(func.max(DailyBarRecord.trade_date)))
 
@@ -1067,11 +1619,18 @@ def _weakest_recent_date(coverage: dict[str, Any], min_coverage: float) -> date 
 def _recent_target_dates(service: CoreMarketDataService, *, recent_days: int) -> tuple[list[date], dict[str, Any]]:
     today = date.today()
     latest = _latest_trade_date(service.db)
-    calendar = service.recent_external_trade_dates(
-        days=recent_days,
-        through_date=today,
-        lookback_calendar_days=max(45, recent_days * 8),
-    )
+    if hasattr(service, "recent_external_trade_dates"):
+        calendar = service.recent_external_trade_dates(
+            days=recent_days,
+            through_date=today,
+            lookback_calendar_days=max(45, recent_days * 8),
+        )
+    else:
+        calendar = {
+            "available": False,
+            "dates": [],
+            "error": "RECENT_EXTERNAL_TRADE_DATES_UNAVAILABLE",
+        }
     dates = list(calendar.get("dates") or [])
     source = "external_calendar" if calendar.get("available") else "database_fallback"
     latest_expected = max(dates) if dates else latest
@@ -1144,6 +1703,10 @@ def run_strategy_research(
     plan=None,
     symbol_order: str = "ranked",
     anchor_start: date | None = None,
+    time_budget_seconds: float | None = None,
+    preload_cross_sections: int | None = None,
+    anchor_eval_limit: int | None = None,
+    anchor_eval_offset: int | None = None,
 ) -> dict[str, Any]:
     result = service.backfill(
         target_per_strategy=target,
@@ -1154,6 +1717,10 @@ def run_strategy_research(
         plan=plan,
         symbol_order=symbol_order,
         anchor_start=anchor_start,
+        time_budget_seconds=time_budget_seconds,
+        preload_cross_sections=preload_cross_sections,
+        anchor_eval_limit=anchor_eval_limit,
+        anchor_eval_offset=anchor_eval_offset,
     )
     print("[STRATEGY] " + _json(result))
     return result
@@ -1202,6 +1769,77 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     with SessionLocal() as db:
+        if command == "repair-research-context":
+            result = StrategyResearchService(db).repair_research_sample_context_fields(
+                limit=args.repair_limit,
+                strategy_keys=set(args.strategy_key or []) or None,
+            )
+            print("[RESEARCH_CONTEXT_REPAIR] " + _json(result))
+            append_log(args.log_file, {"stage": "repair-research-context", "batch": 1, **result})
+            return 0
+
+        if command == "capital-ranking-experiment":
+            result = ResearchWorkspaceService(db).capital_ranking_experiment(anchor_start=args.strategy_anchor_start)
+            output = compact_capital_ranking_experiment(result) if args.summary_compact else result
+            print("[CAPITAL_RANKING_EXPERIMENT] " + _json(output))
+            append_log(args.log_file, {"stage": "capital-ranking-experiment", "batch": 1, **result})
+            return 0
+
+        if command == "sample-factor-audit":
+            result = ResearchWorkspaceService(db).sample_factor_audit(
+                anchor_start=args.strategy_anchor_start,
+                minimum_samples=args.factor_min_samples,
+            )
+            output = compact_sample_factor_audit(result) if args.summary_compact else result
+            print("[SAMPLE_FACTOR_AUDIT] " + _json(output))
+            append_log(args.log_file, {"stage": "sample-factor-audit", "batch": 1, **result})
+            return 0
+
+        if command == "trial-paper-replay":
+            result = DailyPlanService(db).replay_trial_paper_observations(
+                start=args.trial_replay_start or args.strategy_anchor_start,
+                end=args.trial_replay_end,
+                limit=args.trial_replay_limit,
+                strategy_keys=set(args.strategy_key or []) or None,
+                symbol_after=args.symbol_after,
+                symbol_limit=args.strategy_batch_symbols,
+                time_budget_seconds=args.strategy_time_budget_seconds,
+            )
+            print("[TRIAL_PAPER_REPLAY] " + _json(result))
+            append_log(args.log_file, {"stage": "trial-paper-replay", "batch": 1, **result})
+            return 0
+
+        if command == "trial-coverage-diagnostic":
+            strategy_key = next(iter(args.strategy_key or []), None)
+            if not strategy_key or not args.candidate_key:
+                print("trial-coverage-diagnostic requires --strategy-key and --candidate-key")
+                return 2
+            result = ResearchWorkspaceService(db).trial_candidate_coverage_diagnostic(
+                strategy_key,
+                args.candidate_key,
+                anchor_start=args.strategy_anchor_start,
+            )
+            output = compact_trial_coverage_diagnostic(result) if args.summary_compact else result
+            print("[TRIAL_COVERAGE_DIAGNOSTIC] " + _json(output))
+            append_log(args.log_file, {"stage": "trial-coverage-diagnostic", "batch": 1, **result})
+            return 0
+
+        if command == "offline-selected-paper-replay":
+            strategy_key = next(iter(args.strategy_key or []), None)
+            if not strategy_key or not args.candidate_key:
+                print("offline-selected-paper-replay requires --strategy-key and --candidate-key")
+                return 2
+            result = DailyPlanService(db).replay_offline_selected_paper_observations(
+                strategy_key=strategy_key,
+                candidate_key=args.candidate_key,
+                anchor_start=args.strategy_anchor_start,
+                limit=args.trial_replay_limit,
+                offset=args.offset,
+            )
+            print("[OFFLINE_SELECTED_PAPER_REPLAY] " + _json(result))
+            append_log(args.log_file, {"stage": "offline-selected-paper-replay", "batch": 1, **result})
+            return 0
+
         if command in {"strategy", "strategy-diagnose", "strategy-experiment"}:
             research = load_strategy_document().active.research
             strategy_keys = set(args.strategy_key or []) or None
@@ -1219,19 +1857,44 @@ def main(argv: list[str] | None = None) -> int:
                     anchor_count=anchor_count,
                     symbol_order=args.strategy_order,
                     anchor_start=args.strategy_anchor_start,
+                    preload_cross_sections=args.strategy_preload_cross_sections,
+                    anchor_eval_limit=args.strategy_anchor_eval_limit,
+                    anchor_eval_offset=args.strategy_anchor_eval_offset,
                 )
                 print("[STRATEGY_DIAGNOSE] " + _json(result))
                 append_log(args.log_file, {"stage": "strategy-diagnose", "batch": 1, **result})
                 return 0
             if command == "strategy-experiment":
-                result = strategy_service.experiment_trend_pullback_thresholds(
-                    max_symbols=args.strategy_batch_symbols,
-                    symbol_after=cursor,
-                    anchor_count=anchor_count,
-                    symbol_order=args.strategy_order,
-                    anchor_start=args.strategy_anchor_start,
-                )
-                print("[STRATEGY_EXPERIMENT] " + _json(result))
+                experiment_key = next(iter(strategy_keys or {"TREND_PULLBACK"}))
+                experiment_kwargs = {
+                    "max_symbols": args.strategy_batch_symbols,
+                    "symbol_after": cursor,
+                    "anchor_count": anchor_count,
+                    "symbol_order": args.strategy_order,
+                    "anchor_start": args.strategy_anchor_start,
+                    "preload_cross_sections": args.strategy_preload_cross_sections,
+                    "anchor_eval_limit": args.strategy_anchor_eval_limit,
+                    "anchor_eval_offset": args.strategy_anchor_eval_offset,
+                    "time_budget_seconds": args.strategy_time_budget_seconds,
+                }
+                if experiment_key == "COMPLEMENTARY_CANDIDATES":
+                    if args.candidate_key:
+                        experiment_kwargs["candidate_keys"] = {args.candidate_key}
+                    if args.strategy_symbol_limit is not None:
+                        experiment_kwargs["symbol_limit"] = args.strategy_symbol_limit
+                    result = strategy_service.experiment_complementary_candidates(**experiment_kwargs)
+                elif experiment_key == "TREND_EXIT_REPLACE":
+                    result = strategy_service.experiment_trend_exit_replace(**experiment_kwargs)
+                elif experiment_key == "WEAK_EXIT_FILTER":
+                    result = strategy_service.experiment_weak_exit_filter(**experiment_kwargs)
+                elif experiment_key == "WEAK_SUPPORT_RECLAIM":
+                    result = strategy_service.experiment_weak_support_thresholds(**experiment_kwargs)
+                else:
+                    result = strategy_service.experiment_trend_pullback_thresholds(**experiment_kwargs)
+                if args.summary_compact:
+                    print("[STRATEGY_EXPERIMENT_COMPACT] " + _json(compact_strategy_experiment_result(result)))
+                else:
+                    print("[STRATEGY_EXPERIMENT] " + _json(result))
                 append_log(
                     args.log_file,
                     {"stage": "strategy-experiment", "batch": 1, "strategy_order": args.strategy_order, **result},
@@ -1254,6 +1917,10 @@ def main(argv: list[str] | None = None) -> int:
                     plan=plan,
                     symbol_order=args.strategy_order,
                     anchor_start=args.strategy_anchor_start,
+                    time_budget_seconds=args.strategy_time_budget_seconds,
+                    preload_cross_sections=args.strategy_preload_cross_sections,
+                    anchor_eval_limit=args.strategy_anchor_eval_limit,
+                    anchor_eval_offset=args.strategy_anchor_eval_offset,
                 )
                 append_log(args.log_file, {"stage": "strategy", "batch": batch, **result})
                 if _strategy_pending_count(result) == 0 or not result.get("has_more_symbols"):

@@ -80,6 +80,30 @@ function 窗口论点(item: any) {
   return item?.holding_window_thesis || {};
 }
 
+function 路径资金(item: any) {
+  return item?.capital_replay?.managed_position_replay || {};
+}
+
+function 替换质量(item: any) {
+  return item?.capital_replay?.replacement_quality || {};
+}
+
+function 近期替换质量(item: any) {
+  return item?.recent_capital_replay?.replacement_quality || {};
+}
+
+function 机会成本(item: any) {
+  return item?.capital_replay?.opportunity_cost || {};
+}
+
+function 近期机会成本(item: any) {
+  return item?.recent_capital_replay?.opportunity_cost || {};
+}
+
+function 试运行候选(item: any) {
+  return item?.trial_candidates || [];
+}
+
 onMounted(load);
 </script>
 
@@ -89,7 +113,7 @@ onMounted(load);
       <div>
         <span class="page-kicker">策略研究室</span>
       <h1>路径退出先验真，二十日只做研究窗口</h1>
-      <p>股票不是默认拿满 20 天；止盈、止损、时间退出共同决定真实持有路径。</p>
+      <p>20日胜率是统一研究窗口；止盈、止损、替换和路径复核共同决定真实持有路径。</p>
       </div>
       <el-button type="primary" :loading="backfilling" @click="rebuild">重建历史样本</el-button>
     </section>
@@ -139,6 +163,33 @@ onMounted(load);
         <div class="production-state" :class="{ shadow: item.status === 'SHADOW', active: item.status === 'ACTIVE' }">
           <b>{{ 中文(item.production_gate || item.status) }}</b>
           <span>{{ item.production_status_note || (item.status === 'ACTIVE' ? '可进入正式生产门禁' : '仅保留观察，不进入正式荐股') }}</span>
+        </div>
+
+        <div v-if="试运行候选(item).length" class="trial-candidates">
+          <header>
+            <span>试运行 / 扩样候选</span>
+            <b>{{ 试运行候选(item).length }}</b>
+          </header>
+          <article v-for="candidate in 试运行候选(item)" :key="candidate.candidate_key">
+            <div class="trial-head">
+              <span>{{ 中文(candidate.evidence_role) }}</span>
+              <b>{{ candidate.label }}</b>
+            </div>
+            <div class="trial-stats">
+              <span>样本<b>{{ candidate.sample_count || 0 }}</b></span>
+              <span>入选<b>{{ candidate.selected_sample_count ?? candidate.anchor_count ?? 0 }}</b></span>
+              <span>路径胜率<b>{{ 百分比(candidate.managed_win_rate) }}</b></span>
+              <span>路径收益<b>{{ 百分比(candidate.managed_average_return) }}</b></span>
+            </div>
+            <div class="quality-chips">
+              <span>{{ 中文(candidate.status) }}</span>
+              <span>{{ 中文(candidate.gate_tier) }}</span>
+              <span>{{ 中文(candidate.capital_gate) }}</span>
+              <span>{{ 中文(candidate.replacement_gate) }}</span>
+              <span v-if="candidate.opportunity_status">{{ 中文(candidate.opportunity_status) }}</span>
+            </div>
+            <p>{{ 中文(candidate.next_action, candidate.next_action || '继续研究') }}</p>
+          </article>
         </div>
 
         <div class="evidence-lane">
@@ -192,6 +243,21 @@ onMounted(load);
             <span>每日 {{ item.capital_replay?.daily_limit || 3 }} 只</span>
             <span>路径胜率 {{ 百分比(item.capital_replay?.selected_metrics?.managed_win_rate) }}</span>
             <span>路径收益 {{ 百分比(item.capital_replay?.selected_metrics?.managed_average_return) }}</span>
+            <span>{{ 中文(机会成本(item).status) }}</span>
+            <span>错过优势 {{ 百分比(机会成本(item).managed_average_return_gap) }}</span>
+          </div>
+        </div>
+
+        <div class="switch-quality">
+          <header>
+            <span>路径释放与替换质量</span>
+            <b>{{ 中文(item.replacement_gate?.status) }}</b>
+          </header>
+          <div>
+            <span>路径入选<b>{{ 路径资金(item).selected_sample_count || 0 }}</b></span>
+            <span>替换事件<b>{{ 替换质量(item).comparable_event_count || 0 }}</b></span>
+            <span>替换有利<b>{{ 百分比(替换质量(item).replace_helpful_rate) }}</b></span>
+            <span>平均优势<b>{{ 百分比(替换质量(item).average_advantage) }}</b></span>
           </div>
         </div>
 
@@ -202,6 +268,14 @@ onMounted(load);
             <span>起点 {{ item.recent_capital_start_date }}</span>
             <span>路径胜率 {{ 百分比(item.recent_capital_replay?.selected_metrics?.managed_win_rate) }}</span>
             <span>路径收益 {{ 百分比(item.recent_capital_replay?.selected_metrics?.managed_average_return) }}</span>
+            <span>{{ 中文(近期机会成本(item).status) }}</span>
+            <span>错过优势 {{ 百分比(近期机会成本(item).managed_average_return_gap) }}</span>
+          </div>
+          <div class="quality-chips switch-mini">
+            <span>{{ 中文(item.recent_replacement_gate?.status) }}</span>
+            <span>替换 {{ 近期替换质量(item).comparable_event_count || 0 }}</span>
+            <span>有利 {{ 百分比(近期替换质量(item).replace_helpful_rate) }}</span>
+            <span>优势 {{ 百分比(近期替换质量(item).average_advantage) }}</span>
           </div>
         </div>
 
@@ -214,11 +288,11 @@ onMounted(load);
         </div>
         <div class="window-thesis" :class="{ ready: 窗口论点(item).can_hold_full_window }">
           <header>
-            <span>20日论点</span>
+            <span>20日研究窗口</span>
             <b>{{ 中文(窗口论点(item).code) }}</b>
           </header>
           <div>
-            <span>可拿满<b>{{ 窗口论点(item).can_hold_full_window ? '是' : '否' }}</b></span>
+            <span>支持观察<b>{{ 窗口论点(item).can_hold_full_window ? '是' : '否' }}</b></span>
             <span>平均持有<b>{{ 数字(窗口论点(item).managed_average_holding_days) }}日</b></span>
             <span>近满窗<b>{{ 百分比(窗口论点(item).near_full_window_sample_ratio, 1) }}</b></span>
             <span>到期占比<b>{{ 百分比(窗口论点(item).time_exit_sample_ratio, 1) }}</b></span>
@@ -296,4 +370,27 @@ onMounted(load);
 .lane-note.early-warning{padding:7px 8px;border-radius:8px;background:rgba(14,165,233,.08);color:#0369a1}.lane-note.early-warning.warn{background:rgba(245,158,11,.12);color:#92400e}
 .pending-forward{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}.pending-forward span{padding:4px 7px;border-radius:8px;color:#047857;background:rgba(16,185,129,.1);font-size:10px;font-weight:800}
 @media(max-width:680px){.window-thesis div{grid-template-columns:1fr}}
+.switch-quality{margin-top:9px;padding:11px;border:1px solid rgba(20,184,166,.28);border-radius:10px;background:rgba(20,184,166,.08)}
+.switch-quality header{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.switch-quality header span{color:var(--aq-text-muted);font-size:11px;font-weight:800}
+.switch-quality header b{color:var(--aq-primary);font-size:12px}
+.switch-quality div{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-top:8px}
+.switch-quality div span{padding:7px;border-radius:8px;background:var(--aq-surface-subtle);color:var(--aq-text-muted);font-size:10px}
+.switch-quality div b{display:block;margin-top:2px;color:var(--aq-text);font-size:13px}
+.switch-mini{margin-top:7px}
+@media(max-width:680px){.switch-quality div{grid-template-columns:1fr}}
+.trial-candidates{margin-top:12px;padding:12px;border:1px solid rgba(14,165,233,.24);border-radius:10px;background:rgba(14,165,233,.07)}
+.trial-candidates>header{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+.trial-candidates>header span{color:var(--aq-text-muted);font-size:11px;font-weight:800}
+.trial-candidates>header b{color:#0369a1}
+.trial-candidates article{padding:10px 0;border-top:1px solid rgba(14,165,233,.16)}
+.trial-candidates article:first-of-type{border-top:0;padding-top:0}
+.trial-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.trial-head span{padding:3px 7px;border-radius:999px;background:rgba(14,165,233,.12);color:#0369a1;font-size:10px;font-weight:800;white-space:nowrap}
+.trial-head b{font-size:12px;line-height:1.35;text-align:right}
+.trial-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:8px}
+.trial-stats span{padding:7px;border-radius:8px;background:var(--aq-surface-subtle);color:var(--aq-text-muted);font-size:10px}
+.trial-stats b{display:block;margin-top:2px;color:var(--aq-text);font-size:13px}
+.trial-candidates p{margin:8px 0 0;color:var(--aq-text-muted);font-size:11px;line-height:1.4}
+@media(max-width:680px){.trial-stats{grid-template-columns:1fr 1fr}.trial-head{display:block}.trial-head b{display:block;margin-top:6px;text-align:left}}
 </style>

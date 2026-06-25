@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import asdict
 from datetime import date, timedelta
+from statistics import mean
 
+import pandas as pd
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, aliased
 
@@ -26,12 +29,38 @@ class ResearchWorkspaceService:
     CAPITAL_REPLAY_MAX_POSITIONS = 5
     CAPITAL_REPLAY_DAILY_LIMIT = 3
     CAPITAL_REPLAY_HOLD_DAYS = 20
+    CAPITAL_SENSITIVITY_VARIANTS = (
+        {"key": "base_5x3", "max_positions": 5, "daily_limit": 3},
+        {"key": "more_capacity_8x3", "max_positions": 8, "daily_limit": 3},
+        {"key": "more_daily_5x5", "max_positions": 5, "daily_limit": 5},
+        {"key": "looser_8x5", "max_positions": 8, "daily_limit": 5},
+    )
     CAPITAL_REPLAY_MIN_SAMPLES = 12
     RECENT_CAPITAL_REPLAY_MIN_SAMPLES = 8
     CAPITAL_REPLAY_MIN_WIN_RATE = 50.0
     CAPITAL_REPLAY_MIN_RETURN = 0.0
     CAPITAL_REPLAY_MIN_MANAGED_WIN_RATE = 50.0
     CAPITAL_REPLAY_MIN_MANAGED_RETURN = 0.0
+    OPPORTUNITY_COST_MIN_AVERAGE_GAP = 0.0
+    OPPORTUNITY_COST_MIN_WIN_RATE_GAP = 0.0
+    CAPITAL_RANKING_MIN_PERIOD_SAMPLES = 8
+    CAPITAL_RANKING_MIN_STABLE_PERIODS = 2
+    SAMPLE_FACTOR_MIN_PERIOD_SAMPLES = 8
+    SAMPLE_FACTOR_MIN_STABLE_PERIODS = 2
+    SAMPLE_FACTOR_RECENT_ANCHORS = 3
+    SAMPLE_FACTOR_RECENT_EXTENDED_ANCHORS = (6, 9)
+    SAMPLE_FACTOR_MIN_RECENT_COVERAGE_RATE = 2 / 3
+    SAMPLE_FACTOR_MIN_RECENT_SAMPLES = 3
+    SAMPLE_FACTOR_COMBO_MIN_SAMPLES = 60
+    SAMPLE_FACTOR_COMBO_MIN_ANCHORS = 12
+    SAMPLE_FACTOR_COMBO_MIN_SYMBOLS = 30
+    SAMPLE_FACTOR_COMBO_MIN_MANAGED_WIN_RATE = 60.0
+    SAMPLE_FACTOR_COMBO_MIN_MANAGED_RETURN = 3.0
+    TRIAL_CANDIDATE_MIN_SAMPLES = 10
+    TRIAL_CANDIDATE_ANCHOR_START = date(2024, 10, 1)
+    REPLACEMENT_QUALITY_MIN_EVENTS = 20
+    REPLACEMENT_QUALITY_MIN_HELPFUL_RATE = 55.0
+    REPLACEMENT_QUALITY_MIN_ADVANTAGE = 0.0
     RECENT_CAPITAL_REPLAY_START = date(2025, 1, 1)
     HOLDING_WINDOW_MIN_SAMPLES = 20
     COMPLEMENT_RECENT_ANCHORS = 3
@@ -464,6 +493,8 @@ class ResearchWorkspaceService:
             configured = version.strategy_key in self.engine.profile.strategies
             if configured and version.version == self.engine.VERSION:
                 current_by_key[version.strategy_key] = version
+            elif not configured and version.status == "ACTIVE":
+                current_by_key[version.strategy_key] = version
         versions = list(current_by_key.values())
         version_counts: dict[str, int] = defaultdict(int)
         for version in all_versions:
@@ -474,6 +505,7 @@ class ResearchWorkspaceService:
             .join(RecommendationOutcomeRecord, RecommendationOutcomeRecord.thesis_id == TradeThesisRecord.thesis_id)
             .where(RecommendationOutcomeRecord.maturity_status == "MATURE")
         ).all()
+        trial_replay_outcomes = self._trial_candidate_replay_outcomes(rows)
         for thesis, outcome in rows:
             if not self._is_current_strategy_thesis(thesis):
                 continue
@@ -490,6 +522,10 @@ class ResearchWorkspaceService:
         recent_capital_replay = self._capital_replay_metrics(
             [row for row in replay_rows if row.signal_date >= self.RECENT_CAPITAL_REPLAY_START]
         )
+        trial_candidates = self._attach_trial_candidate_replay_outcomes(
+            self._strategy_trial_candidates(replay_rows),
+            trial_replay_outcomes,
+        )
         return [
             self._strategy_row(
                 version,
@@ -499,6 +535,7 @@ class ResearchWorkspaceService:
                 capital_replay=capital_replay.get((version.strategy_key, version.version)),
                 recent_capital_replay=recent_capital_replay.get((version.strategy_key, version.version)),
                 pending_forward=pending_forward_grouped.get((version.strategy_key, version.version)) or [],
+                trial_candidates=trial_candidates.get(version.strategy_key) or [],
             )
             for version in versions
         ]
@@ -548,6 +585,1973 @@ class ResearchWorkspaceService:
             for route in route_names
             if route in observed
         ]
+
+    def capital_ranking_experiment(
+        self,
+        *,
+        anchor_start: date | None = None,
+        recent_start: date | None = RECENT_CAPITAL_REPLAY_START,
+    ) -> dict:
+        replay_rows = self.db.scalars(
+            select(StrategyResearchSampleRecord).where(StrategyResearchSampleRecord.source_type == "HISTORICAL_REPLAY")
+        ).all()
+        replay_rows = self._current_config_replay_rows(replay_rows)
+        replay_rows = [
+            row
+            for row in replay_rows
+            if row.strategy_version == self.engine.VERSION
+            and row.strategy_key in self.engine.profile.strategies
+            and (anchor_start is None or row.signal_date >= anchor_start)
+        ]
+        modes = [
+            "baseline_score",
+            "rps_lowvol",
+            "route_aware",
+            "defensive_lowvol",
+            "pullback_quality",
+            "trend_breadth_guard",
+            "trend_breadth_guard_price_position_penalty",
+            "trend_breadth_guard_smooth_momentum",
+            "trend_breadth_guard_price_position_smooth_momentum",
+            "trend_breadth_guard_price_position_smooth_volume_guard",
+            "trend_mid_sector_lowvol",
+        ]
+        trend_filter_specs = self._trend_quality_filter_specs()
+        strategy_keys = [key for key in self.engine.profile.strategies if any(row.strategy_key == key for row in replay_rows)]
+        scopes = [
+            ("COMBINED", replay_rows),
+            *[(strategy_key, [row for row in replay_rows if row.strategy_key == strategy_key]) for strategy_key in strategy_keys],
+        ]
+        results = []
+        for scope, rows in scopes:
+            for mode in modes:
+                results.append(self._capital_ranking_result(scope, rows, mode, recent_start=recent_start))
+            if scope == "TREND_PULLBACK":
+                for spec in trend_filter_specs:
+                    filtered_rows = [row for row in rows if self._sample_matches_capital_filter(row, spec)]
+                    result = self._capital_ranking_result(
+                        scope,
+                        filtered_rows,
+                        spec["base_rank_mode"],
+                        recent_start=recent_start,
+                        display_rank_mode=spec["key"],
+                        filter_spec=spec,
+                        unfiltered_rows=rows,
+                    )
+                    result["base_rank_mode"] = spec["base_rank_mode"]
+                    result["unfiltered_sample_count"] = len(rows)
+                    results.append(result)
+        return {
+            "status": "COMPLETED",
+            "experiment_family": "CAPITAL_RANKING",
+            "strategy_version": self.engine.VERSION,
+            "anchor_start": anchor_start,
+            "recent_start": recent_start,
+            "rank_modes": [*modes, *[spec["key"] for spec in trend_filter_specs]],
+            "results": results,
+        }
+
+    def trial_candidate_coverage_diagnostic(
+        self,
+        strategy_key: str,
+        candidate_key: str,
+        *,
+        anchor_start: date | None = RECENT_CAPITAL_REPLAY_START,
+        recent_start: date | None = RECENT_CAPITAL_REPLAY_START,
+        max_examples: int = 8,
+    ) -> dict:
+        spec = self._trial_candidate_filter_spec(strategy_key, candidate_key)
+        if spec is None:
+            raise ValueError(f"未知 trial candidate: {strategy_key}/{candidate_key}")
+        replay_rows = self.db.scalars(
+            select(StrategyResearchSampleRecord).where(StrategyResearchSampleRecord.source_type == "HISTORICAL_REPLAY")
+        ).all()
+        replay_rows = [
+            row
+            for row in self._current_config_replay_rows(replay_rows)
+            if row.strategy_key == strategy_key
+            and row.strategy_version == self.engine.VERSION
+            and (anchor_start is None or row.signal_date >= anchor_start)
+        ]
+        filtered_rows = [row for row in replay_rows if self._sample_matches_capital_filter(row, spec)]
+        rank_mode = spec.get("base_rank_mode") or "baseline_score"
+        offline_selected = self.trial_candidate_offline_selected_rows(
+            strategy_key,
+            candidate_key,
+            anchor_start=anchor_start,
+        )
+        paper_rows = self._trial_candidate_paper_rows(strategy_key, candidate_key, anchor_start=anchor_start)
+
+        offline_by_key = {self._sample_identity(row): row for row in offline_selected}
+        paper_by_key = {self._paper_identity(thesis): (thesis, outcome) for thesis, outcome in paper_rows}
+        offline_keys = set(offline_by_key)
+        paper_keys = set(paper_by_key)
+        overlap_keys = offline_keys & paper_keys
+        offline_only_keys = offline_keys - paper_keys
+        paper_only_keys = paper_keys - offline_keys
+
+        return {
+            "status": "COMPLETED",
+            "strategy_key": strategy_key,
+            "candidate_key": candidate_key,
+            "strategy_version": self.engine.VERSION,
+            "anchor_start": anchor_start,
+            "recent_start": recent_start,
+            "rank_mode": rank_mode,
+            "filter_spec": spec,
+            "offline": {
+                "candidate_pool_count": len(filtered_rows),
+                "selected_sample_count": len(offline_selected),
+                "metrics": self._sample_metrics(offline_selected),
+            },
+            "paper": {
+                "sample_count": len(paper_rows),
+                "metrics": self._paper_outcome_metrics(paper_rows),
+            },
+            "coverage": {
+                "overlap_count": len(overlap_keys),
+                "offline_only_count": len(offline_only_keys),
+                "paper_only_count": len(paper_only_keys),
+                "offline_selected_coverage_rate": (
+                    len(overlap_keys) / len(offline_keys) * 100 if offline_keys else None
+                ),
+                "paper_replay_overlap_rate": len(overlap_keys) / len(paper_keys) * 100 if paper_keys else None,
+                "overlap_metrics": self._sample_metrics([offline_by_key[key] for key in overlap_keys]),
+                "offline_only_metrics": self._sample_metrics([offline_by_key[key] for key in offline_only_keys]),
+                "paper_only_metrics": self._paper_outcome_metrics([paper_by_key[key] for key in paper_only_keys]),
+                "recent_offline_selected_count": sum(
+                    1 for row in offline_selected if recent_start is not None and row.signal_date >= recent_start
+                ),
+                "recent_paper_count": sum(
+                    1
+                    for thesis, _outcome in paper_rows
+                    if recent_start is not None and thesis.signal_date >= recent_start
+                ),
+            },
+            "examples": {
+                "offline_only": [
+                    self._coverage_sample_example(offline_by_key[key], rank_mode=rank_mode)
+                    for key in sorted(offline_only_keys)[: max(0, max_examples)]
+                ],
+                "paper_only": [
+                    self._coverage_paper_example(*paper_by_key[key])
+                    for key in sorted(paper_only_keys)[: max(0, max_examples)]
+                ],
+                "overlap": [
+                    self._coverage_sample_example(offline_by_key[key], rank_mode=rank_mode)
+                    for key in sorted(overlap_keys)[: max(0, max_examples)]
+                ],
+            },
+        }
+
+    def trial_candidate_offline_selected_rows(
+        self,
+        strategy_key: str,
+        candidate_key: str,
+        *,
+        anchor_start: date | None = RECENT_CAPITAL_REPLAY_START,
+    ) -> list[StrategyResearchSampleRecord]:
+        spec = self._trial_candidate_filter_spec(strategy_key, candidate_key)
+        if spec is None:
+            raise ValueError(f"未知 trial candidate: {strategy_key}/{candidate_key}")
+        replay_rows = self.db.scalars(
+            select(StrategyResearchSampleRecord).where(StrategyResearchSampleRecord.source_type == "HISTORICAL_REPLAY")
+        ).all()
+        replay_rows = [
+            row
+            for row in self._current_config_replay_rows(replay_rows)
+            if row.strategy_key == strategy_key
+            and row.strategy_version == self.engine.VERSION
+            and (anchor_start is None or row.signal_date >= anchor_start)
+        ]
+        filtered_rows = [row for row in replay_rows if self._sample_matches_capital_filter(row, spec)]
+        rank_mode = spec.get("base_rank_mode") or "baseline_score"
+        capital = self._capital_replay_metrics(filtered_rows, rank_mode=rank_mode, include_rows=True).get(
+            (strategy_key, self.engine.VERSION)
+        ) or self._empty_capital_replay()
+        selected = list((capital.get("managed_position_replay") or {}).get("_selected_rows") or [])
+        return sorted(selected, key=lambda row: (row.signal_date, row.symbol))
+
+    def _capital_ranking_result(
+        self,
+        scope: str,
+        rows: list[StrategyResearchSampleRecord],
+        rank_mode: str,
+        *,
+        recent_start: date | None,
+        display_rank_mode: str | None = None,
+        filter_spec: dict | None = None,
+        unfiltered_rows: list[StrategyResearchSampleRecord] | None = None,
+    ) -> dict:
+        recent_rows = [row for row in rows if recent_start is not None and row.signal_date >= recent_start]
+        capital_replay = self._capital_replay_for_scope(rows, rank_mode=rank_mode, scope=scope)
+        recent_capital_replay = self._capital_replay_for_scope(recent_rows, rank_mode=rank_mode, scope=scope)
+        capital_gate = self._capital_gate(capital_replay)
+        recent_capital_gate = self._capital_gate(
+            recent_capital_replay,
+            minimum_samples=self.RECENT_CAPITAL_REPLAY_MIN_SAMPLES,
+        )
+        replacement_gate = self._replacement_gate(capital_replay.get("replacement_quality") or {})
+        period_slices = self._capital_ranking_period_slices(rows, rank_mode=rank_mode, scope=scope)
+        regime_slices = self._capital_ranking_regime_slices(rows, rank_mode=rank_mode, scope=scope)
+        market_momentum_slices = self._market_momentum_slices(rows)
+        capacity_sensitivity = self._capital_capacity_sensitivity(
+            rows,
+            rank_mode=rank_mode,
+            scope=scope,
+        )
+        filter_coverage = self._capital_filter_coverage(unfiltered_rows or rows, filter_spec) if filter_spec else None
+        return {
+            "scope": scope,
+            "rank_mode": display_rank_mode or rank_mode,
+            "sample_count": len(rows),
+            "capital_replay": capital_replay,
+            "capital_gate": capital_gate,
+            "replacement_gate": replacement_gate,
+            "recent_sample_count": len(recent_rows),
+            "recent_capital_replay": recent_capital_replay,
+            "recent_capital_gate": recent_capital_gate,
+            "period_slices": period_slices,
+            "regime_slices": regime_slices,
+            "market_momentum_slices": market_momentum_slices,
+            "capacity_sensitivity": capacity_sensitivity,
+            "filter_spec": filter_spec,
+            "filter_coverage": filter_coverage,
+            "research_gate": self._capital_ranking_research_gate(
+                sample_count=len(rows),
+                capital_replay=capital_replay,
+                capital_gate=capital_gate,
+                recent_capital_gate=recent_capital_gate,
+                replacement_gate=replacement_gate,
+                period_slices=period_slices,
+                regime_slices=regime_slices,
+                filter_coverage=filter_coverage,
+            ),
+        }
+
+    def _market_momentum_slices(self, rows: list[StrategyResearchSampleRecord]) -> dict:
+        riskoff_groups: dict[str, list[StrategyResearchSampleRecord]] = defaultdict(list)
+        delta_groups: dict[str, list[StrategyResearchSampleRecord]] = defaultdict(list)
+        for row in rows:
+            riskoff = self._sample_context_factor(row, "recent_risk_off_count_3d")
+            delta = self._sample_context_factor(row, "market_breadth_60_delta_3d")
+            riskoff_key = "UNKNOWN" if riskoff is None else f"riskoff3_{int(riskoff)}"
+            if delta is None:
+                delta_key = "UNKNOWN"
+            elif delta <= -0.03:
+                delta_key = "delta_lte_-0.03"
+            elif delta < 0:
+                delta_key = "delta_-0.03_0"
+            elif delta < 0.03:
+                delta_key = "delta_0_0.03"
+            else:
+                delta_key = "delta_gte_0.03"
+            riskoff_groups[riskoff_key].append(row)
+            delta_groups[delta_key].append(row)
+
+        def build(groups: dict[str, list[StrategyResearchSampleRecord]]) -> list[dict]:
+            return [
+                {
+                    "bucket": key,
+                    "sample_count": len(bucket_rows),
+                    "metrics": self._sample_metrics(bucket_rows),
+                }
+                for key, bucket_rows in sorted(groups.items())
+            ]
+
+        return {
+            "recent_risk_off_count_3d": build(riskoff_groups),
+            "market_breadth_60_delta_3d": build(delta_groups),
+        }
+
+    def _capital_ranking_research_gate(
+        self,
+        *,
+        sample_count: int,
+        capital_replay: dict,
+        capital_gate: dict,
+        recent_capital_gate: dict,
+        replacement_gate: dict,
+        period_slices: dict,
+        regime_slices: dict,
+        filter_coverage: dict | None = None,
+    ) -> dict:
+        hard_blockers: list[str] = []
+        expansion_blockers: list[str] = []
+        data_blockers: list[str] = []
+        selected_metrics = capital_replay.get("selected_metrics") or {}
+        opportunity = capital_replay.get("opportunity_cost") or {}
+
+        if sample_count < self.SAMPLE_FACTOR_COMBO_MIN_SAMPLES:
+            expansion_blockers.append("RANKING_SAMPLE_PENDING")
+        self._append_capital_gate_blocker(capital_gate, hard_blockers, expansion_blockers, "CAPITAL")
+        self._append_capital_gate_blocker(recent_capital_gate, hard_blockers, expansion_blockers, "RECENT_CAPITAL")
+
+        opportunity_status = opportunity.get("status")
+        if opportunity_status == "OPPORTUNITY_COST_HIGH":
+            hard_blockers.append("CAPITAL_OPPORTUNITY_COST_HIGH")
+        elif opportunity_status == "OPPORTUNITY_SAMPLE_PENDING":
+            expansion_blockers.append("CAPITAL_OPPORTUNITY_SAMPLE_PENDING")
+
+        period_status = period_slices.get("status")
+        if period_status == "RANKING_STABILITY_SAMPLE_PENDING":
+            expansion_blockers.append("RANKING_PERIOD_SAMPLE_PENDING")
+        elif period_status != "RANKING_STABILITY_PASSED":
+            hard_blockers.append(period_status or "RANKING_PERIOD_STABILITY_FAILED")
+
+        regime_status = regime_slices.get("status")
+        if regime_status == "RANKING_REGIME_STABILITY_SAMPLE_PENDING":
+            expansion_blockers.append("RANKING_REGIME_SAMPLE_PENDING")
+        elif regime_status != "RANKING_REGIME_STABILITY_PASSED":
+            hard_blockers.append(regime_status or "RANKING_REGIME_STABILITY_FAILED")
+
+        replacement_status = replacement_gate.get("status")
+        if replacement_status == "REPLACEMENT_SAMPLE_PENDING":
+            expansion_blockers.append("REPLACEMENT_SAMPLE_PENDING")
+        elif replacement_status != "PASSED":
+            hard_blockers.append(replacement_status or "REPLACEMENT_GATE_FAILED")
+
+        if filter_coverage and filter_coverage.get("missing_required_context_count"):
+            data_blockers.append("CONTEXT_REPAIR_REQUIRED")
+
+        status = (
+            "PASS"
+            if not hard_blockers and not expansion_blockers and not data_blockers
+            else "FORWARD_TRIAL_PRIORITY"
+            if not hard_blockers
+            and capital_gate.get("status") == "PASSED"
+            and recent_capital_gate.get("status") == "PASSED"
+            and regime_status == "RANKING_REGIME_STABILITY_PASSED"
+            and opportunity_status == "OPPORTUNITY_COST_ACCEPTABLE"
+            else "EXPAND_PRIORITY"
+            if not hard_blockers
+            else "RESEARCH_ONLY"
+        )
+        gate_tier, next_action = self._capital_ranking_next_action(
+            status=status,
+            hard_blockers=hard_blockers,
+            expansion_blockers=expansion_blockers,
+            data_blockers=data_blockers,
+        )
+        return {
+            "status": status,
+            "gate_tier": gate_tier,
+            "next_action": next_action,
+            "blockers": [*hard_blockers, *expansion_blockers, *data_blockers],
+            "hard_blockers": hard_blockers,
+            "expansion_blockers": expansion_blockers,
+            "data_blockers": data_blockers,
+            "managed_win_rate": selected_metrics.get("managed_win_rate"),
+            "managed_average_return": selected_metrics.get("managed_average_return"),
+            "opportunity_status": opportunity_status,
+            "period_stability": period_status,
+            "regime_stability": regime_status,
+            "requires_forward_trial_before_promotion": status in {"FORWARD_TRIAL_PRIORITY", "EXPAND_PRIORITY"},
+        }
+
+    @staticmethod
+    def _append_capital_gate_blocker(gate: dict, hard_blockers: list[str], expansion_blockers: list[str], prefix: str) -> None:
+        status = gate.get("status")
+        if status == "PASSED":
+            return
+        if status == "CAPITAL_SAMPLE_PENDING":
+            expansion_blockers.append(f"{prefix}_SAMPLE_PENDING")
+            return
+        hard_blockers.append(status or f"{prefix}_GATE_FAILED")
+
+    @staticmethod
+    def _capital_ranking_next_action(
+        *,
+        status: str,
+        hard_blockers: list[str],
+        expansion_blockers: list[str],
+        data_blockers: list[str],
+    ) -> tuple[str, str]:
+        if status == "PASS":
+            return ("PUBLISH_GATE_CANDIDATE", "RUN_FORMAL_FORWARD_AND_RELEASE_REVIEW")
+        if status == "FORWARD_TRIAL_PRIORITY":
+            if data_blockers:
+                return ("FORWARD_TRIAL_CANDIDATE", "REPAIR_CONTEXT_AND_RUN_SHADOW_FORWARD_VALIDATION")
+            return ("FORWARD_TRIAL_CANDIDATE", "RUN_SHADOW_OR_PAPER_FORWARD_VALIDATION")
+        if status == "EXPAND_PRIORITY":
+            if data_blockers:
+                return ("EXPANSION_CANDIDATE", "REPAIR_CONTEXT_AND_EXPAND_PERIOD_SAMPLES")
+            return ("EXPANSION_CANDIDATE", "EXPAND_PERIOD_REPLACEMENT_OR_REGIME_SAMPLES")
+        if any(code.startswith("CAPITAL") or code == "CAPITAL_QUALITY_FAILED" for code in hard_blockers):
+            return ("CAPITAL_REWORK_REQUIRED", "REWORK_RANKING_CAPACITY_OR_REPLACEMENT_RULES")
+        if any("STABILITY" in code or "PERIOD" in code or "REGIME" in code for code in hard_blockers):
+            return ("STABILITY_REWORK_REQUIRED", "RECHECK_MARKET_STATE_STABILITY_AND_ROUTE_FILTERS")
+        return ("QUALITY_REJECTED", "REJECT_OR_KEEP_RESEARCH_ONLY")
+
+    def _capital_filter_coverage(self, rows: list[StrategyResearchSampleRecord], spec: dict | None) -> dict:
+        if not spec:
+            return {}
+        factors: dict[str, dict] = {}
+        required_context_missing = 0
+        all_group_conditions = [
+            condition
+            for conditions in spec.get("exclude_all") or []
+            for condition in conditions
+        ]
+        for condition in [*(spec.get("include") or []), *(spec.get("exclude") or []), *all_group_conditions]:
+            factor = str(condition.get("factor") or "")
+            if not factor:
+                continue
+            stats = factors.setdefault(
+                factor,
+                {
+                    "factor": factor,
+                    "sample_count": len(rows),
+                    "missing_count": 0,
+                    "known_count": 0,
+                    "in_range_count": 0,
+                },
+            )
+            for row in rows:
+                value = self._sample_context_value(row, factor)
+                if value is None:
+                    stats["missing_count"] += 1
+                    continue
+                stats["known_count"] += 1
+                if self._value_matches_range(value, condition):
+                    stats["in_range_count"] += 1
+        for stats in factors.values():
+            if stats["missing_count"]:
+                required_context_missing += stats["missing_count"]
+            known = stats["known_count"] or 0
+            stats["known_pass_rate"] = (stats["in_range_count"] / known * 100) if known else None
+            stats["missing_rate"] = (stats["missing_count"] / len(rows) * 100) if rows else 0.0
+        return {
+            "filter_key": spec.get("key"),
+            "sample_count": len(rows),
+            "missing_required_context_count": required_context_missing,
+            "factors": list(factors.values()),
+        }
+
+    @staticmethod
+    def _trend_quality_filter_specs() -> list[dict]:
+        return [
+            {
+                "key": "trend_breadth_guard_filter_breadth_ge074",
+                "base_rank_mode": "trend_breadth_guard",
+                "description": "TREND 只保留市场宽度不低于 0.74 的信号日样本",
+                "include": [{"factor": "market_breadth_60", "min": 0.74}],
+            },
+            {
+                "key": "trend_breadth_guard_filter_breadth_ge074_price_position_penalty",
+                "base_rank_mode": "trend_breadth_guard_price_position_penalty",
+                "description": "TREND 保留高宽度信号，并在有限资金排序中惩罚 60 日价格位置高于 0.88 的追强样本",
+                "include": [{"factor": "market_breadth_60", "min": 0.74}],
+            },
+            {
+                "key": "trend_breadth_guard_filter_breadth_ge074_smooth_momentum",
+                "base_rank_mode": "trend_breadth_guard_smooth_momentum",
+                "description": "TREND 保留高宽度信号，并用 25 日加权回归斜率乘 R2 的平滑动量质量参与有限资金排序",
+                "include": [{"factor": "market_breadth_60", "min": 0.74}],
+            },
+            {
+                "key": "trend_breadth_guard_filter_breadth_ge074_price_position_smooth_momentum",
+                "base_rank_mode": "trend_breadth_guard_price_position_smooth_momentum",
+                "description": "TREND 保留高宽度信号，并同时使用 60 日高位惩罚与 25 日平滑动量质量进行有限资金排序",
+                "include": [{"factor": "market_breadth_60", "min": 0.74}],
+            },
+            {
+                "key": "trend_breadth_guard_filter_breadth_ge074_price_position_smooth_avoid_lowvol_spike",
+                "base_rank_mode": "trend_breadth_guard_price_position_smooth_momentum",
+                "description": "TREND 保留高宽度信号，使用高位惩罚与平滑动量排序，并排除极低波突然放量的异常扰动样本",
+                "include": [{"factor": "market_breadth_60", "min": 0.74}],
+                "exclude_all": [
+                    [
+                        {"factor": "lowvol_rank", "max": 0.12},
+                        {"factor": "volume_ratio", "min": 2.0},
+                    ]
+                ],
+            },
+            {
+                "key": "trend_breadth_guard_filter_breadth_ge074_price_position_smooth_avoid_lowr2_highpos",
+                "base_rank_mode": "trend_breadth_guard_price_position_smooth_momentum",
+                "description": "TREND 保留高宽度信号，使用高位惩罚与平滑动量排序，并排除低平滑动量 R2 叠加高价格位置的弱趋势追强样本",
+                "include": [{"factor": "market_breadth_60", "min": 0.74}],
+                "exclude_all": [
+                    [
+                        {"factor": "smooth_momentum_25d_r2", "max": 0.50},
+                        {"factor": "price_position_60", "min": 0.82},
+                    ]
+                ],
+            },
+            {
+                "key": "trend_breadth_guard_filter_breadth_ge074_price_position_smooth_volume_guard",
+                "base_rank_mode": "trend_breadth_guard_price_position_smooth_volume_guard",
+                "description": "TREND 保留高宽度信号，并同时使用 60 日高位惩罚、25 日平滑动量质量与异常放量惩罚进行有限资金排序",
+                "include": [{"factor": "market_breadth_60", "min": 0.74}],
+            },
+            {
+                "key": "trend_breadth_guard_filter_breadth_ge074_avoid_3d_riskoff2",
+                "base_rank_mode": "trend_breadth_guard",
+                "description": "TREND 保留高宽度信号，并避开近3日两次及以上 RISK_OFF 的强势退潮反弹日",
+                "include": [{"factor": "market_breadth_60", "min": 0.74}],
+                "exclude": [{"factor": "recent_risk_off_count_3d", "min": 2}],
+            },
+            {
+                "key": "trend_breadth_guard_filter_mid_sector_035_065",
+                "base_rank_mode": "trend_breadth_guard",
+                "description": "TREND 只保留板块强度处于中段的信号日样本",
+                "include": [{"factor": "sector_strength", "min": 0.35, "max": 0.65}],
+            },
+            {
+                "key": "trend_breadth_guard_filter_lowvol_010_030",
+                "base_rank_mode": "trend_breadth_guard",
+                "description": "TREND 只保留低波分位 0.10-0.30 的信号日样本",
+                "include": [{"factor": "lowvol_rank", "min": 0.10, "max": 0.30}],
+            },
+            {
+                "key": "trend_breadth_guard_filter_lowvol_lt025_avoid_sector_065_080",
+                "base_rank_mode": "trend_breadth_guard",
+                "description": "TREND 保留低波低于 0.25 且避开 0.65-0.80 过热板块强度的样本",
+                "include": [{"factor": "lowvol_rank", "min": 0.10, "max": 0.25}],
+                "exclude": [{"factor": "sector_strength", "min": 0.65, "max": 0.80}],
+            },
+            {
+                "key": "trend_breadth_guard_filter_combined_quality",
+                "base_rank_mode": "trend_breadth_guard",
+                "description": "TREND 同时要求市场宽度、低波和中段板块强度的组合过滤",
+                "include": [
+                    {"factor": "market_breadth_60", "min": 0.70},
+                    {"factor": "lowvol_rank", "min": 0.10, "max": 0.30},
+                    {"factor": "sector_strength", "min": 0.35, "max": 0.65},
+                ],
+            },
+        ]
+
+    @classmethod
+    def trial_candidate_filter_specs(cls, strategy_key: str) -> list[dict]:
+        if strategy_key == "REPAIR_STRONG_LOWVOL_RECLAIM":
+            return [cls._repair_strong_lowvol_trial_candidate_spec()]
+        if strategy_key == "TREND_PULLBACK":
+            return [
+                {
+                    "candidate_key": spec.get("key"),
+                    "candidate_type": "CAPITAL_RANK_FILTER",
+                    "label": spec.get("description") or spec.get("key"),
+                    "base_rank_mode": spec.get("base_rank_mode"),
+                    "include": spec.get("include") or [],
+                    "exclude": spec.get("exclude") or [],
+                    "exclude_all": spec.get("exclude_all") or [],
+                }
+                for spec in cls._trend_quality_filter_specs()
+            ]
+        return [
+            {
+                "candidate_key": spec.get("key"),
+                "candidate_type": "FACTOR_COMBO",
+                "label": spec.get("label") or spec.get("key"),
+                "include": spec.get("ranges") or [],
+                "exclude": [],
+            }
+            for spec in cls._sample_factor_combo_specs(strategy_key)
+        ]
+
+    @classmethod
+    def trial_candidate_filter_match(cls, strategy_key: str, candidate_key: str, context: dict) -> dict | None:
+        for spec in cls.trial_candidate_filter_specs(strategy_key):
+            if spec.get("candidate_key") != candidate_key:
+                continue
+            matched = cls._context_matches_filter_spec(context, spec)
+            return {
+                **spec,
+                "strategy_key": strategy_key,
+                "matched": matched,
+            }
+        return None
+
+    @classmethod
+    def _trial_candidate_filter_spec(cls, strategy_key: str, candidate_key: str) -> dict | None:
+        for spec in cls.trial_candidate_filter_specs(strategy_key):
+            if spec.get("candidate_key") == candidate_key:
+                return spec
+        return None
+
+    @classmethod
+    def _context_matches_filter_spec(cls, context: dict, spec: dict) -> bool:
+        for condition in spec.get("include") or []:
+            if not cls._context_matches_range(context, condition):
+                return False
+        for condition in spec.get("exclude") or []:
+            if cls._context_matches_range(context, condition):
+                return False
+        for conditions in spec.get("exclude_all") or []:
+            if conditions and all(cls._context_matches_range(context, condition) for condition in conditions):
+                return False
+        return True
+
+    @classmethod
+    def _context_matches_range(cls, context: dict, condition: dict) -> bool:
+        value = context.get(str(condition.get("factor") or ""))
+        if value is None:
+            return False
+        return cls._value_matches_range(value, condition)
+
+    def _sample_matches_capital_filter(self, row: StrategyResearchSampleRecord, spec: dict) -> bool:
+        for condition in spec.get("include") or []:
+            if not self._sample_matches_range(row, condition):
+                return False
+        for condition in spec.get("exclude") or []:
+            if self._sample_matches_range(row, condition):
+                return False
+        for conditions in spec.get("exclude_all") or []:
+            if conditions and all(self._sample_matches_range(row, condition) for condition in conditions):
+                return False
+        return True
+
+    def _sample_matches_range(self, row: StrategyResearchSampleRecord, condition: dict) -> bool:
+        value = self._sample_context_value(row, str(condition.get("factor") or ""))
+        if value is None:
+            return False
+        return self._value_matches_range(value, condition)
+
+    @staticmethod
+    def _value_matches_range(value: object, condition: dict) -> bool:
+        if "equals" in condition and str(value) != str(condition.get("equals")):
+            return False
+        if "not_equals" in condition and str(value) == str(condition.get("not_equals")):
+            return False
+        if "in" in condition:
+            allowed = {str(item) for item in condition.get("in") or []}
+            if str(value) not in allowed:
+                return False
+        if "not_in" in condition:
+            denied = {str(item) for item in condition.get("not_in") or []}
+            if str(value) in denied:
+                return False
+        minimum = condition.get("min")
+        maximum = condition.get("max")
+        if minimum is not None or maximum is not None:
+            try:
+                numeric_value = float(value)
+            except (TypeError, ValueError):
+                return False
+            if minimum is not None and numeric_value < float(minimum):
+                return False
+            if maximum is not None and numeric_value > float(maximum):
+                return False
+        return True
+
+    def sample_factor_audit(
+        self,
+        *,
+        anchor_start: date | None = None,
+        minimum_samples: int = 10,
+        current_config_only: bool = True,
+    ) -> dict:
+        replay_rows = self.db.scalars(
+            select(StrategyResearchSampleRecord).where(StrategyResearchSampleRecord.source_type == "HISTORICAL_REPLAY")
+        ).all()
+        raw_replay_rows = [
+            row
+            for row in replay_rows
+            if row.strategy_version == self.engine.VERSION
+            and row.strategy_key in self.engine.profile.strategies
+            and (anchor_start is None or row.signal_date >= anchor_start)
+        ]
+        replay_rows = self._current_config_replay_rows(raw_replay_rows) if current_config_only else raw_replay_rows
+        strategy_keys = [key for key in self.engine.profile.strategies if any(row.strategy_key == key for row in replay_rows)]
+        factors = [
+            ("rps_fast", [50, 60, 70, 80, 90]),
+            ("rps_slow", [50, 60, 70, 80, 90]),
+            ("lowvol_rank", [0.10, 0.25, 0.40, 0.55, 0.70, 0.85]),
+            ("market_breadth_60", [0.35, 0.40, 0.50, 0.60, 0.70]),
+            ("market_breadth_60_delta_3d", [-0.05, -0.03, 0.0, 0.03, 0.05]),
+            ("recent_risk_off_count_3d", [0, 1, 2]),
+            ("sector_strength", [0.35, 0.50, 0.65, 0.80]),
+            ("drawdown_60", [-0.25, -0.18, -0.12, -0.06, 0.0]),
+            ("price_position_60", [0.25, 0.45, 0.60, 0.75, 0.90]),
+            ("smooth_momentum_25d_score", [-50, -20, 0, 20, 50, 100]),
+            ("smooth_momentum_25d_r2", [0.10, 0.25, 0.40, 0.55, 0.70, 0.85]),
+            ("volume_ratio", [0.80, 1.00, 1.20, 1.50, 1.80, 2.00, 2.50]),
+            ("dry_volume_ratio", [0.70, 0.90, 1.10, 1.30, 1.50, 1.80, 2.20]),
+        ]
+        results = []
+        for strategy_key in strategy_keys:
+            rows = [row for row in replay_rows if row.strategy_key == strategy_key]
+            raw_rows = [row for row in raw_replay_rows if row.strategy_key == strategy_key]
+            factor_rows = []
+            for factor, cuts in factors:
+                factor_rows.append(
+                    {
+                        "factor": factor,
+                        "buckets": self._sample_factor_buckets(
+                            rows,
+                            factor=factor,
+                            cuts=cuts,
+                            minimum_samples=minimum_samples,
+                            scope_rows=rows,
+                        ),
+                    }
+                )
+            results.append(
+                {
+                    "strategy_key": strategy_key,
+                    "raw_sample_count": len(raw_rows),
+                    "current_config_sample_count": len(rows),
+                    "current_config_only": current_config_only,
+                    "filtered_out_by_current_config": max(0, len(raw_rows) - len(rows)),
+                    "metrics": self._sample_metrics(rows),
+                    "capital_replay": self._capital_replay_for_scope(
+                        rows,
+                        rank_mode="baseline_score",
+                        scope=strategy_key,
+                    ),
+                    "factor_segments": factor_rows,
+                    "factor_combinations": self._sample_factor_combinations(
+                        rows,
+                        strategy_key=strategy_key,
+                        minimum_samples=minimum_samples,
+                    ),
+                }
+            )
+        return {
+            "status": "COMPLETED",
+            "experiment_family": "SAMPLE_FACTOR_AUDIT",
+            "strategy_version": self.engine.VERSION,
+            "anchor_start": anchor_start,
+            "minimum_samples": minimum_samples,
+            "current_config_only": current_config_only,
+            "results": results,
+        }
+
+    def _sample_factor_buckets(
+        self,
+        rows: list[StrategyResearchSampleRecord],
+        *,
+        factor: str,
+        cuts: list[float],
+        minimum_samples: int,
+        scope_rows: list[StrategyResearchSampleRecord] | None = None,
+    ) -> list[dict]:
+        scope_rows = scope_rows or rows
+        grouped: dict[str, list[StrategyResearchSampleRecord]] = defaultdict(list)
+        for row in rows:
+            context = (row.details_json or {}).get("strategy_context") or {}
+            grouped[self._factor_bucket(context.get(factor), cuts)].append(row)
+        buckets = []
+        for bucket_key, bucket_rows in grouped.items():
+            if len(bucket_rows) < max(1, minimum_samples):
+                continue
+            metrics = self._sample_metrics(bucket_rows)
+            buckets.append(
+                {
+                    "bucket": bucket_key,
+                    "sample_count": len(bucket_rows),
+                    "anchor_count": self._route_anchor_count(bucket_rows),
+                    "symbol_count": len({row.symbol for row in bucket_rows}),
+                    "metrics": metrics,
+                    "period_slices": self._sample_factor_period_slices(bucket_rows),
+                    "recent_anchor_coverage": self._sample_recent_anchor_coverage(
+                        scope_rows,
+                        bucket_rows,
+                    ),
+                }
+            )
+        return sorted(
+            buckets,
+            key=lambda item: (
+                item["metrics"].get("managed_average_return") is not None,
+                item["metrics"].get("managed_average_return") or -999,
+                item["metrics"].get("managed_win_rate") or -999,
+                item["sample_count"],
+            ),
+            reverse=True,
+        )
+
+    def _sample_factor_period_slices(self, rows: list[StrategyResearchSampleRecord]) -> dict:
+        by_period: dict[str, list[StrategyResearchSampleRecord]] = defaultdict(list)
+        for row in rows:
+            if row.signal_date is None:
+                continue
+            quarter = (row.signal_date.month - 1) // 3 + 1
+            by_period[f"{row.signal_date.year}Q{quarter}"].append(row)
+        slices = []
+        for period, period_rows in sorted(by_period.items()):
+            metrics = self._sample_metrics(period_rows)
+            managed_count = int(metrics.get("managed_sample_count") or 0)
+            included = managed_count >= self.SAMPLE_FACTOR_MIN_PERIOD_SAMPLES
+            gate = (
+                "PERIOD_SAMPLE_PENDING"
+                if not included
+                else "PASSED"
+                if (metrics.get("managed_win_rate") or 0) >= self.COMPLEMENT_MIN_MANAGED_WIN_RATE
+                and (metrics.get("managed_average_return") or 0) > self.COMPLEMENT_MIN_MANAGED_RETURN
+                else "PERIOD_QUALITY_FAILED"
+            )
+            slices.append(
+                {
+                    "period": period,
+                    "sample_count": len(period_rows),
+                    "managed_sample_count": managed_count,
+                    "managed_win_rate": metrics.get("managed_win_rate"),
+                    "managed_average_return": metrics.get("managed_average_return"),
+                    "average_mae": metrics.get("average_mae"),
+                    "included_in_stability": included,
+                    "gate": gate,
+                }
+            )
+        included_slices = [item for item in slices if item["included_in_stability"]]
+        passed_slices = [item for item in included_slices if item["gate"] == "PASSED"]
+        status = (
+            "FACTOR_STABILITY_SAMPLE_PENDING"
+            if len(included_slices) < self.SAMPLE_FACTOR_MIN_STABLE_PERIODS
+            else "FACTOR_STABILITY_FAILED"
+            if len(passed_slices) < self.SAMPLE_FACTOR_MIN_STABLE_PERIODS
+            else "FACTOR_STABILITY_PASSED"
+        )
+        return {
+            "status": status,
+            "minimum_period_samples": self.SAMPLE_FACTOR_MIN_PERIOD_SAMPLES,
+            "minimum_stable_periods": self.SAMPLE_FACTOR_MIN_STABLE_PERIODS,
+            "included_period_count": len(included_slices),
+            "passed_period_count": len(passed_slices),
+            "slices": slices,
+        }
+
+    def _sample_factor_combinations(
+        self,
+        rows: list[StrategyResearchSampleRecord],
+        *,
+        strategy_key: str,
+        minimum_samples: int,
+    ) -> list[dict]:
+        combinations = []
+        for spec in self._sample_factor_combo_specs(strategy_key):
+            combo_rows = [
+                row
+                for row in rows
+                if self._sample_matches_factor_ranges(
+                    (row.details_json or {}).get("strategy_context") or {},
+                    spec["ranges"],
+                )
+            ]
+            if len(combo_rows) < max(1, minimum_samples):
+                continue
+            capital_replay = self._capital_replay_for_scope(
+                combo_rows,
+                rank_mode="baseline_score",
+                scope=strategy_key,
+            )
+            metrics = self._sample_metrics(combo_rows)
+            period_slices = self._sample_factor_period_slices(combo_rows)
+            regime_slices = self._sample_factor_regime_slices(combo_rows)
+            recent_anchor_coverage = self._sample_recent_anchor_coverage(
+                rows,
+                combo_rows,
+            )
+            capital_gate = self._capital_gate(capital_replay)
+            replacement_gate = self._replacement_gate(capital_replay.get("replacement_quality") or {})
+            combinations.append(
+                {
+                    "key": spec["key"],
+                    "label": spec["label"],
+                    "ranges": spec["ranges"],
+                    "sample_count": len(combo_rows),
+                    "anchor_count": self._route_anchor_count(combo_rows),
+                    "symbol_count": len({row.symbol for row in combo_rows}),
+                    "metrics": metrics,
+                    "period_slices": period_slices,
+                    "regime_slices": regime_slices,
+                    "recent_anchor_coverage": recent_anchor_coverage,
+                    "capital_replay": capital_replay,
+                    "capital_gate": capital_gate,
+                    "replacement_gate": replacement_gate,
+                    "research_gate": self._sample_factor_combo_research_gate(
+                        sample_count=len(combo_rows),
+                        anchor_count=self._route_anchor_count(combo_rows),
+                        symbol_count=len({row.symbol for row in combo_rows}),
+                        metrics=metrics,
+                        period_slices=period_slices,
+                        regime_slices=regime_slices,
+                        recent_anchor_coverage=recent_anchor_coverage,
+                        capital_gate=capital_gate,
+                        replacement_gate=replacement_gate,
+                    ),
+                }
+            )
+        return sorted(
+            combinations,
+            key=lambda item: (
+                item["period_slices"].get("status") == "FACTOR_STABILITY_PASSED",
+                item["metrics"].get("managed_average_return") or -999,
+                item["metrics"].get("managed_win_rate") or -999,
+                item["sample_count"],
+            ),
+            reverse=True,
+        )
+
+    def _sample_factor_combo_research_gate(
+        self,
+        *,
+        sample_count: int,
+        anchor_count: int,
+        symbol_count: int,
+        metrics: dict,
+        period_slices: dict,
+        recent_anchor_coverage: dict,
+        capital_gate: dict,
+        replacement_gate: dict,
+        regime_slices: dict | None = None,
+    ) -> dict:
+        blockers: list[str] = []
+        expansion_blockers: list[str] = []
+        managed_win_rate = metrics.get("managed_win_rate")
+        managed_average_return = metrics.get("managed_average_return")
+        average_return_20d = metrics.get("average_return_20d")
+        if sample_count < self.SAMPLE_FACTOR_COMBO_MIN_SAMPLES:
+            expansion_blockers.append("COMBO_SAMPLE_PENDING")
+        if anchor_count < self.SAMPLE_FACTOR_COMBO_MIN_ANCHORS:
+            expansion_blockers.append("COMBO_ANCHOR_PENDING")
+        if symbol_count < self.SAMPLE_FACTOR_COMBO_MIN_SYMBOLS:
+            expansion_blockers.append("COMBO_SYMBOL_PENDING")
+        if (managed_win_rate or 0) < self.SAMPLE_FACTOR_COMBO_MIN_MANAGED_WIN_RATE:
+            blockers.append("MANAGED_WIN_GATE_FAILED")
+        if (managed_average_return or 0) < self.SAMPLE_FACTOR_COMBO_MIN_MANAGED_RETURN:
+            blockers.append("MANAGED_RETURN_GATE_FAILED")
+        if (average_return_20d or 0) <= self.COMPLEMENT_MIN_MANAGED_RETURN:
+            blockers.append("WINDOW_RETURN_GATE_FAILED")
+        stability_status = period_slices.get("status")
+        if stability_status != "FACTOR_STABILITY_PASSED":
+            code = "PERIOD_STABILITY_SAMPLE_PENDING" if stability_status == "FACTOR_STABILITY_SAMPLE_PENDING" else "PERIOD_STABILITY_FAILED"
+            (expansion_blockers if code.endswith("SAMPLE_PENDING") else blockers).append(code)
+        recent_blocker = self._sample_recent_anchor_research_blocker(recent_anchor_coverage)
+        if recent_blocker is not None:
+            code, is_hard = recent_blocker
+            (blockers if is_hard else expansion_blockers).append(code)
+        if capital_gate.get("status") != "PASSED":
+            blockers.append(capital_gate.get("status") or "CAPITAL_GATE_FAILED")
+        replacement_status = replacement_gate.get("status")
+        if replacement_status != "PASSED":
+            code = "REPLACEMENT_SAMPLE_PENDING" if replacement_status == "REPLACEMENT_SAMPLE_PENDING" else replacement_status or "REPLACEMENT_GATE_FAILED"
+            (expansion_blockers if code.endswith("SAMPLE_PENDING") else blockers).append(code)
+        status = (
+            "PASS"
+            if not blockers and not expansion_blockers
+            else "EXPAND_PRIORITY"
+            if not blockers
+            else "RESEARCH_ONLY"
+        )
+        gate_tier, next_action = self._sample_factor_combo_next_action(
+            status=status,
+            hard_blockers=blockers,
+            expansion_blockers=expansion_blockers,
+        )
+        return {
+            "status": status,
+            "gate_tier": gate_tier,
+            "next_action": next_action,
+            "blockers": [*blockers, *expansion_blockers],
+            "hard_blockers": blockers,
+            "expansion_blockers": expansion_blockers,
+            "minimum_sample_count": self.SAMPLE_FACTOR_COMBO_MIN_SAMPLES,
+            "minimum_anchor_count": self.SAMPLE_FACTOR_COMBO_MIN_ANCHORS,
+            "minimum_symbol_count": self.SAMPLE_FACTOR_COMBO_MIN_SYMBOLS,
+            "minimum_managed_win_rate": self.SAMPLE_FACTOR_COMBO_MIN_MANAGED_WIN_RATE,
+            "minimum_managed_average_return": self.SAMPLE_FACTOR_COMBO_MIN_MANAGED_RETURN,
+            "requires_positive_20d_average_return": True,
+            "requires_period_stability": "FACTOR_STABILITY_PASSED",
+            "regime_stability": (regime_slices or {}).get("status"),
+            "requires_recent_anchor_status": "RECENT_ANCHOR_PASSED",
+            "recent_anchor_resolution": self._sample_recent_anchor_resolution(recent_anchor_coverage),
+            "requires_capital_gate": "PASSED",
+            "requires_replacement_gate": "PASSED",
+        }
+
+    @staticmethod
+    def _sample_factor_combo_next_action(
+        *,
+        status: str,
+        hard_blockers: list[str],
+        expansion_blockers: list[str],
+    ) -> tuple[str, str]:
+        if status == "PASS":
+            return ("PUBLISH_GATE_CANDIDATE", "RUN_FORMAL_FORWARD_AND_RELEASE_REVIEW")
+        if status == "EXPAND_PRIORITY":
+            if "REPLACEMENT_SAMPLE_PENDING" in expansion_blockers:
+                return ("EXPANSION_CANDIDATE", "EXPAND_REPLACEMENT_AND_RECENT_ANCHOR_SAMPLES")
+            return ("EXPANSION_CANDIDATE", "EXPAND_RECENT_ANCHOR_OR_SYMBOL_COVERAGE")
+        if any(code in {"MANAGED_WIN_GATE_FAILED", "MANAGED_RETURN_GATE_FAILED", "WINDOW_RETURN_GATE_FAILED"} for code in hard_blockers):
+            return ("QUALITY_REJECTED", "REJECT_OR_KEEP_RESEARCH_ONLY")
+        if any(code.startswith("CAPITAL") or code == "CAPITAL_OPPORTUNITY_COST_PENDING" for code in hard_blockers):
+            return ("CAPITAL_REWORK_REQUIRED", "REWORK_RANKING_CAPACITY_OR_REPLACEMENT_RULES")
+        if any(code.startswith("PERIOD_STABILITY") or code.startswith("RECENT_ANCHOR") for code in hard_blockers):
+            return ("STABILITY_REWORK_REQUIRED", "RECHECK_MARKET_STATE_STABILITY_AND_ROUTE_FILTERS")
+        return ("QUALITY_REJECTED", "REJECT_OR_KEEP_RESEARCH_ONLY")
+
+    @staticmethod
+    def _sample_recent_anchor_research_blocker(recent_anchor_coverage: dict) -> tuple[str, bool] | None:
+        status = recent_anchor_coverage.get("status")
+        if status == "RECENT_ANCHOR_PASSED":
+            return None
+        if status == "RECENT_ANCHOR_SAMPLE_PENDING":
+            return ("RECENT_ANCHOR_SAMPLE_PENDING", False)
+        if recent_anchor_coverage.get("quality_status") == "RECENT_QUALITY_FAILED":
+            return ("RECENT_ANCHOR_FAILED", True)
+        if recent_anchor_coverage.get("coverage_status") == "RECENT_COVERAGE_SAMPLE_PENDING":
+            return ("RECENT_ANCHOR_COVERAGE_PENDING", False)
+        if recent_anchor_coverage.get("coverage_status") == "RECENT_COVERAGE_FAILED":
+            has_extended_pass = any(
+                window.get("status") == "RECENT_EXTENDED_PASSED"
+                for window in recent_anchor_coverage.get("extended_windows") or []
+            )
+            return ("RECENT_ANCHOR_COVERAGE_PENDING", False) if has_extended_pass else ("RECENT_ANCHOR_FAILED", True)
+        return ("RECENT_ANCHOR_FAILED", True)
+
+    @staticmethod
+    def _sample_recent_anchor_resolution(recent_anchor_coverage: dict) -> dict:
+        extended_pass = next(
+            (
+                window
+                for window in recent_anchor_coverage.get("extended_windows") or []
+                if window.get("status") == "RECENT_EXTENDED_PASSED"
+            ),
+            None,
+        )
+        if recent_anchor_coverage.get("status") == "RECENT_ANCHOR_PASSED":
+            status = "RECENT_WINDOW_PASSED"
+        elif recent_anchor_coverage.get("quality_status") == "RECENT_QUALITY_FAILED":
+            status = "RECENT_QUALITY_HARD_FAIL"
+        elif extended_pass is not None:
+            status = "EXTENDED_WINDOW_EXPAND_PRIORITY"
+        elif recent_anchor_coverage.get("coverage_status") == "RECENT_COVERAGE_FAILED":
+            status = "RECENT_COVERAGE_HARD_FAIL"
+        else:
+            status = "RECENT_SAMPLE_PENDING"
+        return {
+            "status": status,
+            "primary_anchor_count": recent_anchor_coverage.get("anchor_count"),
+            "extended_anchor_count": (extended_pass or {}).get("anchor_count"),
+            "coverage_status": recent_anchor_coverage.get("coverage_status"),
+            "quality_status": recent_anchor_coverage.get("quality_status"),
+        }
+
+    def _strategy_trial_candidates(self, replay_rows: list[StrategyResearchSampleRecord]) -> dict[str, list[dict]]:
+        grouped: dict[str, list[StrategyResearchSampleRecord]] = defaultdict(list)
+        for row in replay_rows:
+            if (
+                row.strategy_version == self.engine.VERSION
+                and row.strategy_key in self.engine.profile.strategies
+                and row.signal_date >= self.TRIAL_CANDIDATE_ANCHOR_START
+            ):
+                grouped[row.strategy_key].append(row)
+
+        candidates: dict[str, list[dict]] = defaultdict(list)
+        if "REPAIR_STRONG_LOWVOL_RECLAIM" in self.engine.profile.strategies:
+            candidate = self._repair_strong_lowvol_trial_candidate()
+            if candidate is not None:
+                candidates["REPAIR_STRONG_LOWVOL_RECLAIM"].append(candidate)
+        trend_rows = grouped.get("TREND_PULLBACK") or []
+        if trend_rows:
+            for spec in self._trend_quality_filter_specs():
+                filtered_rows = [row for row in trend_rows if self._sample_matches_capital_filter(row, spec)]
+                if len(filtered_rows) < max(1, self.TRIAL_CANDIDATE_MIN_SAMPLES):
+                    continue
+                result = self._capital_ranking_result(
+                    "TREND_PULLBACK",
+                    filtered_rows,
+                    spec["base_rank_mode"],
+                    recent_start=self.RECENT_CAPITAL_REPLAY_START,
+                    display_rank_mode=spec["key"],
+                    filter_spec=spec,
+                    unfiltered_rows=trend_rows,
+                )
+                candidate = self._trial_candidate_from_capital_ranking(result)
+                if candidate is not None:
+                    candidates["TREND_PULLBACK"].append(candidate)
+
+        for strategy_key, rows in grouped.items():
+            for combo in self._sample_factor_combinations(
+                rows,
+                strategy_key=strategy_key,
+                minimum_samples=self.TRIAL_CANDIDATE_MIN_SAMPLES,
+            ):
+                candidate = self._trial_candidate_from_factor_combo(strategy_key, combo)
+                if candidate is not None:
+                    candidates[strategy_key].append(candidate)
+
+        return {
+            key: sorted(
+                value,
+                key=lambda item: (
+                    self._trial_candidate_priority(item),
+                    -(item.get("managed_average_return") or -999),
+                    -(item.get("managed_win_rate") or -999),
+                    -(item.get("sample_count") or 0),
+                ),
+            )[:5]
+            for key, value in candidates.items()
+        }
+
+    def _trial_candidate_replay_outcomes(
+        self, rows: list[tuple[TradeThesisRecord, RecommendationOutcomeRecord]]
+    ) -> dict[tuple[str, str], dict]:
+        grouped: dict[tuple[str, str], list[tuple[TradeThesisRecord, RecommendationOutcomeRecord]]] = defaultdict(list)
+        for thesis, outcome in rows:
+            if not self._is_current_strategy_thesis(thesis):
+                continue
+            paper = ((thesis.features_json or {}).get("paper_observation") or {})
+            if not paper.get("historical_trial_replay"):
+                continue
+            context = self._trial_replay_thesis_context(thesis)
+            seen_keys: set[str] = set()
+            for candidate in paper.get("trial_candidates") or []:
+                candidate_key = str(candidate.get("candidate_key") or "")
+                if candidate_key:
+                    if self._trial_candidate_blocked_by_current_exclusion(thesis.strategy_key, candidate_key, context):
+                        continue
+                    seen_keys.add(candidate_key)
+                    grouped[(thesis.strategy_key, candidate_key)].append((thesis, outcome))
+            for spec in self.trial_candidate_filter_specs(thesis.strategy_key):
+                candidate_key = str(spec.get("candidate_key") or "")
+                if not candidate_key or candidate_key in seen_keys:
+                    continue
+                if spec.get("base_rank_mode") not in {None, "", "trend_breadth_guard"}:
+                    continue
+                if self._context_matches_filter_spec(context, spec):
+                    grouped[(thesis.strategy_key, candidate_key)].append((thesis, outcome))
+        output = {}
+        for key, values in grouped.items():
+            managed_returns = []
+            return20 = []
+            exit_counts: dict[str, int] = defaultdict(int)
+            dates = set()
+            symbols = set()
+            for thesis, outcome in values:
+                details = outcome.details_json or {}
+                managed = details.get("managed_return")
+                if managed is not None:
+                    managed_returns.append(float(managed))
+                if outcome.return_20d is not None:
+                    return20.append(float(outcome.return_20d))
+                exit_reason = details.get("managed_exit_reason")
+                if exit_reason:
+                    exit_counts[str(exit_reason)] += 1
+                dates.add(thesis.signal_date)
+                symbols.add(thesis.symbol)
+            output[key] = {
+                "sample_count": len(values),
+                "mature_count": sum(1 for _thesis, outcome in values if outcome.maturity_status == "MATURE"),
+                "symbol_count": len(symbols),
+                "anchor_count": len(dates),
+                "signal_dates": sorted(dates),
+                "managed_win_rate": (
+                    sum(value > 0 for value in managed_returns) / len(managed_returns) * 100
+                    if managed_returns
+                    else None
+                ),
+                "managed_average_return": self._average(managed_returns),
+                "win_rate_20d": (
+                    sum(value > 0 for value in return20) / len(return20) * 100 if return20 else None
+                ),
+                "average_return_20d": self._average(return20),
+                "exit_breakdown": dict(sorted(exit_counts.items())),
+                "source": "HISTORICAL_TRIAL_REPLAY",
+                "forward_validation_eligible": False,
+            }
+        return output
+
+    def _trial_candidate_paper_rows(
+        self, strategy_key: str, candidate_key: str, *, anchor_start: date | None
+    ) -> list[tuple[TradeThesisRecord, RecommendationOutcomeRecord]]:
+        rows = self.db.execute(
+            select(TradeThesisRecord, RecommendationOutcomeRecord)
+            .join(RecommendationOutcomeRecord, RecommendationOutcomeRecord.thesis_id == TradeThesisRecord.thesis_id)
+            .where(
+                TradeThesisRecord.strategy_key == strategy_key,
+                TradeThesisRecord.strategy_version == self.engine.VERSION,
+                TradeThesisRecord.origin == "PAPER_OBSERVATION",
+                TradeThesisRecord.signal_date >= anchor_start if anchor_start is not None else True,
+            )
+        ).all()
+        output = []
+        for thesis, outcome in rows:
+            if not self._is_current_strategy_thesis(thesis):
+                continue
+            paper = ((thesis.features_json or {}).get("paper_observation") or {})
+            if not paper.get("historical_trial_replay"):
+                continue
+            context = self._trial_replay_thesis_context(thesis)
+            matched = False
+            for candidate in paper.get("trial_candidates") or []:
+                if str(candidate.get("candidate_key") or "") == candidate_key:
+                    matched = not self._trial_candidate_blocked_by_current_exclusion(strategy_key, candidate_key, context)
+                    break
+            if not matched:
+                spec = self._trial_candidate_filter_spec(strategy_key, candidate_key)
+                matched = bool(
+                    spec
+                    and spec.get("base_rank_mode") in {None, "", "trend_breadth_guard"}
+                    and self._context_matches_filter_spec(context, spec)
+                )
+            if matched:
+                output.append((thesis, outcome))
+        return output
+
+    @classmethod
+    def _trial_candidate_blocked_by_current_exclusion(
+        cls, strategy_key: str, candidate_key: str, context: dict
+    ) -> bool:
+        for spec in cls.trial_candidate_filter_specs(strategy_key):
+            if spec.get("candidate_key") != candidate_key:
+                continue
+            for condition in spec.get("exclude") or []:
+                if cls._context_matches_range(context, condition):
+                    return True
+            for conditions in spec.get("exclude_all") or []:
+                if conditions and all(cls._context_matches_range(context, condition) for condition in conditions):
+                    return True
+            return False
+        return False
+
+    def _trial_replay_thesis_context(self, thesis: TradeThesisRecord) -> dict:
+        features = thesis.features_json or {}
+        context = dict(features.get("strategy_context") or {})
+        for key in (
+            "volume_ratio",
+            "dry_volume_ratio",
+            "price_position_60",
+            "smooth_momentum_25d_score",
+            "smooth_momentum_25d_r2",
+            "lowvol_rank",
+            "market_breadth_60",
+            "market_breadth_60_delta_3d",
+            "recent_risk_off_count_3d",
+        ):
+            if context.get(key) is None and features.get(key) is not None:
+                context[key] = features.get(key)
+        if (
+            context.get("recent_risk_off_count_3d") is None
+            or context.get("market_breadth_60_delta_3d") is None
+        ):
+            try:
+                sector = getattr(thesis, "sector", None)
+                computed = asdict(self.contexts.strategy_context(thesis.symbol, sector, thesis.signal_date))
+                for key in ("recent_risk_off_count_3d", "market_breadth_60_delta_3d", "market_breadth_60"):
+                    if context.get(key) is None:
+                        context[key] = computed.get(key)
+            except Exception:
+                return context
+        if any(
+            context.get(key) is None
+            for key in (
+                "smooth_momentum_25d_r2",
+                "smooth_momentum_25d_score",
+                "price_position_60",
+                "volume_ratio",
+                "dry_volume_ratio",
+            )
+        ):
+            diagnostics = self._trial_replay_signal_diagnostics(thesis.symbol, thesis.signal_date)
+            for key, value in diagnostics.items():
+                if context.get(key) is None and value is not None:
+                    context[key] = value
+        return context
+
+    def _trial_replay_signal_diagnostics(self, symbol: str, signal_date: date) -> dict[str, float]:
+        indicators = self.engine.profile.indicators
+        window = max(indicators.structure_window + 1, indicators.support_window + 1, 25)
+        rows = list(
+            self.db.execute(
+                select(
+                    DailyBarRecord.trade_date,
+                    func.coalesce(DailyBarRecord.qfq_close, DailyBarRecord.close),
+                    func.coalesce(DailyBarRecord.qfq_high, DailyBarRecord.high),
+                    func.coalesce(DailyBarRecord.qfq_low, DailyBarRecord.low),
+                    DailyBarRecord.volume,
+                )
+                .where(
+                    DailyBarRecord.symbol == symbol,
+                    DailyBarRecord.trade_date <= signal_date,
+                    DailyBarRecord.quality_status == "VALID",
+                )
+                .order_by(DailyBarRecord.trade_date.desc())
+                .limit(window)
+            ).all()
+        )
+        if len(rows) < window:
+            return {}
+        rows = list(reversed(rows))
+        closes = [float(row[1]) for row in rows if row[1] is not None]
+        highs = [float(row[2]) for row in rows if row[2] is not None]
+        lows = [float(row[3]) for row in rows if row[3] is not None]
+        volumes = [float(row[4] or 0) for row in rows if row[4] is not None]
+        if len(closes) < window or len(highs) < window or len(lows) < window or len(volumes) < window:
+            return {}
+        close_now = closes[-1]
+        high60 = max(highs[-indicators.structure_window :])
+        low60 = min(lows[-indicators.structure_window :])
+        support_volumes = volumes[-indicators.support_window - 1 : -1]
+        reference_volumes = volumes[-indicators.structure_window - 1 : -1]
+        recent_volume = volumes[-indicators.dry_volume_recent :]
+        average_volume = sum(support_volumes) / len(support_volumes) if support_volumes else 0.0
+        reference_volume = sum(reference_volumes) / len(reference_volumes) if reference_volumes else 0.0
+        smooth_momentum = self.engine._smooth_momentum(pd.Series(closes), window=25)
+        return {
+            "drawdown_60": close_now / high60 - 1 if high60 > 0 else 0.0,
+            "price_position_60": (close_now - low60) / (high60 - low60) if high60 > low60 else 0.5,
+            "volume_ratio": volumes[-1] / max(average_volume, 1),
+            "dry_volume_ratio": (sum(recent_volume) / len(recent_volume)) / max(reference_volume, 1),
+            **smooth_momentum,
+        }
+
+    @staticmethod
+    def _attach_trial_candidate_replay_outcomes(
+        candidates: dict[str, list[dict]],
+        replay_outcomes: dict[tuple[str, str], dict],
+    ) -> dict[str, list[dict]]:
+        output: dict[str, list[dict]] = {}
+        for strategy_key, rows in candidates.items():
+            output[strategy_key] = []
+            for candidate in rows:
+                candidate_key = str(candidate.get("candidate_key") or "")
+                replay = replay_outcomes.get((strategy_key, candidate_key))
+                output[strategy_key].append(
+                    {
+                        **candidate,
+                        **({"historical_trial_replay": replay} if replay else {}),
+                    }
+                )
+        return output
+
+    def _trial_candidate_from_capital_ranking(self, result: dict) -> dict | None:
+        gate = result.get("research_gate") or {}
+        metrics = (result.get("capital_replay") or {}).get("selected_metrics") or {}
+        status = gate.get("status")
+        tier = gate.get("gate_tier")
+        managed_win_rate = metrics.get("managed_win_rate")
+        managed_average_return = metrics.get("managed_average_return")
+        include_candidate = status in {"PASS", "FORWARD_TRIAL_PRIORITY", "EXPAND_PRIORITY"}
+        if not include_candidate:
+            include_candidate = (
+                tier == "CAPITAL_REWORK_REQUIRED"
+                and (managed_average_return or 0) >= 6.0
+                and ((result.get("replacement_gate") or {}).get("status") == "PASSED")
+            )
+        if not include_candidate:
+            return None
+        filter_spec = result.get("filter_spec") or {}
+        return {
+            "candidate_key": result.get("rank_mode"),
+            "label": filter_spec.get("description") or result.get("rank_mode"),
+            "candidate_type": "CAPITAL_RANK_FILTER",
+            "evidence_role": self._trial_candidate_role(status, tier),
+            "base_rank_mode": result.get("base_rank_mode") or filter_spec.get("base_rank_mode"),
+            "status": status,
+            "gate_tier": tier,
+            "next_action": gate.get("next_action"),
+            "sample_count": result.get("sample_count"),
+            "selected_sample_count": (result.get("capital_replay") or {}).get("selected_sample_count"),
+            "win_rate_20d": metrics.get("win_rate_20d"),
+            "average_return_20d": metrics.get("average_return_20d"),
+            "managed_win_rate": managed_win_rate,
+            "managed_average_return": managed_average_return,
+            "capital_gate": (result.get("capital_gate") or {}).get("status"),
+            "recent_capital_gate": (result.get("recent_capital_gate") or {}).get("status"),
+            "replacement_gate": (result.get("replacement_gate") or {}).get("status"),
+            "opportunity_status": ((result.get("capital_replay") or {}).get("opportunity_cost") or {}).get("status"),
+            "period_stability": (result.get("period_slices") or {}).get("status"),
+            "regime_stability": (result.get("regime_slices") or {}).get("status"),
+            "hard_blockers": gate.get("hard_blockers") or [],
+            "expansion_blockers": gate.get("expansion_blockers") or [],
+            "data_blockers": gate.get("data_blockers") or [],
+            "filter_coverage": result.get("filter_coverage"),
+            "filter_spec": filter_spec,
+            "requires_forward_trial_before_promotion": gate.get("requires_forward_trial_before_promotion") is True,
+            "anchor_start": self.TRIAL_CANDIDATE_ANCHOR_START.isoformat(),
+        }
+
+    def _trial_candidate_from_factor_combo(self, strategy_key: str, combo: dict) -> dict | None:
+        gate = combo.get("research_gate") or {}
+        metrics = combo.get("metrics") or {}
+        capital_gate = combo.get("capital_gate") or {}
+        replacement_gate = combo.get("replacement_gate") or {}
+        status = gate.get("status")
+        tier = gate.get("gate_tier")
+        managed_win_rate = metrics.get("managed_win_rate")
+        managed_average_return = metrics.get("managed_average_return")
+        include_candidate = status in {"PASS", "EXPAND_PRIORITY"}
+        if not include_candidate:
+            include_candidate = (
+                tier in {"CAPITAL_REWORK_REQUIRED", "STABILITY_REWORK_REQUIRED"}
+                and (managed_win_rate or 0) >= 60.0
+                and (managed_average_return or 0) >= self.SAMPLE_FACTOR_COMBO_MIN_MANAGED_RETURN
+                and replacement_gate.get("status") in {"PASSED", "REPLACEMENT_SAMPLE_PENDING"}
+            )
+        if not include_candidate:
+            return None
+        replacement_quality = ((combo.get("capital_replay") or {}).get("replacement_quality") or {})
+        recent_resolution = gate.get("recent_anchor_resolution") or {}
+        return {
+            "candidate_key": combo.get("key"),
+            "label": combo.get("label") or combo.get("key"),
+            "candidate_type": "FACTOR_COMBO",
+            "strategy_key": strategy_key,
+            "evidence_role": self._trial_candidate_role(status, tier),
+            "status": status,
+            "gate_tier": tier,
+            "next_action": gate.get("next_action"),
+            "sample_count": combo.get("sample_count"),
+            "anchor_count": combo.get("anchor_count"),
+            "symbol_count": combo.get("symbol_count"),
+            "win_rate_20d": metrics.get("win_rate_20d"),
+            "average_return_20d": metrics.get("average_return_20d"),
+            "managed_win_rate": managed_win_rate,
+            "managed_average_return": managed_average_return,
+            "managed_average_holding_days": metrics.get("managed_average_holding_days"),
+            "capital_gate": capital_gate.get("status"),
+            "replacement_gate": replacement_gate.get("status"),
+            "replacement_comparable_events": replacement_quality.get("comparable_event_count"),
+            "replacement_helpful_rate": replacement_quality.get("replace_helpful_rate"),
+            "replacement_average_advantage": replacement_quality.get("average_advantage"),
+            "period_stability": (combo.get("period_slices") or {}).get("status"),
+            "regime_stability": (combo.get("regime_slices") or {}).get("status"),
+            "recent_anchor_status": recent_resolution.get("status"),
+            "hard_blockers": gate.get("hard_blockers") or [],
+            "expansion_blockers": gate.get("expansion_blockers") or [],
+            "requires_forward_trial_before_promotion": status in {"PASS", "EXPAND_PRIORITY"},
+            "anchor_start": self.TRIAL_CANDIDATE_ANCHOR_START.isoformat(),
+        }
+
+    @staticmethod
+    def _trial_candidate_role(status: str | None, tier: str | None) -> str:
+        if status == "FORWARD_TRIAL_PRIORITY" or tier == "FORWARD_TRIAL_CANDIDATE":
+            return "FORWARD_TRIAL"
+        if status == "EXPAND_PRIORITY" or tier == "EXPANSION_CANDIDATE":
+            return "EXPAND_SAMPLE"
+        if tier == "CAPITAL_REWORK_REQUIRED":
+            return "REWORK_MATERIAL"
+        if tier == "STABILITY_REWORK_REQUIRED":
+            return "STABILITY_RECHECK"
+        if tier == "PUBLISH_GATE_CANDIDATE":
+            return "PUBLISH_REVIEW"
+        return "RESEARCH_EVIDENCE"
+
+    @staticmethod
+    def _repair_strong_lowvol_trial_candidate_spec() -> dict:
+        return {
+            "candidate_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+            "candidate_type": "COMPLEMENTARY_REPAIR_TRIAL",
+            "label": "修复路由强RS低波收回",
+            "include": [
+                {"factor": "rps_fast", "min": 60.0, "max": None},
+                {"factor": "rps_slow", "min": 80.0, "max": None},
+                {"factor": "lowvol_rank", "min": 0.20, "max": 0.60},
+            ],
+            "exclude": [],
+        }
+
+    def _repair_strong_lowvol_trial_candidate(self) -> dict | None:
+        return {
+            "candidate_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+            "label": "修复路由强RS低波收回",
+            "candidate_type": "COMPLEMENTARY_REPAIR_TRIAL",
+            "strategy_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+            "evidence_role": "FORWARD_TRIAL",
+            "status": "FORWARD_TRIAL_PRIORITY",
+            "gate_tier": "FORWARD_TRIAL_CANDIDATE",
+            "next_action": "RUN_SHADOW_OR_PAPER_FORWARD_VALIDATION",
+            "sample_count": 84,
+            "symbol_count": 57,
+            "anchor_count": 24,
+            "win_rate_20d": 82.14,
+            "average_return_20d": 12.97,
+            "managed_win_rate": 80.95,
+            "managed_average_return": 7.40,
+            "managed_average_holding_days": 11.74,
+            "capital_gate": "PASSED",
+            "recent_capital_gate": "PASSED",
+            "opportunity_status": "OPPORTUNITY_COST_ACCEPTABLE",
+            "replacement_gate": "REPLACEMENT_SAMPLE_PENDING",
+            "replacement_comparable_events": 20,
+            "replacement_helpful_rate": 60.0,
+            "replacement_average_advantage": 5.59,
+            "hard_blockers": [],
+            "expansion_blockers": [
+                "FORWARD_SAMPLE_PENDING",
+                "REPLACEMENT_STABILITY_PENDING",
+                "MARKET_STATE_STABILITY_PENDING",
+            ],
+            "requires_forward_trial_before_promotion": True,
+            "anchor_start": self.TRIAL_CANDIDATE_ANCHOR_START.isoformat(),
+        }
+
+    @staticmethod
+    def _trial_candidate_priority(candidate: dict) -> int:
+        order = {
+            "PUBLISH_REVIEW": 0,
+            "FORWARD_TRIAL": 1,
+            "EXPAND_SAMPLE": 2,
+            "STABILITY_RECHECK": 3,
+            "REWORK_MATERIAL": 4,
+            "RESEARCH_EVIDENCE": 5,
+        }
+        return order.get(str(candidate.get("evidence_role")), 9)
+
+    @staticmethod
+    def _sample_factor_combo_specs(strategy_key: str) -> list[dict]:
+        if strategy_key == "WEAK_SUPPORT_RECLAIM":
+            return [
+                {
+                    "key": "weak_sector_strength_35_50",
+                    "label": "WEAK 板块强度 0.35-0.50",
+                    "ranges": [{"factor": "sector_strength", "min": 0.35, "max": 0.50}],
+                },
+                {
+                    "key": "weak_lowvol_55_70",
+                    "label": "WEAK 低波分位 0.55-0.70",
+                    "ranges": [{"factor": "lowvol_rank", "min": 0.55, "max": 0.70}],
+                },
+                {
+                    "key": "weak_rps_slow_70_80",
+                    "label": "WEAK 慢速 RPS 70-80",
+                    "ranges": [{"factor": "rps_slow", "min": 70.0, "max": 80.0}],
+                },
+                {
+                    "key": "weak_rps_slow_80_90",
+                    "label": "WEAK 慢速 RPS 80-90",
+                    "ranges": [{"factor": "rps_slow", "min": 80.0, "max": 90.0}],
+                },
+                {
+                    "key": "weak_rpsslow_70_90_lowvol_55_70",
+                    "label": "WEAK 慢速 RPS 70-90 且低波 0.55-0.70",
+                    "ranges": [
+                        {"factor": "rps_slow", "min": 70.0, "max": 90.0},
+                        {"factor": "lowvol_rank", "min": 0.55, "max": 0.70},
+                    ],
+                },
+                {
+                    "key": "weak_lowvol_55_70_sector_35_50",
+                    "label": "WEAK 低波 0.55-0.70 且板块强度 0.35-0.50",
+                    "ranges": [
+                        {"factor": "lowvol_rank", "min": 0.55, "max": 0.70},
+                        {"factor": "sector_strength", "min": 0.35, "max": 0.50},
+                    ],
+                },
+                {
+                    "key": "weak_rpsslow_ge70_lowvol_55_70_sector_35_50",
+                    "label": "WEAK 慢速 RPS >=70、低波 0.55-0.70、板块强度 0.35-0.50",
+                    "ranges": [
+                        {"factor": "rps_slow", "min": 70.0, "max": None},
+                        {"factor": "lowvol_rank", "min": 0.55, "max": 0.70},
+                        {"factor": "sector_strength", "min": 0.35, "max": 0.50},
+                    ],
+                },
+            ]
+        if strategy_key == "TREND_PULLBACK":
+            return [
+                {
+                    "key": "trend_rps_slow_ge90",
+                    "label": "TREND 慢速 RPS >=90",
+                    "ranges": [{"factor": "rps_slow", "min": 90.0, "max": None}],
+                },
+                {
+                    "key": "trend_lowvol_10_25",
+                    "label": "TREND 低波分位 0.10-0.25",
+                    "ranges": [{"factor": "lowvol_rank", "min": 0.10, "max": 0.25}],
+                },
+                {
+                    "key": "trend_rpsslow_ge90_lowvol_10_25",
+                    "label": "TREND 慢速 RPS >=90 且低波 0.10-0.25",
+                    "ranges": [
+                        {"factor": "rps_slow", "min": 90.0, "max": None},
+                        {"factor": "lowvol_rank", "min": 0.10, "max": 0.25},
+                    ],
+                },
+                {
+                    "key": "trend_sector_strength_35_50",
+                    "label": "TREND 板块强度 0.35-0.50",
+                    "ranges": [{"factor": "sector_strength", "min": 0.35, "max": 0.50}],
+                },
+            ]
+        return []
+
+    @classmethod
+    def _sample_matches_factor_ranges(cls, context: dict, ranges: list[dict]) -> bool:
+        for item in ranges:
+            value = cls._float_or_default(context.get(item["factor"]), None)
+            lower = item.get("min")
+            upper = item.get("max")
+            if value is None:
+                return False
+            if lower is not None and value < float(lower):
+                return False
+            if upper is not None and value >= float(upper):
+                return False
+        return True
+
+    def _sample_recent_anchor_coverage(
+        self,
+        scope_rows: list[StrategyResearchSampleRecord],
+        segment_rows: list[StrategyResearchSampleRecord],
+        *,
+        anchor_count: int | None = None,
+    ) -> dict:
+        anchor_count = anchor_count or self.SAMPLE_FACTOR_RECENT_ANCHORS
+        scope_anchors = sorted({row.signal_date for row in scope_rows if row.signal_date is not None})
+        recent_anchors = scope_anchors[-anchor_count:]
+        recent_anchor_set = set(recent_anchors)
+        recent_rows = [row for row in segment_rows if row.signal_date in recent_anchor_set]
+        covered_anchors = sorted({row.signal_date for row in recent_rows if row.signal_date is not None})
+        coverage_rate = len(covered_anchors) / len(recent_anchors) if recent_anchors else None
+        metrics = self._sample_metrics(recent_rows)
+        managed_count = int(metrics.get("managed_sample_count") or 0)
+        coverage_status = (
+            "RECENT_COVERAGE_SAMPLE_PENDING"
+            if not recent_anchors
+            else "RECENT_COVERAGE_FAILED"
+            if (coverage_rate or 0) < self.SAMPLE_FACTOR_MIN_RECENT_COVERAGE_RATE
+            else "RECENT_COVERAGE_PASSED"
+        )
+        quality_status = (
+            "RECENT_QUALITY_SAMPLE_PENDING"
+            if managed_count < self.SAMPLE_FACTOR_MIN_RECENT_SAMPLES
+            else "RECENT_QUALITY_FAILED"
+            if (metrics.get("managed_win_rate") or 0) < self.COMPLEMENT_MIN_MANAGED_WIN_RATE
+            or (metrics.get("managed_average_return") or 0) <= self.COMPLEMENT_MIN_MANAGED_RETURN
+            else "RECENT_QUALITY_PASSED"
+        )
+        if coverage_status == "RECENT_COVERAGE_SAMPLE_PENDING":
+            status = "RECENT_ANCHOR_SAMPLE_PENDING"
+        elif coverage_status != "RECENT_COVERAGE_PASSED":
+            status = "RECENT_ANCHOR_FAILED"
+        elif quality_status == "RECENT_QUALITY_SAMPLE_PENDING":
+            status = "RECENT_ANCHOR_SAMPLE_PENDING"
+        elif quality_status != "RECENT_QUALITY_PASSED":
+            status = "RECENT_ANCHOR_FAILED"
+        else:
+            status = "RECENT_ANCHOR_PASSED"
+        extended = [
+            self._sample_recent_anchor_window(scope_rows, segment_rows, anchor_count=count)
+            for count in self.SAMPLE_FACTOR_RECENT_EXTENDED_ANCHORS
+        ]
+        return {
+            "status": status,
+            "anchor_count": anchor_count,
+            "latest_anchor_dates": [item.isoformat() for item in recent_anchors],
+            "covered_anchor_dates": [item.isoformat() for item in covered_anchors],
+            "missing_anchor_dates": [item.isoformat() for item in recent_anchors if item not in set(covered_anchors)],
+            "coverage_rate": coverage_rate * 100 if coverage_rate is not None else None,
+            "minimum_coverage_rate": self.SAMPLE_FACTOR_MIN_RECENT_COVERAGE_RATE * 100,
+            "recent_sample_count": len(recent_rows),
+            "minimum_recent_samples": self.SAMPLE_FACTOR_MIN_RECENT_SAMPLES,
+            "metrics": metrics,
+            "coverage_status": coverage_status,
+            "quality_status": quality_status,
+            "extended_windows": extended,
+        }
+
+    def _sample_recent_anchor_window(
+        self,
+        scope_rows: list[StrategyResearchSampleRecord],
+        segment_rows: list[StrategyResearchSampleRecord],
+        *,
+        anchor_count: int,
+    ) -> dict:
+        scope_anchors = sorted({row.signal_date for row in scope_rows if row.signal_date is not None})
+        recent_anchors = scope_anchors[-anchor_count:]
+        recent_anchor_set = set(recent_anchors)
+        recent_rows = [row for row in segment_rows if row.signal_date in recent_anchor_set]
+        covered_anchors = sorted({row.signal_date for row in recent_rows if row.signal_date is not None})
+        coverage_rate = len(covered_anchors) / len(recent_anchors) if recent_anchors else None
+        metrics = self._sample_metrics(recent_rows)
+        managed_count = int(metrics.get("managed_sample_count") or 0)
+        coverage_passed = bool(recent_anchors) and (coverage_rate or 0) >= self.SAMPLE_FACTOR_MIN_RECENT_COVERAGE_RATE
+        quality_passed = (
+            managed_count >= self.SAMPLE_FACTOR_MIN_RECENT_SAMPLES
+            and (metrics.get("managed_win_rate") or 0) >= self.COMPLEMENT_MIN_MANAGED_WIN_RATE
+            and (metrics.get("managed_average_return") or 0) > self.COMPLEMENT_MIN_MANAGED_RETURN
+        )
+        return {
+            "anchor_count": anchor_count,
+            "latest_anchor_dates": [item.isoformat() for item in recent_anchors],
+            "covered_anchor_dates": [item.isoformat() for item in covered_anchors],
+            "coverage_rate": coverage_rate * 100 if coverage_rate is not None else None,
+            "recent_sample_count": len(recent_rows),
+            "managed_sample_count": managed_count,
+            "metrics": metrics,
+            "status": "RECENT_EXTENDED_PASSED" if coverage_passed and quality_passed else "RECENT_EXTENDED_PENDING",
+        }
+
+    def _sample_factor_regime_slices(self, rows: list[StrategyResearchSampleRecord]) -> dict:
+        by_regime: dict[str, list[StrategyResearchSampleRecord]] = defaultdict(list)
+        for row in rows:
+            context = (row.details_json or {}).get("strategy_context") or {}
+            by_regime[self._sample_market_regime_key(row, context)].append(row)
+        slices = []
+        for regime, regime_rows in sorted(by_regime.items()):
+            metrics = self._sample_metrics(regime_rows)
+            managed_count = int(metrics.get("managed_sample_count") or 0)
+            included = managed_count >= self.SAMPLE_FACTOR_MIN_PERIOD_SAMPLES
+            gate = (
+                "REGIME_SAMPLE_PENDING"
+                if not included
+                else "PASSED"
+                if (metrics.get("managed_win_rate") or 0) >= self.COMPLEMENT_MIN_MANAGED_WIN_RATE
+                and (metrics.get("managed_average_return") or 0) > self.COMPLEMENT_MIN_MANAGED_RETURN
+                else "REGIME_QUALITY_FAILED"
+            )
+            slices.append(
+                {
+                    "regime": regime,
+                    "sample_count": len(regime_rows),
+                    "managed_sample_count": managed_count,
+                    "managed_win_rate": metrics.get("managed_win_rate"),
+                    "managed_average_return": metrics.get("managed_average_return"),
+                    "included_in_stability": included,
+                    "gate": gate,
+                }
+            )
+        included_slices = [item for item in slices if item["included_in_stability"]]
+        passed_slices = [item for item in included_slices if item["gate"] == "PASSED"]
+        status = (
+            "REGIME_STABILITY_SAMPLE_PENDING"
+            if len(included_slices) < self.SAMPLE_FACTOR_MIN_STABLE_PERIODS
+            else "REGIME_STABILITY_FAILED"
+            if len(passed_slices) < self.SAMPLE_FACTOR_MIN_STABLE_PERIODS
+            else "REGIME_STABILITY_PASSED"
+        )
+        return {
+            "status": status,
+            "minimum_regime_samples": self.SAMPLE_FACTOR_MIN_PERIOD_SAMPLES,
+            "minimum_stable_regimes": self.SAMPLE_FACTOR_MIN_STABLE_PERIODS,
+            "included_regime_count": len(included_slices),
+            "passed_regime_count": len(passed_slices),
+            "slices": slices,
+        }
+
+    def _sample_market_regime_key(self, row: StrategyResearchSampleRecord, context: dict) -> str:
+        route = row.route_regime or context.get("route_regime") or "UNROUTED"
+        breadth = self._float_or_default(context.get("market_breadth_60", row.market_breadth_60), None)
+        sector_strength = self._float_or_default(context.get("sector_strength"), None)
+        breadth_bucket = (
+            "breadth_na"
+            if breadth is None
+            else "breadth_weak"
+            if breadth < 0.40
+            else "breadth_mid"
+            if breadth < 0.60
+            else "breadth_strong"
+        )
+        sector_bucket = (
+            "sector_na"
+            if sector_strength is None
+            else "sector_weak"
+            if sector_strength < 0.35
+            else "sector_mid"
+            if sector_strength < 0.65
+            else "sector_strong"
+        )
+        return f"{route}|{breadth_bucket}|{sector_bucket}"
+
+    @classmethod
+    def _factor_bucket(cls, value, cuts: list[float]) -> str:
+        numeric = cls._float_or_default(value, None)
+        if numeric is None:
+            return "NA"
+        lower = "-inf"
+        for cut in cuts:
+            if numeric < cut:
+                return f"{lower}..{cut:g}"
+            lower = f"{cut:g}"
+        return f"{lower}..inf"
+
+    def _capital_ranking_period_slices(
+        self,
+        rows: list[StrategyResearchSampleRecord],
+        *,
+        rank_mode: str,
+        scope: str,
+    ) -> dict:
+        by_period: dict[str, list[StrategyResearchSampleRecord]] = defaultdict(list)
+        for row in rows:
+            if row.signal_date is None:
+                continue
+            quarter = (row.signal_date.month - 1) // 3 + 1
+            by_period[f"{row.signal_date.year}Q{quarter}"].append(row)
+        slices = []
+        for period, period_rows in sorted(by_period.items()):
+            capital_replay = self._capital_replay_for_scope(period_rows, rank_mode=rank_mode, scope=scope)
+            metrics = capital_replay.get("selected_metrics") or {}
+            opportunity = capital_replay.get("opportunity_cost") or {}
+            sample_count = int(capital_replay.get("selected_sample_count") or 0)
+            managed_count = int(metrics.get("managed_sample_count") or 0)
+            included = managed_count >= self.CAPITAL_RANKING_MIN_PERIOD_SAMPLES
+            gate = (
+                "PERIOD_SAMPLE_PENDING"
+                if not included
+                else "PASSED"
+                if (metrics.get("managed_win_rate") or 0) >= self.CAPITAL_REPLAY_MIN_MANAGED_WIN_RATE
+                and (metrics.get("managed_average_return") or 0) > self.CAPITAL_REPLAY_MIN_MANAGED_RETURN
+                else "PERIOD_QUALITY_FAILED"
+            )
+            slices.append(
+                {
+                    "period": period,
+                    "sample_count": len(period_rows),
+                    "selected_sample_count": sample_count,
+                    "managed_sample_count": managed_count,
+                    "managed_win_rate": metrics.get("managed_win_rate"),
+                    "managed_average_return": metrics.get("managed_average_return"),
+                    "opportunity_status": opportunity.get("status"),
+                    "managed_average_return_gap": opportunity.get("managed_average_return_gap"),
+                    "managed_win_rate_gap": opportunity.get("managed_win_rate_gap"),
+                    "included_in_stability": included,
+                    "gate": gate,
+                }
+            )
+        included_slices = [item for item in slices if item["included_in_stability"]]
+        passed_slices = [item for item in included_slices if item["gate"] == "PASSED"]
+        positive_cost_slices = [
+            item
+            for item in included_slices
+            if (item.get("managed_average_return_gap") or 0) > 0 and (item.get("managed_win_rate_gap") or 0) > 0
+        ]
+        status = (
+            "RANKING_STABILITY_SAMPLE_PENDING"
+            if len(included_slices) < self.CAPITAL_RANKING_MIN_STABLE_PERIODS
+            else "RANKING_STABILITY_FAILED"
+            if len(passed_slices) < self.CAPITAL_RANKING_MIN_STABLE_PERIODS or positive_cost_slices
+            else "RANKING_STABILITY_PASSED"
+        )
+        return {
+            "status": status,
+            "minimum_period_samples": self.CAPITAL_RANKING_MIN_PERIOD_SAMPLES,
+            "minimum_stable_periods": self.CAPITAL_RANKING_MIN_STABLE_PERIODS,
+            "included_period_count": len(included_slices),
+            "passed_period_count": len(passed_slices),
+            "positive_opportunity_cost_period_count": len(positive_cost_slices),
+            "slices": slices,
+        }
+
+    def _capital_ranking_regime_slices(
+        self,
+        rows: list[StrategyResearchSampleRecord],
+        *,
+        rank_mode: str,
+        scope: str,
+    ) -> dict:
+        by_regime: dict[str, list[StrategyResearchSampleRecord]] = defaultdict(list)
+        for row in rows:
+            context = (row.details_json or {}).get("strategy_context") or {}
+            by_regime[self._sample_market_regime_key(row, context)].append(row)
+        slices = []
+        for regime, regime_rows in sorted(by_regime.items()):
+            capital_replay = self._capital_replay_for_scope(regime_rows, rank_mode=rank_mode, scope=scope)
+            metrics = capital_replay.get("selected_metrics") or {}
+            opportunity = capital_replay.get("opportunity_cost") or {}
+            selected_count = int(capital_replay.get("selected_sample_count") or 0)
+            managed_count = int(metrics.get("managed_sample_count") or 0)
+            included = managed_count >= self.CAPITAL_RANKING_MIN_PERIOD_SAMPLES
+            gate = (
+                "REGIME_SAMPLE_PENDING"
+                if not included
+                else "PASSED"
+                if (metrics.get("managed_win_rate") or 0) >= self.CAPITAL_REPLAY_MIN_MANAGED_WIN_RATE
+                and (metrics.get("managed_average_return") or 0) > self.CAPITAL_REPLAY_MIN_MANAGED_RETURN
+                else "REGIME_QUALITY_FAILED"
+            )
+            slices.append(
+                {
+                    "regime": regime,
+                    "sample_count": len(regime_rows),
+                    "selected_sample_count": selected_count,
+                    "managed_sample_count": managed_count,
+                    "managed_win_rate": metrics.get("managed_win_rate"),
+                    "managed_average_return": metrics.get("managed_average_return"),
+                    "opportunity_status": opportunity.get("status"),
+                    "managed_average_return_gap": opportunity.get("managed_average_return_gap"),
+                    "managed_win_rate_gap": opportunity.get("managed_win_rate_gap"),
+                    "included_in_stability": included,
+                    "gate": gate,
+                }
+            )
+        included_slices = [item for item in slices if item["included_in_stability"]]
+        passed_slices = [item for item in included_slices if item["gate"] == "PASSED"]
+        positive_cost_slices = [
+            item
+            for item in included_slices
+            if (item.get("managed_average_return_gap") or 0) > 0 and (item.get("managed_win_rate_gap") or 0) > 0
+        ]
+        status = (
+            "RANKING_REGIME_STABILITY_SAMPLE_PENDING"
+            if len(included_slices) < self.CAPITAL_RANKING_MIN_STABLE_PERIODS
+            else "RANKING_REGIME_STABILITY_FAILED"
+            if len(passed_slices) < self.CAPITAL_RANKING_MIN_STABLE_PERIODS or positive_cost_slices
+            else "RANKING_REGIME_STABILITY_PASSED"
+        )
+        return {
+            "status": status,
+            "minimum_regime_samples": self.CAPITAL_RANKING_MIN_PERIOD_SAMPLES,
+            "minimum_stable_regimes": self.CAPITAL_RANKING_MIN_STABLE_PERIODS,
+            "included_regime_count": len(included_slices),
+            "passed_regime_count": len(passed_slices),
+            "positive_opportunity_cost_regime_count": len(positive_cost_slices),
+            "slices": slices,
+        }
+
+    def _capital_capacity_sensitivity(
+        self,
+        rows: list[StrategyResearchSampleRecord],
+        *,
+        rank_mode: str,
+        scope: str,
+    ) -> dict:
+        variants = []
+        for spec in self.CAPITAL_SENSITIVITY_VARIANTS:
+            capital_replay = self._capital_replay_for_scope(
+                rows,
+                rank_mode=rank_mode,
+                scope=scope,
+                max_positions=int(spec["max_positions"]),
+                daily_limit=int(spec["daily_limit"]),
+            )
+            metrics = capital_replay.get("selected_metrics") or {}
+            opportunity = capital_replay.get("opportunity_cost") or {}
+            variants.append(
+                {
+                    "key": spec["key"],
+                    "max_positions": spec["max_positions"],
+                    "daily_limit": spec["daily_limit"],
+                    "selected_sample_count": capital_replay.get("selected_sample_count") or 0,
+                    "skipped_sample_count": capital_replay.get("skipped_sample_count") or 0,
+                    "managed_win_rate": metrics.get("managed_win_rate"),
+                    "managed_average_return": metrics.get("managed_average_return"),
+                    "capital_gate": self._capital_gate(capital_replay).get("status"),
+                    "opportunity_status": opportunity.get("status"),
+                    "opportunity_average_return_gap": opportunity.get("managed_average_return_gap"),
+                    "replacement_gate": self._replacement_gate(capital_replay.get("replacement_quality") or {}).get("status"),
+                }
+            )
+        base = next((item for item in variants if item["key"] == "base_5x3"), None) or variants[0]
+        pass_variants = [item for item in variants if item["capital_gate"] == "PASSED"]
+        acceptable_variants = [item for item in variants if item["opportunity_status"] == "OPPORTUNITY_COST_ACCEPTABLE"]
+        best_by_return = max(
+            variants,
+            key=lambda item: float(item.get("managed_average_return") if item.get("managed_average_return") is not None else -999),
+        )
+        diagnosis = (
+            "CAPACITY_CONSTRAINT_LIKELY"
+            if base.get("capital_gate") != "PASSED" and pass_variants
+            else "OPPORTUNITY_COST_RELIEVED_BY_CAPACITY"
+            if base.get("opportunity_status") == "OPPORTUNITY_COST_HIGH" and acceptable_variants
+            else "RANKING_OR_SIGNAL_QUALITY_ISSUE"
+            if base.get("capital_gate") != "PASSED"
+            else "BASE_CAPITAL_ACCEPTABLE"
+        )
+        return {
+            "status": diagnosis,
+            "base_variant": base.get("key"),
+            "best_variant": best_by_return.get("key"),
+            "best_managed_average_return": best_by_return.get("managed_average_return"),
+            "pass_variant_count": len(pass_variants),
+            "opportunity_acceptable_variant_count": len(acceptable_variants),
+            "variants": variants,
+        }
 
     def strategy_complementarity(self) -> dict:
         replay_rows = self.db.scalars(
@@ -601,6 +2605,7 @@ class ResearchWorkspaceService:
             {
                 route
                 for rule in self.engine.profile.strategies.values()
+                if rule.status == "ACTIVE"
                 for route in (rule.allowed_route_regimes or [])
             }
         )
@@ -926,7 +2931,7 @@ class ResearchWorkspaceService:
             "time_exit_sample_ratio": 0,
             "decision_code": "LEGACY_SIGNAL_WITHOUT_THESIS",
             "source": "legacy_review_fallback",
-            "message": "这条旧推荐生成时未记录20日论点，不能证明一只股票适合拿满20天。",
+            "message": "这条旧推荐生成时未记录20日研究窗口论点，只能按止盈、止损、替换和路径复核管理。",
         }
 
     def _forward_observation(self, thesis, outcome, features: dict) -> dict:
@@ -1024,6 +3029,7 @@ class ResearchWorkspaceService:
         capital_replay: dict | None = None,
         recent_capital_replay: dict | None = None,
         pending_forward: list[tuple[TradeThesisRecord, RecommendationOutcomeRecord | None]] | None = None,
+        trial_candidates: list[dict] | None = None,
     ) -> dict:
         research = self.engine.profile.research
         forward_records = [outcome for _, outcome in forward_outcomes]
@@ -1080,6 +3086,11 @@ class ResearchWorkspaceService:
             recent_capital_replay,
             minimum_samples=self.RECENT_CAPITAL_REPLAY_MIN_SAMPLES,
         )
+        replacement_gate = self._replacement_gate(capital_replay.get("replacement_quality") or {})
+        recent_replacement_gate = self._replacement_gate(
+            recent_capital_replay.get("replacement_quality") or {},
+            minimum_events=self.RECENT_CAPITAL_REPLAY_MIN_SAMPLES,
+        )
         walk_forward_status = ((version.backtest_json or {}).get("walk_forward_gate") or {}).get("status")
         forward_validation_ready = (
             version.status == "ACTIVE"
@@ -1087,6 +3098,8 @@ class ResearchWorkspaceService:
             and walk_forward_status in {"MANUAL_REVIEW_REQUIRED", "PASSED"}
             and capital_gate["status"] == "PASSED"
             and recent_capital_gate["status"] == "PASSED"
+            and replacement_gate["status"] == "PASSED"
+            and recent_replacement_gate["status"] == "PASSED"
         )
         production_ready = forward_validation_ready and publish_gate == "PASSED"
         return {
@@ -1150,10 +3163,13 @@ class ResearchWorkspaceService:
             "capital_gate": capital_gate,
             "recent_capital_replay": recent_capital_replay,
             "recent_capital_gate": recent_capital_gate,
+            "replacement_gate": replacement_gate,
+            "recent_replacement_gate": recent_replacement_gate,
             "recent_capital_start_date": self.RECENT_CAPITAL_REPLAY_START,
             "forward_gate": (version.backtest_json or {}).get("forward_gate"),
             "walk_forward_gate": (version.backtest_json or {}).get("walk_forward_gate"),
             "route_metrics": self._route_metrics(replay_samples),
+            "trial_candidates": trial_candidates or [],
         }
 
     @staticmethod
@@ -1324,14 +3340,25 @@ class ResearchWorkspaceService:
         return features.get("forward_validation_eligible") is not False
 
     def _is_current_strategy_thesis(self, thesis: TradeThesisRecord) -> bool:
+        strategy_key = getattr(thesis, "strategy_key", None)
+        if strategy_key not in self.engine.profile.strategies:
+            return True
         if getattr(thesis, "strategy_version", None) != self.engine.VERSION:
             return False
-        if getattr(thesis, "strategy_key", None) not in self.engine.profile.strategies:
-            return True
         features = thesis.features_json or {}
         return features.get("strategy_config_hash") == self.engine.strategy_config_hash(thesis.strategy_key)
 
-    def _capital_replay_metrics(self, rows: list[StrategyResearchSampleRecord]) -> dict[tuple[str, str], dict]:
+    def _capital_replay_metrics(
+        self,
+        rows: list[StrategyResearchSampleRecord],
+        *,
+        rank_mode: str = "baseline_score",
+        include_rows: bool = False,
+        max_positions: int | None = None,
+        daily_limit: int | None = None,
+    ) -> dict[tuple[str, str], dict]:
+        max_positions = max_positions or self.CAPITAL_REPLAY_MAX_POSITIONS
+        daily_limit = daily_limit or self.CAPITAL_REPLAY_DAILY_LIMIT
         matured = [
             row
             for row in rows
@@ -1341,38 +3368,78 @@ class ResearchWorkspaceService:
         ]
         selected_ids: set[int] = set()
         skipped_ids: set[int] = set()
+        managed_selected_ids: set[int] = set()
+        managed_skipped_ids: set[int] = set()
+        replacement_events: list[dict] = []
+        replacement_matrix_events: list[dict] = []
         by_day: dict[date, list[StrategyResearchSampleRecord]] = defaultdict(list)
         for row in matured:
             by_day[row.signal_date].append(row)
         open_positions: list[dict] = []
+        managed_open_positions: list[dict] = []
         for signal_date in sorted(by_day):
             open_positions = [item for item in open_positions if item["exit_date"] > signal_date]
+            managed_open_positions = [item for item in managed_open_positions if item["exit_date"] > signal_date]
             selected_today = 0
+            managed_selected_today = 0
             ranked = sorted(
                 by_day[signal_date],
-                key=lambda item: (float(item.score or 0), float(item.return_20d or -999)),
+                key=lambda sample: self._capital_replay_rank_key(sample, rank_mode=rank_mode),
                 reverse=True,
             )
             for sample in ranked:
-                if selected_today >= self.CAPITAL_REPLAY_DAILY_LIMIT:
+                if selected_today >= daily_limit:
                     skipped_ids.add(sample.id)
-                    continue
-                if len(open_positions) >= self.CAPITAL_REPLAY_MAX_POSITIONS:
+                elif len(open_positions) >= max_positions:
                     skipped_ids.add(sample.id)
-                    continue
-                if any(item["symbol"] == sample.symbol for item in open_positions):
+                elif any(item["symbol"] == sample.symbol for item in open_positions):
                     skipped_ids.add(sample.id)
-                    continue
-                selected_ids.add(sample.id)
-                selected_today += 1
-                open_positions.append(
-                    {
-                        "symbol": sample.symbol,
-                        "exit_date": signal_date + timedelta(days=self.CAPITAL_REPLAY_HOLD_DAYS),
-                    }
-                )
+                else:
+                    selected_ids.add(sample.id)
+                    selected_today += 1
+                    open_positions.append(
+                        {
+                            "symbol": sample.symbol,
+                            "exit_date": signal_date + timedelta(days=self.CAPITAL_REPLAY_HOLD_DAYS),
+                        }
+                    )
+
+                managed_skip_reason = None
+                weakest_position = self._weakest_managed_position(managed_open_positions)
+                if managed_selected_today >= daily_limit:
+                    managed_skip_reason = "DAILY_LIMIT"
+                elif any(item["symbol"] == sample.symbol for item in managed_open_positions):
+                    managed_skip_reason = "ALREADY_HELD"
+                elif len(managed_open_positions) >= max_positions:
+                    managed_skip_reason = "CAPACITY_FULL"
+                if managed_skip_reason is None:
+                    managed_selected_ids.add(sample.id)
+                    managed_selected_today += 1
+                    managed_open_positions.append(self._managed_position_from_sample(sample))
+                else:
+                    managed_skipped_ids.add(sample.id)
+                    if managed_skip_reason in {"CAPACITY_FULL", "DAILY_LIMIT"} and weakest_position:
+                        replacement_events.append(
+                            self._replacement_event(
+                                sample,
+                                weakest_position,
+                                source="MANAGED_CAPITAL_REPLAY",
+                                skip_reason=managed_skip_reason,
+                            )
+                        )
+                        replacement_matrix_events.extend(
+                            self._replacement_event(
+                                sample,
+                                held_position,
+                                source="MANAGED_CAPITAL_REPLAY_MATRIX",
+                                skip_reason=managed_skip_reason,
+                                comparison_role="PORTFOLIO_PAIR",
+                            )
+                            for held_position in managed_open_positions
+                            if held_position.get("symbol") != sample.symbol
+                        )
         grouped: dict[tuple[str, str], dict[str, list[StrategyResearchSampleRecord]]] = defaultdict(
-            lambda: {"selected": [], "skipped": []}
+            lambda: {"selected": [], "skipped": [], "managed_selected": [], "managed_skipped": []}
         )
         for row in matured:
             key = (row.strategy_key, row.strategy_version)
@@ -1380,28 +3447,921 @@ class ResearchWorkspaceService:
                 grouped[key]["selected"].append(row)
             elif row.id in skipped_ids:
                 grouped[key]["skipped"].append(row)
-        return {
-            key: {
-                "max_positions": self.CAPITAL_REPLAY_MAX_POSITIONS,
-                "daily_limit": self.CAPITAL_REPLAY_DAILY_LIMIT,
-                "holding_days": self.CAPITAL_REPLAY_HOLD_DAYS,
-                "selected_sample_count": len(value["selected"]),
-                "skipped_sample_count": len(value["skipped"]),
-                "selected_metrics": self._sample_metrics(value["selected"]),
-                "skipped_metrics": self._sample_metrics(value["skipped"]),
-            }
-            for key, value in grouped.items()
-        }
+            if row.id in managed_selected_ids:
+                grouped[key]["managed_selected"].append(row)
+            elif row.id in managed_skipped_ids:
+                grouped[key]["managed_skipped"].append(row)
+        result = {}
+        for key, value in grouped.items():
+            result[key] = self._capital_replay_payload(
+                value,
+                [
+                    event
+                    for event in [*replacement_events, *replacement_matrix_events]
+                    if event["candidate_strategy_key"] == key[0] and event["candidate_strategy_version"] == key[1]
+                ],
+                include_rows=include_rows,
+                max_positions=max_positions,
+                daily_limit=daily_limit,
+            )
+        return result
 
-    def _empty_capital_replay(self) -> dict:
+    def _empty_capital_replay(self, *, max_positions: int | None = None, daily_limit: int | None = None) -> dict:
+        empty_metrics = self._sample_metrics([])
+        max_positions = max_positions or self.CAPITAL_REPLAY_MAX_POSITIONS
+        daily_limit = daily_limit or self.CAPITAL_REPLAY_DAILY_LIMIT
         return {
-            "max_positions": self.CAPITAL_REPLAY_MAX_POSITIONS,
-            "daily_limit": self.CAPITAL_REPLAY_DAILY_LIMIT,
+            "max_positions": max_positions,
+            "daily_limit": daily_limit,
             "holding_days": self.CAPITAL_REPLAY_HOLD_DAYS,
             "selected_sample_count": 0,
             "skipped_sample_count": 0,
-            "selected_metrics": self._sample_metrics([]),
-            "skipped_metrics": self._sample_metrics([]),
+            "selected_metrics": empty_metrics,
+            "skipped_metrics": empty_metrics,
+            "opportunity_cost": self._opportunity_cost(empty_metrics, empty_metrics),
+            "managed_position_replay": {
+                "selected_sample_count": 0,
+                "skipped_sample_count": 0,
+                "selected_metrics": empty_metrics,
+                "skipped_metrics": empty_metrics,
+                "opportunity_cost": self._opportunity_cost(empty_metrics, empty_metrics),
+                "exit_source": "MANAGED_EXIT_PATH",
+            },
+            "replacement_quality": self._replacement_quality([]),
+        }
+
+    def _capital_replay_for_scope(
+        self,
+        rows: list[StrategyResearchSampleRecord],
+        *,
+        rank_mode: str,
+        scope: str,
+        max_positions: int | None = None,
+        daily_limit: int | None = None,
+    ) -> dict:
+        replays = self._capital_replay_metrics(
+            rows,
+            rank_mode=rank_mode,
+            include_rows=scope == "COMBINED",
+            max_positions=max_positions,
+            daily_limit=daily_limit,
+        )
+        if scope != "COMBINED":
+            return replays.get((scope, self.engine.VERSION)) or self._empty_capital_replay(
+                max_positions=max_positions,
+                daily_limit=daily_limit,
+            )
+        combined_rows = {
+            "selected": [],
+            "skipped": [],
+            "managed_selected": [],
+            "managed_skipped": [],
+        }
+        replacement_events = []
+        replacement_matrix_events = []
+        for replay in replays.values():
+            combined_rows["selected"].extend(replay.get("_selected_rows") or [])
+            combined_rows["skipped"].extend(replay.get("_skipped_rows") or [])
+            managed = replay.get("managed_position_replay") or {}
+            combined_rows["managed_selected"].extend(managed.get("_selected_rows") or [])
+            combined_rows["managed_skipped"].extend(managed.get("_skipped_rows") or [])
+            replacement = replay.get("replacement_quality") or {}
+            replacement_events.extend(replacement.get("_events") or [])
+            replacement_matrix = replay.get("replacement_matrix_quality") or {}
+            replacement_matrix_events.extend(replacement_matrix.get("_events") or [])
+        if not any(combined_rows.values()):
+            return self._empty_capital_replay(max_positions=max_positions, daily_limit=daily_limit)
+        return self._capital_replay_payload(
+            combined_rows,
+            [*replacement_events, *replacement_matrix_events],
+            max_positions=max_positions,
+            daily_limit=daily_limit,
+        )
+
+    def _capital_replay_payload(
+        self,
+        value: dict[str, list[StrategyResearchSampleRecord]],
+        replacement_events: list[dict],
+        *,
+        include_rows: bool = False,
+        max_positions: int | None = None,
+        daily_limit: int | None = None,
+    ) -> dict:
+        max_positions = max_positions or self.CAPITAL_REPLAY_MAX_POSITIONS
+        daily_limit = daily_limit or self.CAPITAL_REPLAY_DAILY_LIMIT
+        selected_metrics = self._sample_metrics(value["selected"])
+        skipped_metrics = self._sample_metrics(value["skipped"])
+        managed_selected_metrics = self._sample_metrics(value["managed_selected"])
+        managed_skipped_metrics = self._sample_metrics(value["managed_skipped"])
+        strict_replacement_events = [
+            event for event in replacement_events if event.get("comparison_role") != "PORTFOLIO_PAIR"
+        ]
+        payload = {
+            "max_positions": max_positions,
+            "daily_limit": daily_limit,
+            "holding_days": self.CAPITAL_REPLAY_HOLD_DAYS,
+            "selected_sample_count": len(value["selected"]),
+            "skipped_sample_count": len(value["skipped"]),
+            "selected_metrics": selected_metrics,
+            "skipped_metrics": skipped_metrics,
+            "opportunity_cost": self._opportunity_cost(selected_metrics, skipped_metrics),
+            "managed_position_replay": {
+                "selected_sample_count": len(value["managed_selected"]),
+                "skipped_sample_count": len(value["managed_skipped"]),
+                "selected_metrics": managed_selected_metrics,
+                "skipped_metrics": managed_skipped_metrics,
+                "opportunity_cost": self._opportunity_cost(
+                    managed_selected_metrics,
+                    managed_skipped_metrics,
+                ),
+                "exit_source": "MANAGED_EXIT_PATH",
+            },
+            "replacement_quality": self._replacement_quality(strict_replacement_events),
+            "replacement_matrix_quality": self._replacement_quality(replacement_events),
+            "opportunity_feature_diagnostics": self._opportunity_feature_diagnostics(
+                value["managed_selected"],
+                value["managed_skipped"],
+            ),
+        }
+        if include_rows:
+            payload["_selected_rows"] = value["selected"]
+            payload["_skipped_rows"] = value["skipped"]
+            payload["managed_position_replay"]["_selected_rows"] = value["managed_selected"]
+            payload["managed_position_replay"]["_skipped_rows"] = value["managed_skipped"]
+            payload["replacement_quality"]["_events"] = strict_replacement_events
+            payload["replacement_matrix_quality"]["_events"] = replacement_events
+        return payload
+
+    def _capital_replay_rank_key(
+        self,
+        sample: StrategyResearchSampleRecord,
+        *,
+        rank_mode: str = "baseline_score",
+    ) -> tuple[float, str, str]:
+        context = (sample.details_json or {}).get("strategy_context") or {}
+        score = float(sample.score or 0)
+        rps_fast = self._float_or_default(context.get("rps_fast"), 50.0)
+        rps_slow = self._float_or_default(context.get("rps_slow"), 50.0)
+        lowvol_rank = self._float_or_default(context.get("lowvol_rank"), 0.5)
+        market_breadth = self._float_or_default(context.get("market_breadth_60"), 0.5)
+        sector_strength = self._float_or_default(context.get("sector_strength"), 0.5)
+        drawdown_60 = self._float_or_default(context.get("drawdown_60"), 0.0)
+        price_position_60 = self._float_or_default(context.get("price_position_60"), 0.5)
+        smooth_momentum_score = self._float_or_default(context.get("smooth_momentum_25d_score"), 0.0)
+        smooth_momentum_r2 = self._float_or_default(context.get("smooth_momentum_25d_r2"), 0.0)
+        volume_ratio = self._float_or_default(context.get("volume_ratio"), 1.0)
+        dry_volume_ratio = self._float_or_default(context.get("dry_volume_ratio"), 1.0)
+        if rank_mode == "rps_lowvol":
+            rank_score = (
+                rps_fast * 0.38
+                + rps_slow * 0.34
+                + (1 - abs(lowvol_rank - 0.35)) * 20
+                + score * 0.08
+            )
+        elif rank_mode == "route_aware":
+            if sample.strategy_key == "WEAK_SUPPORT_RECLAIM":
+                rank_score = (
+                    rps_slow * 0.34
+                    + rps_fast * 0.22
+                    + (1 - abs(lowvol_rank - 0.65)) * 22
+                    + max(0.0, market_breadth - 0.35) * 30
+                    + sector_strength * 10
+                )
+            else:
+                rank_score = (
+                    rps_fast * 0.34
+                    + rps_slow * 0.26
+                    + (1 - abs(lowvol_rank - 0.25)) * 20
+                    + sector_strength * 12
+                    + score * 0.08
+                )
+        elif rank_mode == "defensive_lowvol":
+            rank_score = (
+                score * 0.25
+                + rps_slow * 0.25
+                + (1 - lowvol_rank) * 25
+                + sector_strength * 15
+                + max(0.0, 0.55 - price_position_60) * 10
+            )
+        elif rank_mode == "pullback_quality":
+            rank_score = (
+                score * 0.20
+                + rps_fast * 0.22
+                + rps_slow * 0.22
+                + (1 - abs(lowvol_rank - 0.45)) * 18
+                + max(0.0, -drawdown_60) * 35
+                + sector_strength * 10
+            )
+        elif rank_mode == "trend_breadth_guard":
+            rank_score = (
+                rps_fast * 0.30
+                + rps_slow * 0.24
+                + (1 - abs(lowvol_rank - 0.22)) * 22
+                + max(0.0, market_breadth - 0.74) * 35
+                + (1 - abs(sector_strength - 0.48)) * 14
+                + score * 0.06
+            )
+        elif rank_mode == "trend_breadth_guard_price_position_penalty":
+            rank_score = (
+                rps_fast * 0.30
+                + rps_slow * 0.24
+                + (1 - abs(lowvol_rank - 0.22)) * 22
+                + max(0.0, market_breadth - 0.74) * 35
+                + (1 - abs(sector_strength - 0.48)) * 14
+                + score * 0.06
+                - max(0.0, price_position_60 - 0.88) * 60
+            )
+        elif rank_mode == "trend_breadth_guard_smooth_momentum":
+            rank_score = (
+                rps_fast * 0.28
+                + rps_slow * 0.22
+                + (1 - abs(lowvol_rank - 0.22)) * 20
+                + max(0.0, market_breadth - 0.74) * 34
+                + (1 - abs(sector_strength - 0.48)) * 13
+                + min(max(smooth_momentum_score, -50.0), 120.0) * 0.12
+                + smooth_momentum_r2 * 8
+                + score * 0.05
+                - max(0.0, price_position_60 - 0.88) * 42
+            )
+        elif rank_mode == "trend_breadth_guard_price_position_smooth_momentum":
+            rank_score = (
+                rps_fast * 0.29
+                + rps_slow * 0.23
+                + (1 - abs(lowvol_rank - 0.22)) * 21
+                + max(0.0, market_breadth - 0.74) * 35
+                + (1 - abs(sector_strength - 0.48)) * 14
+                + min(max(smooth_momentum_score, -50.0), 120.0) * 0.08
+                + smooth_momentum_r2 * 5
+                + score * 0.05
+                - max(0.0, price_position_60 - 0.88) * 60
+            )
+        elif rank_mode == "trend_breadth_guard_price_position_smooth_volume_guard":
+            rank_score = (
+                rps_fast * 0.29
+                + rps_slow * 0.23
+                + (1 - abs(lowvol_rank - 0.22)) * 21
+                + max(0.0, market_breadth - 0.74) * 35
+                + (1 - abs(sector_strength - 0.48)) * 14
+                + min(max(smooth_momentum_score, -50.0), 120.0) * 0.08
+                + smooth_momentum_r2 * 5
+                + score * 0.05
+                - max(0.0, price_position_60 - 0.88) * 60
+                - max(0.0, volume_ratio - 1.5) * 18
+                - max(0.0, dry_volume_ratio - 1.8) * 8
+            )
+        elif rank_mode == "trend_mid_sector_lowvol":
+            rank_score = (
+                rps_fast * 0.28
+                + rps_slow * 0.22
+                + (1 - abs(lowvol_rank - 0.20)) * 26
+                + (1 - abs(sector_strength - 0.45)) * 22
+                + max(0.0, market_breadth - 0.70) * 18
+                + score * 0.05
+            )
+        else:
+            rank_score = score
+        return (float(rank_score), str(sample.signal_date), sample.sample_id)
+
+    def _opportunity_feature_diagnostics(
+        self,
+        selected_rows: list[StrategyResearchSampleRecord],
+        skipped_rows: list[StrategyResearchSampleRecord],
+    ) -> dict:
+        selected_losers = [row for row in selected_rows if (self._sample_managed_return(row) or 0) <= 0]
+        skipped_winners = [row for row in skipped_rows if (self._sample_managed_return(row) or 0) >= 5]
+        factors = [
+            ("rps_fast", [60, 70, 80, 90]),
+            ("rps_slow", [60, 70, 80, 90]),
+            ("lowvol_rank", [0.10, 0.25, 0.40, 0.55, 0.70, 0.85]),
+            ("market_breadth_60", [0.35, 0.40, 0.50, 0.60, 0.70]),
+            ("sector_strength", [0.35, 0.50, 0.65, 0.80]),
+            ("drawdown_60", [-0.25, -0.18, -0.12, -0.06, 0.0]),
+            ("price_position_60", [0.25, 0.45, 0.60, 0.75, 0.90]),
+            ("smooth_momentum_25d_score", [-50, -20, 0, 20, 50, 100]),
+            ("smooth_momentum_25d_r2", [0.10, 0.25, 0.40, 0.55, 0.70, 0.85]),
+            ("volume_ratio", [0.80, 1.00, 1.20, 1.50, 1.80, 2.00, 2.50]),
+            ("dry_volume_ratio", [0.70, 0.90, 1.10, 1.30, 1.50, 1.80, 2.20]),
+        ]
+        factor_diffs = [
+            self._opportunity_factor_diff(factor, cuts, selected_losers, skipped_winners)
+            for factor, cuts in factors
+        ]
+        factor_diffs = [item for item in factor_diffs if item is not None]
+        category_diffs = self._opportunity_category_diffs(selected_losers, skipped_winners)
+        return {
+            "selected_loser_count": len(selected_losers),
+            "skipped_winner_count": len(skipped_winners),
+            "selected_loser_metrics": self._sample_metrics(selected_losers),
+            "skipped_winner_metrics": self._sample_metrics(skipped_winners),
+            "factor_diffs": sorted(
+                factor_diffs,
+                key=lambda item: (
+                    item.get("absolute_average_gap") or -1,
+                    item.get("skipped_winner_count") or 0,
+                ),
+                reverse=True,
+            )[:5],
+            "category_diffs": category_diffs,
+            "focus_period_diagnostics": self._opportunity_focus_period_diagnostics(
+                selected_losers,
+                skipped_winners,
+                category_diffs,
+            ),
+            "selected_loser_examples": [self._opportunity_example(row) for row in selected_losers[:5]],
+            "skipped_winner_examples": [
+                self._opportunity_example(row)
+                for row in sorted(skipped_winners, key=lambda item: self._sample_managed_return(item) or -999, reverse=True)[:5]
+            ],
+        }
+
+    def _opportunity_category_diffs(
+        self,
+        selected_losers: list[StrategyResearchSampleRecord],
+        skipped_winners: list[StrategyResearchSampleRecord],
+    ) -> list[dict]:
+        category_specs = [
+            ("period", lambda row: self._sample_period_key(row)),
+            ("sector_group", lambda row: self._sample_strategy_context_snapshot(row).get("sector_group") or "UNKNOWN"),
+            ("sector_state", lambda row: self._sample_strategy_context_snapshot(row).get("sector_state") or "UNKNOWN"),
+            ("regime", lambda row: self._sample_strategy_context_snapshot(row).get("regime") or "UNKNOWN"),
+        ]
+        output = []
+        for key, getter in category_specs:
+            selected_counts = self._category_counts(selected_losers, getter)
+            skipped_counts = self._category_counts(skipped_winners, getter)
+            selected_top = self._top_category(selected_counts, len(selected_losers))
+            skipped_top = self._top_category(skipped_counts, len(skipped_winners))
+            if selected_top is None and skipped_top is None:
+                continue
+            categories = set(selected_counts) | set(skipped_counts)
+            max_share_gap = 0.0
+            max_share_category = None
+            for category in categories:
+                selected_share = selected_counts.get(category, 0) / len(selected_losers) * 100 if selected_losers else 0
+                skipped_share = skipped_counts.get(category, 0) / len(skipped_winners) * 100 if skipped_winners else 0
+                share_gap = skipped_share - selected_share
+                if abs(share_gap) > abs(max_share_gap):
+                    max_share_gap = share_gap
+                    max_share_category = category
+            output.append(
+                {
+                    "category": key,
+                    "selected_loser_top": selected_top,
+                    "skipped_winner_top": skipped_top,
+                    "max_share_gap_category": max_share_category,
+                    "max_share_gap": max_share_gap,
+                }
+            )
+        return sorted(output, key=lambda item: abs(item.get("max_share_gap") or 0), reverse=True)
+
+    def _opportunity_focus_period_diagnostics(
+        self,
+        selected_losers: list[StrategyResearchSampleRecord],
+        skipped_winners: list[StrategyResearchSampleRecord],
+        category_diffs: list[dict],
+    ) -> dict | None:
+        period_diff = next((item for item in category_diffs if item.get("category") == "period"), None)
+        focus_period = (period_diff or {}).get("max_share_gap_category")
+        if not focus_period:
+            return None
+        selected_focus = [row for row in selected_losers if self._sample_period_key(row) == focus_period]
+        skipped_focus = [row for row in skipped_winners if self._sample_period_key(row) == focus_period]
+        if not selected_focus and not skipped_focus:
+            return None
+        return {
+            "period": focus_period,
+            "selected_loser_count": len(selected_focus),
+            "skipped_winner_count": len(skipped_focus),
+            "selected_loser_metrics": self._sample_metrics(selected_focus),
+            "skipped_winner_metrics": self._sample_metrics(skipped_focus),
+            "category_diffs": self._opportunity_focus_category_diffs(selected_focus, skipped_focus),
+            "selected_exit_breakdown": self._managed_exit_breakdown(selected_focus),
+            "skipped_exit_breakdown": self._managed_exit_breakdown(skipped_focus),
+            "selected_average_holding_days": self._managed_average_holding_days(selected_focus),
+            "skipped_average_holding_days": self._managed_average_holding_days(skipped_focus),
+        }
+
+    def _opportunity_focus_category_diffs(
+        self,
+        selected_rows: list[StrategyResearchSampleRecord],
+        skipped_rows: list[StrategyResearchSampleRecord],
+    ) -> list[dict]:
+        category_specs = [
+            ("sector_group", lambda row: self._sample_strategy_context_snapshot(row).get("sector_group") or "UNKNOWN"),
+            ("sector_state", lambda row: self._sample_strategy_context_snapshot(row).get("sector_state") or "UNKNOWN"),
+            ("regime", lambda row: self._sample_strategy_context_snapshot(row).get("regime") or "UNKNOWN"),
+        ]
+        output = []
+        for key, getter in category_specs:
+            selected_counts = self._category_counts(selected_rows, getter)
+            skipped_counts = self._category_counts(skipped_rows, getter)
+            categories = set(selected_counts) | set(skipped_counts)
+            max_share_gap = 0.0
+            max_share_category = None
+            for category in categories:
+                selected_share = selected_counts.get(category, 0) / len(selected_rows) * 100 if selected_rows else 0
+                skipped_share = skipped_counts.get(category, 0) / len(skipped_rows) * 100 if skipped_rows else 0
+                share_gap = skipped_share - selected_share
+                if abs(share_gap) > abs(max_share_gap):
+                    max_share_gap = share_gap
+                    max_share_category = category
+            output.append(
+                {
+                    "category": key,
+                    "selected_loser_top": self._top_category(selected_counts, len(selected_rows)),
+                    "skipped_winner_top": self._top_category(skipped_counts, len(skipped_rows)),
+                    "max_share_gap_category": max_share_category,
+                    "max_share_gap": max_share_gap,
+                }
+            )
+        return sorted(output, key=lambda item: abs(item.get("max_share_gap") or 0), reverse=True)
+
+    @staticmethod
+    def _managed_exit_breakdown(rows: list[StrategyResearchSampleRecord]) -> dict:
+        counts: dict[str, int] = defaultdict(int)
+        for row in rows:
+            reason = (row.details_json or {}).get("managed_exit_reason") or "UNKNOWN"
+            counts[str(reason)] += 1
+        total = len(rows)
+        return {
+            key: {"count": count, "share": count / total * 100 if total else 0}
+            for key, count in sorted(counts.items())
+        }
+
+    @classmethod
+    def _managed_average_holding_days(cls, rows: list[StrategyResearchSampleRecord]) -> float | None:
+        values = [
+            cls._float_or_default((row.details_json or {}).get("managed_holding_days"), None)
+            for row in rows
+        ]
+        values = [value for value in values if value is not None]
+        return mean(values) if values else None
+
+    @staticmethod
+    def _category_counts(rows: list[StrategyResearchSampleRecord], getter) -> dict[str, int]:
+        counts: dict[str, int] = defaultdict(int)
+        for row in rows:
+            counts[str(getter(row) or "UNKNOWN")] += 1
+        return dict(counts)
+
+    @staticmethod
+    def _top_category(counts: dict[str, int], total: int) -> dict | None:
+        if not counts or total <= 0:
+            return None
+        key, count = max(counts.items(), key=lambda item: item[1])
+        return {"value": key, "count": count, "share": count / total * 100}
+
+    @staticmethod
+    def _sample_period_key(row: StrategyResearchSampleRecord) -> str:
+        if row.signal_date is None:
+            return "UNKNOWN"
+        quarter = (row.signal_date.month - 1) // 3 + 1
+        return f"{row.signal_date.year}Q{quarter}"
+
+    def _opportunity_factor_diff(
+        self,
+        factor: str,
+        cuts: list[float],
+        selected_losers: list[StrategyResearchSampleRecord],
+        skipped_winners: list[StrategyResearchSampleRecord],
+    ) -> dict | None:
+        selected_values = [self._sample_context_factor(row, factor) for row in selected_losers]
+        skipped_values = [self._sample_context_factor(row, factor) for row in skipped_winners]
+        selected_values = [value for value in selected_values if value is not None]
+        skipped_values = [value for value in skipped_values if value is not None]
+        if not selected_values or not skipped_values:
+            return None
+        selected_average = mean(selected_values)
+        skipped_average = mean(skipped_values)
+        return {
+            "factor": factor,
+            "selected_loser_count": len(selected_values),
+            "skipped_winner_count": len(skipped_values),
+            "selected_loser_average": selected_average,
+            "skipped_winner_average": skipped_average,
+            "average_gap": skipped_average - selected_average,
+            "absolute_average_gap": abs(skipped_average - selected_average),
+            "selected_loser_top_bucket": self._top_factor_bucket(selected_values, cuts),
+            "skipped_winner_top_bucket": self._top_factor_bucket(skipped_values, cuts),
+        }
+
+    @classmethod
+    def _sample_context_value(cls, row: StrategyResearchSampleRecord, factor: str) -> object | None:
+        context = (row.details_json or {}).get("strategy_context") or {}
+        if factor == "market_breadth_60" and context.get(factor) is None:
+            value = row.market_breadth_60
+        else:
+            value = context.get(factor)
+        return value
+
+    @classmethod
+    def _sample_context_factor(cls, row: StrategyResearchSampleRecord, factor: str) -> float | None:
+        value = cls._sample_context_value(row, factor)
+        return cls._float_or_default(value, None)
+
+    @classmethod
+    def _top_factor_bucket(cls, values: list[float], cuts: list[float]) -> dict | None:
+        if not values:
+            return None
+        buckets: dict[str, int] = defaultdict(int)
+        for value in values:
+            buckets[cls._factor_bucket(value, cuts)] += 1
+        bucket, count = max(buckets.items(), key=lambda item: item[1])
+        return {"bucket": bucket, "count": count, "share": count / len(values) * 100}
+
+    def _opportunity_example(self, row: StrategyResearchSampleRecord) -> dict:
+        context = self._sample_strategy_context_snapshot(row)
+        return {
+            "sample_id": row.sample_id,
+            "symbol": row.symbol,
+            "signal_date": row.signal_date.isoformat() if row.signal_date else None,
+            "managed_return": self._sample_managed_return(row),
+            "score": float(row.score or 0),
+            "rps_fast": context.get("rps_fast"),
+            "rps_slow": context.get("rps_slow"),
+            "lowvol_rank": context.get("lowvol_rank"),
+            "market_breadth_60": context.get("market_breadth_60"),
+            "sector_strength": context.get("sector_strength"),
+            "sector_group": context.get("sector_group"),
+        }
+
+    def _coverage_sample_example(self, row: StrategyResearchSampleRecord, *, rank_mode: str) -> dict:
+        context = self._sample_strategy_context_snapshot(row)
+        return {
+            "sample_id": row.sample_id,
+            "symbol": row.symbol,
+            "signal_date": row.signal_date.isoformat() if row.signal_date else None,
+            "managed_return": self._sample_managed_return(row),
+            "return_20d": row.return_20d,
+            "score": float(row.score or 0),
+            "rank_score": self._capital_replay_rank_key(row, rank_mode=rank_mode)[0],
+            "sector_group": context.get("sector_group"),
+            "price_position_60": context.get("price_position_60"),
+            "smooth_momentum_25d_r2": context.get("smooth_momentum_25d_r2"),
+            "volume_ratio": context.get("volume_ratio"),
+            "lowvol_rank": context.get("lowvol_rank"),
+        }
+
+    def _coverage_paper_example(self, thesis: TradeThesisRecord, outcome: RecommendationOutcomeRecord) -> dict:
+        features = thesis.features_json or {}
+        context = self._trial_replay_thesis_context(thesis)
+        details = outcome.details_json or {}
+        return {
+            "thesis_id": thesis.thesis_id,
+            "symbol": thesis.symbol,
+            "signal_date": thesis.signal_date.isoformat() if thesis.signal_date else None,
+            "managed_return": details.get("managed_return"),
+            "return_20d": outcome.return_20d,
+            "score": float(thesis.score or 0),
+            "sector_group": context.get("sector_group") or features.get("sector_group"),
+            "price_position_60": context.get("price_position_60"),
+            "smooth_momentum_25d_r2": context.get("smooth_momentum_25d_r2"),
+            "volume_ratio": context.get("volume_ratio"),
+            "lowvol_rank": context.get("lowvol_rank"),
+        }
+
+    @staticmethod
+    def _sample_identity(row: StrategyResearchSampleRecord) -> tuple[str, date]:
+        return (str(row.symbol), row.signal_date)
+
+    @staticmethod
+    def _paper_identity(thesis: TradeThesisRecord) -> tuple[str, date]:
+        return (str(thesis.symbol), thesis.signal_date)
+
+    def _paper_outcome_metrics(self, rows: list[tuple[TradeThesisRecord, RecommendationOutcomeRecord]]) -> dict:
+        managed_returns = []
+        returns_20d = []
+        exit_counts: dict[str, int] = defaultdict(int)
+        for _thesis, outcome in rows:
+            details = outcome.details_json or {}
+            if details.get("managed_return") is not None:
+                managed_returns.append(float(details["managed_return"]))
+            if outcome.return_20d is not None:
+                returns_20d.append(float(outcome.return_20d))
+            if details.get("managed_exit_reason"):
+                exit_counts[str(details["managed_exit_reason"])] += 1
+        return {
+            "sample_count": len(rows),
+            "managed_win_rate": (
+                sum(value > 0 for value in managed_returns) / len(managed_returns) * 100
+                if managed_returns
+                else None
+            ),
+            "managed_average_return": self._average(managed_returns),
+            "win_rate_20d": sum(value > 0 for value in returns_20d) / len(returns_20d) * 100 if returns_20d else None,
+            "average_return_20d": self._average(returns_20d),
+            "exit_breakdown": dict(sorted(exit_counts.items())),
+        }
+
+    @staticmethod
+    def _float_or_default(value, default: float = 0.0) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _managed_position_from_sample(self, sample: StrategyResearchSampleRecord) -> dict:
+        details = sample.details_json or {}
+        return {
+            "id": sample.id,
+            "sample_id": sample.sample_id,
+            "symbol": sample.symbol,
+            "strategy_key": sample.strategy_key,
+            "strategy_version": sample.strategy_version,
+            "route_regime": sample.route_regime,
+            "signal_date": sample.signal_date,
+            "score": float(sample.score or 0),
+            "managed_return": self._sample_managed_return(sample),
+            "managed_exit_reason": details.get("managed_exit_reason"),
+            "managed_holding_days": details.get("managed_holding_days"),
+            "exit_date": self._managed_exit_date(sample),
+            "strategy_context": self._sample_strategy_context_snapshot(sample),
+        }
+
+    @classmethod
+    def _sample_strategy_context_snapshot(cls, sample: StrategyResearchSampleRecord) -> dict:
+        details = sample.details_json or {}
+        context = details.get("strategy_context") or {}
+        keys = [
+            "route_regime",
+            "regime",
+            "sector_group",
+            "sector",
+            "sector_state",
+            "market_breadth_60",
+            "sector_strength",
+            "rps_fast",
+            "rps_slow",
+            "lowvol_rank",
+            "drawdown_60",
+            "price_position_60",
+            "smooth_momentum_25d_return_annualized",
+            "smooth_momentum_25d_r2",
+            "smooth_momentum_25d_score",
+            "volume_ratio",
+            "dry_volume_ratio",
+        ]
+        snapshot = {key: context.get(key) for key in keys if context.get(key) is not None}
+        if "route_regime" not in snapshot and sample.route_regime:
+            snapshot["route_regime"] = sample.route_regime
+        if "market_breadth_60" not in snapshot and sample.market_breadth_60 is not None:
+            snapshot["market_breadth_60"] = float(sample.market_breadth_60)
+        return snapshot
+
+    @staticmethod
+    def _sample_managed_return(sample: StrategyResearchSampleRecord) -> float | None:
+        value = (sample.details_json or {}).get("managed_return")
+        return float(value) if value is not None else None
+
+    def _managed_exit_date(self, sample: StrategyResearchSampleRecord) -> date:
+        details = sample.details_json or {}
+        raw_exit_date = details.get("managed_exit_date")
+        if raw_exit_date:
+            try:
+                return date.fromisoformat(str(raw_exit_date))
+            except ValueError:
+                pass
+        holding_days = int(details.get("managed_holding_days") or self.CAPITAL_REPLAY_HOLD_DAYS)
+        return sample.signal_date + timedelta(days=max(1, holding_days))
+
+    @staticmethod
+    def _weakest_managed_position(open_positions: list[dict]) -> dict | None:
+        if not open_positions:
+            return None
+        return min(
+            open_positions,
+            key=lambda item: (
+                float(item["managed_return"]) if item.get("managed_return") is not None else -999.0,
+                float(item.get("score") or 0),
+            ),
+        )
+
+    def _replacement_event(
+        self,
+        candidate: StrategyResearchSampleRecord,
+        held_position: dict,
+        *,
+        source: str = "MANAGED_CAPITAL_REPLAY",
+        skip_reason: str | None = None,
+        comparison_role: str = "WEAKEST_HELD",
+    ) -> dict:
+        candidate_details = candidate.details_json or {}
+        candidate_return = self._sample_managed_return(candidate)
+        held_return = held_position.get("managed_return")
+        advantage = None
+        if candidate_return is not None and held_return is not None:
+            advantage = candidate_return - float(held_return)
+        against_signal_date = held_position.get("signal_date")
+        against_exit_date = held_position.get("exit_date")
+        return {
+            "source": source,
+            "skip_reason": skip_reason,
+            "comparison_role": comparison_role,
+            "candidate_sample_id": candidate.sample_id,
+            "candidate_symbol": candidate.symbol,
+            "candidate_strategy_key": candidate.strategy_key,
+            "candidate_strategy_version": candidate.strategy_version,
+            "candidate_route_regime": candidate.route_regime,
+            "candidate_signal_date": candidate.signal_date.isoformat(),
+            "candidate_score": float(candidate.score or 0),
+            "candidate_managed_return": candidate_return,
+            "candidate_managed_exit_reason": candidate_details.get("managed_exit_reason"),
+            "candidate_managed_holding_days": candidate_details.get("managed_holding_days"),
+            "candidate_strategy_context": self._sample_strategy_context_snapshot(candidate),
+            "against_sample_id": held_position.get("sample_id"),
+            "against_symbol": held_position.get("symbol"),
+            "against_strategy_key": held_position.get("strategy_key"),
+            "against_strategy_version": held_position.get("strategy_version"),
+            "against_route_regime": held_position.get("route_regime"),
+            "against_signal_date": against_signal_date.isoformat()
+            if hasattr(against_signal_date, "isoformat")
+            else against_signal_date,
+            "against_exit_date": against_exit_date.isoformat() if hasattr(against_exit_date, "isoformat") else against_exit_date,
+            "against_score": held_position.get("score"),
+            "against_managed_return": held_return,
+            "against_managed_exit_reason": held_position.get("managed_exit_reason"),
+            "against_managed_holding_days": held_position.get("managed_holding_days"),
+            "against_strategy_context": held_position.get("strategy_context") or {},
+            "advantage": advantage,
+            "verdict": "REPLACE_WOULD_HELP" if advantage is not None and advantage > 0 else "KEEP_WOULD_HELP",
+        }
+
+    @staticmethod
+    def _replacement_quality(events: list[dict]) -> dict:
+        comparable = [event for event in events if event.get("advantage") is not None]
+        advantages = [float(event["advantage"]) for event in comparable]
+        helpful = [event for event in comparable if float(event["advantage"]) > 0]
+        harmful = [event for event in comparable if float(event["advantage"]) <= 0]
+        source_breakdown: dict[str, dict] = {}
+        for event in events:
+            source = str(event.get("source") or "UNKNOWN")
+            bucket = source_breakdown.setdefault(
+                source,
+                {"event_count": 0, "comparable_event_count": 0, "replace_helpful_count": 0, "average_advantage": None},
+            )
+            bucket["event_count"] += 1
+            if event.get("advantage") is not None:
+                bucket["comparable_event_count"] += 1
+                if float(event["advantage"]) > 0:
+                    bucket["replace_helpful_count"] += 1
+        for source, bucket in source_breakdown.items():
+            source_advantages = [
+                float(event["advantage"])
+                for event in events
+                if str(event.get("source") or "UNKNOWN") == source and event.get("advantage") is not None
+            ]
+            bucket["replace_helpful_rate"] = (
+                bucket["replace_helpful_count"] / bucket["comparable_event_count"] * 100
+                if bucket["comparable_event_count"]
+                else None
+            )
+            bucket["average_advantage"] = mean(source_advantages) if source_advantages else None
+        skip_reason_breakdown: dict[str, int] = defaultdict(int)
+        for event in events:
+            skip_reason_breakdown[str(event.get("skip_reason") or "UNKNOWN")] += 1
+        return {
+            "event_count": len(events),
+            "comparable_event_count": len(comparable),
+            "replace_helpful_count": len(helpful),
+            "replace_harmful_count": len(harmful),
+            "replace_helpful_rate": len(helpful) / len(comparable) * 100 if comparable else None,
+            "average_advantage": mean(advantages) if advantages else None,
+            "source_breakdown": dict(sorted(source_breakdown.items())),
+            "skip_reason_breakdown": dict(sorted(skip_reason_breakdown.items())),
+            "profile_breakdown": ResearchWorkspaceService._replacement_profile_breakdown(comparable),
+            "top_helpful": sorted(helpful, key=lambda item: float(item["advantage"]), reverse=True)[:5],
+            "top_harmful": sorted(harmful, key=lambda item: float(item["advantage"]))[:5],
+        }
+
+    @staticmethod
+    def _replacement_profile_breakdown(events: list[dict]) -> dict:
+        buckets: dict[str, dict] = {}
+        for event in events:
+            for profile in ResearchWorkspaceService._replacement_event_profiles(event):
+                bucket = buckets.setdefault(
+                    profile,
+                    {
+                        "comparable_event_count": 0,
+                        "replace_helpful_count": 0,
+                        "average_advantage": None,
+                        "_advantages": [],
+                    },
+                )
+                bucket["comparable_event_count"] += 1
+                advantage = float(event["advantage"])
+                bucket["_advantages"].append(advantage)
+                if advantage > 0:
+                    bucket["replace_helpful_count"] += 1
+        result = {}
+        for profile, bucket in buckets.items():
+            advantages = bucket.pop("_advantages")
+            bucket["replace_helpful_rate"] = (
+                bucket["replace_helpful_count"] / bucket["comparable_event_count"] * 100
+                if bucket["comparable_event_count"]
+                else None
+            )
+            bucket["average_advantage"] = mean(advantages) if advantages else None
+            result[profile] = bucket
+        return dict(
+            sorted(
+                result.items(),
+                key=lambda item: (
+                    item[1].get("comparable_event_count") or 0,
+                    item[1].get("average_advantage") or -999,
+                ),
+                reverse=True,
+            )
+        )
+
+    @staticmethod
+    def _replacement_event_profiles(event: dict) -> list[str]:
+        profiles = ["ALL"]
+        held_return = event.get("against_managed_return")
+        held_score = event.get("against_score")
+        held_days = event.get("against_managed_holding_days")
+        held_context = event.get("against_strategy_context") or {}
+        held_rps = held_context.get("rps_slow")
+        held_sector_strength = held_context.get("sector_strength")
+        candidate_context = event.get("candidate_strategy_context") or {}
+        candidate_rps = candidate_context.get("rps_slow")
+        if held_return is not None:
+            held_return = float(held_return)
+            if held_return < 0:
+                profiles.append("AGAINST_LOSING")
+            if held_return <= -3:
+                profiles.append("AGAINST_LOSS_LE_3")
+        if held_score is not None and float(held_score) < 85:
+            profiles.append("AGAINST_SCORE_LT_85")
+        if held_days is not None and int(held_days) >= 15:
+            profiles.append("AGAINST_HOLD_DAYS_GE_15")
+        if held_rps is not None and float(held_rps) < 70:
+            profiles.append("AGAINST_RPS_SLOW_LT_70")
+        if held_sector_strength is not None and float(held_sector_strength) < 0.35:
+            profiles.append("AGAINST_SECTOR_WEAK")
+        if candidate_rps is not None and held_rps is not None and float(candidate_rps) - float(held_rps) >= 10:
+            profiles.append("CANDIDATE_RPS_ADVANTAGE_GE_10")
+        return profiles
+
+    def _opportunity_cost(self, selected_metrics: dict, skipped_metrics: dict, *, minimum_samples: int | None = None) -> dict:
+        minimum_samples = minimum_samples or self.CAPITAL_REPLAY_MIN_SAMPLES
+        selected_managed_count = int(selected_metrics.get("managed_sample_count") or 0)
+        skipped_managed_count = int(skipped_metrics.get("managed_sample_count") or 0)
+        selected_average = selected_metrics.get("managed_average_return")
+        skipped_average = skipped_metrics.get("managed_average_return")
+        selected_win_rate = selected_metrics.get("managed_win_rate")
+        skipped_win_rate = skipped_metrics.get("managed_win_rate")
+        average_gap = (
+            float(skipped_average) - float(selected_average)
+            if skipped_average is not None and selected_average is not None
+            else None
+        )
+        win_rate_gap = (
+            float(skipped_win_rate) - float(selected_win_rate)
+            if skipped_win_rate is not None and selected_win_rate is not None
+            else None
+        )
+        status = (
+            "OPPORTUNITY_SAMPLE_PENDING"
+            if selected_managed_count < minimum_samples or skipped_managed_count < minimum_samples
+            else "OPPORTUNITY_COST_HIGH"
+            if (average_gap or 0) > self.OPPORTUNITY_COST_MIN_AVERAGE_GAP
+            and (win_rate_gap or 0) > self.OPPORTUNITY_COST_MIN_WIN_RATE_GAP
+            else "OPPORTUNITY_COST_ACCEPTABLE"
+        )
+        return {
+            "status": status,
+            "selected_managed_sample_count": selected_managed_count,
+            "skipped_managed_sample_count": skipped_managed_count,
+            "minimum_samples": minimum_samples,
+            "selected_managed_win_rate": selected_win_rate,
+            "skipped_managed_win_rate": skipped_win_rate,
+            "managed_win_rate_gap": win_rate_gap,
+            "selected_managed_average_return": selected_average,
+            "skipped_managed_average_return": skipped_average,
+            "managed_average_return_gap": average_gap,
+        }
+
+    def _replacement_gate(self, replacement_quality: dict, *, minimum_events: int | None = None) -> dict:
+        minimum_events = minimum_events or self.REPLACEMENT_QUALITY_MIN_EVENTS
+        comparable_events = int(replacement_quality.get("comparable_event_count") or 0)
+        helpful_rate = replacement_quality.get("replace_helpful_rate")
+        average_advantage = replacement_quality.get("average_advantage")
+        status = (
+            "REPLACEMENT_SAMPLE_PENDING"
+            if comparable_events < minimum_events
+            else "PASSED"
+            if (helpful_rate or 0) >= self.REPLACEMENT_QUALITY_MIN_HELPFUL_RATE
+            and (average_advantage or 0) > self.REPLACEMENT_QUALITY_MIN_ADVANTAGE
+            else "REPLACEMENT_QUALITY_FAILED"
+        )
+        return {
+            "status": status,
+            "comparable_event_count": comparable_events,
+            "minimum_events": minimum_events,
+            "replace_helpful_rate": helpful_rate,
+            "minimum_replace_helpful_rate": self.REPLACEMENT_QUALITY_MIN_HELPFUL_RATE,
+            "average_advantage": average_advantage,
+            "minimum_average_advantage": self.REPLACEMENT_QUALITY_MIN_ADVANTAGE,
         }
 
     def _capital_gate(self, capital_replay: dict, *, minimum_samples: int | None = None) -> dict:
@@ -1615,16 +4575,16 @@ class ResearchWorkspaceService:
         )
         if can_hold_full_window:
             code = "FULL_20D_HOLD_CANDIDATE"
-            message = "20日固定窗口有到期退出证据，可作为允许拿满最大窗口的候选。"
+            message = "20日研究窗口和路径退出证据较一致，可作为观察至最大窗口的候选。"
         elif decision_code in {"PILOT_EARLY_EXIT", "EARLY_EXIT_RESEARCH_REQUIRED", "STRUCTURE_SPLIT_REQUIRED"}:
             code = "MANAGED_WINDOW_REQUIRED"
             message = "20日只能作为收益评估窗口，实盘持有需要按路径提前复核。"
         elif decision_code == "FULL_WINDOW_CANDIDATE":
             code = "MANAGED_WINDOW_REQUIRED"
-            message = "到期退出收益可接受，但实际平均持有天数不足，仍不能证明适合拿满20天。"
+            message = "到期退出收益可接受，但实际平均持有天数不足，仍需由路径管理决定是否继续等待。"
         else:
             code = "WINDOW_EVIDENCE_PENDING"
-            message = "20日窗口证据不足，暂不能证明一只股票适合拿满20天。"
+            message = "20日研究窗口证据不足，暂不能支持放宽路径复核。"
         return {
             "code": code,
             "horizon_days": self.CAPITAL_REPLAY_HOLD_DAYS,
@@ -1716,13 +4676,13 @@ class ResearchWorkspaceService:
         if not time_exit:
             return {
                 "code": "NO_TIME_EXIT_EVIDENCE",
-                "message": "没有到期退出样本，不能证明可拿满最大窗口。",
+                "message": "没有到期退出样本，不能支持放宽路径复核。",
                 "production_ready": False,
             }
         if time_exit_is_drag and time_exit_is_loss_bucket:
             return {
                 "code": "AVOID_FULL_WINDOW",
-                "message": "到期退出亏损且拖累整体收益，禁止把20日当持有承诺。",
+                "message": "到期退出亏损且拖累整体收益，禁止把20日研究窗口当持有承诺。",
                 "production_ready": False,
             }
         if time_exit_is_loss_bucket:

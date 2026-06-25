@@ -162,6 +162,26 @@ profiles:
         minimum_drawdown_60: -0.20
         maximum_price_position_60: 0.70
         minimum_market_breadth_60: 0.35
+      REPAIR_STRONG_LOWVOL_RECLAIM:
+        name: "修复路由强RS低波纸面观察"
+        status: "SHADOW"
+        match_mode: "ALL"
+        allowed_route_regimes: ["REPAIR"]
+        shadow_route_regimes: []
+        pilot_position_pct: 5.0
+        maximum_holding_days: 20
+        base_score: 62.0
+        sector_weight: 0.0
+        rps_fast_weight: 0.10
+        rps_slow_weight: 0.08
+        stop_buffer_pct: 0.07
+        minimum_rps_fast: 60.0
+        minimum_rps_slow: 80.0
+        minimum_lowvol_rank: 0.20
+        maximum_lowvol_rank: 0.60
+        minimum_drawdown_60: -0.22
+        maximum_price_position_60: 0.72
+        maximum_volume_ratio: 1.8
     research:
       horizon_days: 20
       target_samples_per_strategy: 600

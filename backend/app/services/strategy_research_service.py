@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from contextlib import contextmanager
+from datetime import date, timedelta
 from math import ceil
+import time
+from types import SimpleNamespace
 from typing import Any
 
 import pandas as pd
@@ -59,13 +62,229 @@ class StrategyBackfillPlan:
         self.status = "READY" if self.runnable_anchor_dates else "NO_RUNNABLE_ANCHOR"
 
 
+@dataclass(frozen=True)
+class CandidateExperimentSpec:
+    key: str
+    label: str
+    route_regimes: tuple[str, ...]
+    stop_buffer_pct: float
+    take_profit_r_multiple: float
+    allowed_sector_groups: tuple[str, ...] = ()
+    excluded_sector_groups: tuple[str, ...] = ()
+    allowed_sectors: tuple[str, ...] = ()
+    excluded_sectors: tuple[str, ...] = ()
+    minimum_rps_fast: float | None = None
+    maximum_rps_fast: float | None = None
+    minimum_rps_slow: float | None = None
+    maximum_rps_slow: float | None = None
+    minimum_lowvol_rank: float | None = None
+    maximum_lowvol_rank: float | None = None
+    minimum_market_breadth_60: float | None = None
+    maximum_market_breadth_60: float | None = None
+
+
 class StrategyResearchService:
+    CANDIDATE_STABILITY_MIN_PERIOD_SAMPLES = 8
+    CANDIDATE_STABILITY_MIN_STABLE_PERIODS = 2
+    CANDIDATE_STABILITY_MIN_MANAGED_WIN_RATE = 55.0
+    CANDIDATE_STABILITY_MIN_MANAGED_RETURN = 0.0
+    CONTEXT_REPAIR_FIELDS = (
+        "regime",
+        "route_regime",
+        "sector_strength",
+        "sector_state",
+        "rps_fast",
+        "rps_slow",
+        "market_breadth_60",
+        "market_breadth_60_delta_3d",
+        "recent_risk_off_count_3d",
+        "lowvol_rank",
+        "sector_group",
+        "fallback_reasons",
+    )
+    SIGNAL_DIAGNOSTIC_REPAIR_FIELDS = (
+        "drawdown_60",
+        "price_position_60",
+        "smooth_momentum_25d_return_annualized",
+        "smooth_momentum_25d_r2",
+        "smooth_momentum_25d_score",
+        "volume_ratio",
+        "dry_volume_ratio",
+    )
+
     def __init__(self, db: Session):
         self.db = db
         self.engine = StrategyEngine()
         self.profile = self.engine.profile
         self.backtest = load_backtest_config()
         self.contexts = AnalysisContextService(db)
+
+    def repair_research_sample_context_fields(
+        self,
+        *,
+        limit: int | None = None,
+        strategy_keys: set[str] | None = None,
+        source_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Backfill point-in-time context snapshots without re-judging strategy matches."""
+
+        query = select(StrategyResearchSampleRecord).order_by(
+            StrategyResearchSampleRecord.signal_date,
+            StrategyResearchSampleRecord.id,
+        )
+        if strategy_keys:
+            query = query.where(StrategyResearchSampleRecord.strategy_key.in_(strategy_keys))
+        if source_type:
+            query = query.where(StrategyResearchSampleRecord.source_type == source_type)
+        rows = list(self.db.scalars(query).all())
+        sector_cache: dict[str, str | None] = {}
+        stats: dict[str, Any] = {
+            "status": "DONE",
+            "scanned": 0,
+            "candidate_rows": 0,
+            "updated": 0,
+            "skipped": 0,
+            "context_recomputed": 0,
+            "column_market_breadth_60_filled": 0,
+            "json_market_breadth_60_filled": 0,
+            "json_context_fields_filled": 0,
+            "json_signal_diagnostic_fields_filled": 0,
+            "route_regime_filled": 0,
+            "route_regime_mismatch_repaired": 0,
+            "signal_diagnostics_recomputed": 0,
+            "failed": 0,
+            "limit": limit,
+            "strategy_keys": sorted(strategy_keys or []),
+            "source_type": source_type,
+            "errors": [],
+        }
+        for row in rows:
+            stats["scanned"] += 1
+            details = dict(row.details_json or {})
+            context = dict(details.get("strategy_context") or {})
+            existing_breadth = self._first_not_none(
+                row.market_breadth_60,
+                details.get("market_breadth_60"),
+                context.get("market_breadth_60"),
+            )
+            needs_context_repair = (
+                row.market_breadth_60 is None
+                or details.get("market_breadth_60") is None
+                or context.get("market_breadth_60") is None
+                or any(context.get(key) is None for key in self.CONTEXT_REPAIR_FIELDS if key != "market_breadth_60")
+                or row.route_regime is None
+                or details.get("route_regime") is None
+            )
+            needs_signal_diagnostic_repair = any(
+                context.get(key) is None for key in self.SIGNAL_DIAGNOSTIC_REPAIR_FIELDS
+            )
+            needs_route_mismatch_repair = (
+                row.route_regime is not None
+                and context.get("route_regime") is not None
+                and row.route_regime != context.get("route_regime")
+            )
+            needs_repair = (
+                needs_context_repair
+                or any(context.get(key) is None for key in self.SIGNAL_DIAGNOSTIC_REPAIR_FIELDS)
+                or needs_route_mismatch_repair
+            )
+            if not needs_repair:
+                stats["skipped"] += 1
+                continue
+            if limit is not None and stats["candidate_rows"] >= limit:
+                stats["status"] = "LIMIT_REACHED"
+                break
+            stats["candidate_rows"] += 1
+            try:
+                computed_context = {}
+                if needs_context_repair:
+                    sector = self._sample_sector(row.symbol, details, context, sector_cache)
+                    computed_context = self._strategy_context_snapshot(
+                        self.contexts.strategy_context(row.symbol, sector, row.signal_date)
+                    )
+                    stats["context_recomputed"] += 1
+                signal_diagnostics = {}
+                if needs_signal_diagnostic_repair:
+                    signal_diagnostics = self._signal_diagnostic_snapshot(row.symbol, row.signal_date)
+                    if signal_diagnostics:
+                        stats["signal_diagnostics_recomputed"] += 1
+            except Exception as exc:  # pragma: no cover - real-data repair should report and keep going
+                stats["failed"] += 1
+                if len(stats["errors"]) < 10:
+                    stats["errors"].append(
+                        {
+                            "sample_id": row.sample_id,
+                            "strategy_key": row.strategy_key,
+                            "symbol": row.symbol,
+                            "signal_date": row.signal_date,
+                            "error": str(exc),
+                        }
+                    )
+                continue
+
+            changed = False
+            breadth = self._first_not_none(existing_breadth, computed_context.get("market_breadth_60"))
+            if breadth is not None:
+                breadth = float(breadth)
+                if row.market_breadth_60 is None:
+                    row.market_breadth_60 = breadth
+                    stats["column_market_breadth_60_filled"] += 1
+                    changed = True
+                if details.get("market_breadth_60") is None:
+                    details["market_breadth_60"] = breadth
+                    stats["json_market_breadth_60_filled"] += 1
+                    changed = True
+                if context.get("market_breadth_60") is None:
+                    context["market_breadth_60"] = breadth
+                    stats["json_context_fields_filled"] += 1
+                    changed = True
+
+            for key in self.CONTEXT_REPAIR_FIELDS:
+                if key == "market_breadth_60" or context.get(key) is not None:
+                    continue
+                value = computed_context.get(key)
+                if value is None:
+                    continue
+                context[key] = value
+                stats["json_context_fields_filled"] += 1
+                changed = True
+
+            for key in self.SIGNAL_DIAGNOSTIC_REPAIR_FIELDS:
+                if context.get(key) is not None:
+                    continue
+                value = signal_diagnostics.get(key)
+                if value is None:
+                    continue
+                context[key] = value
+                stats["json_signal_diagnostic_fields_filled"] += 1
+                changed = True
+
+            route_regime = self._first_not_none(row.route_regime, details.get("route_regime"), context.get("route_regime"))
+            if route_regime is not None:
+                if row.route_regime is None:
+                    row.route_regime = str(route_regime)
+                    stats["route_regime_filled"] += 1
+                    changed = True
+                if details.get("route_regime") is None:
+                    details["route_regime"] = str(route_regime)
+                    stats["route_regime_filled"] += 1
+                    changed = True
+                if context.get("route_regime") is not None and context.get("route_regime") != str(route_regime):
+                    context["route_regime"] = str(route_regime)
+                    stats["route_regime_mismatch_repaired"] += 1
+                    changed = True
+
+            if changed:
+                details["strategy_context"] = context
+                row.details_json = details
+                stats["updated"] += 1
+            else:
+                stats["skipped"] += 1
+
+        self.db.commit()
+        if stats["failed"] and not stats["updated"]:
+            stats["status"] = "FAILED"
+        return stats
 
     def backfill(
         self,
@@ -78,7 +297,12 @@ class StrategyResearchService:
         plan: StrategyBackfillPlan | None = None,
         symbol_order: str = "ranked",
         anchor_start: Any | None = None,
+        time_budget_seconds: float | None = None,
+        preload_cross_sections: int | None = None,
+        anchor_eval_limit: int | None = None,
+        anchor_eval_offset: int | None = None,
     ) -> dict:
+        started_at = time.monotonic()
         plan = plan or self.prepare_backfill_plan(
             target_per_strategy=target_per_strategy,
             anchor_count=anchor_count,
@@ -105,6 +329,11 @@ class StrategyResearchService:
         strategies = plan.strategies
         anchor_dates = plan.anchor_dates
         runnable_anchor_dates = plan.runnable_anchor_dates
+        evaluated_anchor_dates = self._limited_anchor_dates(
+            runnable_anchor_dates,
+            anchor_eval_limit,
+            anchor_eval_offset=anchor_eval_offset,
+        )
         totals = plan.totals
         anchor_totals = plan.anchor_totals
         used_symbols = plan.used_symbols
@@ -120,10 +349,71 @@ class StrategyResearchService:
         if all(complete(key) for key in strategies):
             return self._summary(0, 0, anchor_dates, target, strategies, totals)
 
-        per_anchor_target = ceil(target / max(1, len(runnable_anchor_dates)))
+        sample_counts_before = dict(totals)
+
+        def budget_reached() -> bool:
+            return time_budget_seconds is not None and time.monotonic() - started_at >= max(0.0, time_budget_seconds)
+
+        def build_summary(
+            *,
+            created: int,
+            evaluated_symbols: int,
+            last_evaluated_symbol: str | None,
+            last_selected_symbol: str | None,
+            selected_symbols: list[str],
+            context_preload: dict[str, int] | None,
+            time_budget_reached: bool,
+        ) -> dict:
+            summary = self._summary(created, evaluated_symbols, anchor_dates, target, strategies, totals)
+            summary.update(
+                {
+                    "max_symbols": max_symbols,
+                    "symbol_after": symbol_after,
+                    "last_evaluated_symbol": last_evaluated_symbol,
+                    "last_selected_symbol": last_selected_symbol,
+                    "next_symbol_after": last_evaluated_symbol if time_budget_reached else last_selected_symbol,
+                    "has_more_symbols": bool(
+                        (time_budget_reached or (max_symbols and len(selected_symbols) >= max_symbols))
+                        and not all(complete(key) for key in strategies)
+                    ),
+                    "strategy_samples_before": {key: sample_counts_before.get(key, 0) for key in sorted(strategies)},
+                    "runnable_anchor_dates": runnable_anchor_dates,
+                    "evaluated_anchor_dates": evaluated_anchor_dates,
+                    "anchor_eval_limit": anchor_eval_limit,
+                    "anchor_eval_offset": anchor_eval_offset,
+                    "context_preload": context_preload
+                    or {"route_dates": 0, "cross_section_dates": 0, "cross_section_pending_dates": 0},
+                    "preload_cross_sections": preload_cross_sections,
+                    "time_budget_seconds": time_budget_seconds,
+                    "time_budget_reached": time_budget_reached,
+                    "elapsed_seconds": time.monotonic() - started_at,
+                }
+            )
+            if time_budget_reached:
+                summary["stop_reason"] = "TIME_BUDGET_REACHED"
+            return summary
+
+        per_anchor_target = ceil(target / max(1, len(evaluated_anchor_dates)))
+        context_preload = self._preload_research_contexts(
+            evaluated_anchor_dates,
+            started_at=started_at,
+            time_budget_seconds=time_budget_seconds,
+            cross_section_limit=preload_cross_sections,
+        )
+        if budget_reached():
+            self.db.commit()
+            return build_summary(
+                created=0,
+                evaluated_symbols=0,
+                last_evaluated_symbol=None,
+                last_selected_symbol=None,
+                selected_symbols=[],
+                context_preload=context_preload,
+                time_budget_reached=True,
+            )
         rows, selected_symbols = self._history_rows(
-            min(runnable_anchor_dates),
-            max(runnable_anchor_dates),
+            min(evaluated_anchor_dates),
+            max(evaluated_anchor_dates),
             limit=max_symbols,
             symbol_after=symbol_after,
             allowed_sector_groups=plan.allowed_sector_groups,
@@ -133,7 +423,18 @@ class StrategyResearchService:
         evaluated_symbols = 0
         last_evaluated_symbol = None
         last_selected_symbol = max(selected_symbols) if selected_symbols else None
-        sample_counts_before = dict(totals)
+        time_budget_reached = budget_reached()
+        if time_budget_reached:
+            self.db.commit()
+            return build_summary(
+                created=created,
+                evaluated_symbols=evaluated_symbols,
+                last_evaluated_symbol=last_evaluated_symbol,
+                last_selected_symbol=last_selected_symbol,
+                selected_symbols=selected_symbols,
+                context_preload=context_preload,
+                time_budget_reached=True,
+            )
         for symbol, sector, frame in rows:
             evaluated_symbols += 1
             last_evaluated_symbol = symbol
@@ -141,15 +442,16 @@ class StrategyResearchService:
             if plan.allowed_sector_groups and sector_group not in plan.allowed_sector_groups:
                 continue
             date_positions = {value: index for index, value in enumerate(frame["trade_date"].tolist())}
-            positions = [date_positions[value] for value in runnable_anchor_dates if value in date_positions]
-            context_map = {
-                frame["trade_date"].iloc[position]: self.contexts.strategy_context(
-                    symbol,
-                    sector,
-                    frame["trade_date"].iloc[position],
-                )
-                for position in positions
-            }
+            positions = [date_positions[value] for value in evaluated_anchor_dates if value in date_positions]
+            context_map = {}
+            for position in positions:
+                if budget_reached():
+                    time_budget_reached = True
+                    break
+                trade_date = frame["trade_date"].iloc[position]
+                context_map[trade_date] = self.contexts.strategy_context(symbol, sector, trade_date)
+            if time_budget_reached:
+                break
             for sample in self.replay_symbol(symbol, frame, positions, contexts=context_map):
                 key = sample["strategy_key"]
                 if key not in strategies or complete(key) or symbol in used_symbols[key]:
@@ -169,23 +471,19 @@ class StrategyResearchService:
                     self.db.flush()
             if all(complete(key) for key in strategies):
                 break
+            if budget_reached():
+                time_budget_reached = True
+                break
         self.db.commit()
-        summary = self._summary(created, evaluated_symbols, anchor_dates, target, strategies, totals)
-        summary.update(
-            {
-                "max_symbols": max_symbols,
-                "symbol_after": symbol_after,
-                "last_evaluated_symbol": last_evaluated_symbol,
-                "last_selected_symbol": last_selected_symbol,
-                "next_symbol_after": last_selected_symbol,
-                "has_more_symbols": bool(
-                    max_symbols and len(selected_symbols) >= max_symbols and not all(complete(key) for key in strategies)
-                ),
-                "strategy_samples_before": {key: sample_counts_before.get(key, 0) for key in sorted(strategies)},
-                "runnable_anchor_dates": runnable_anchor_dates,
-            }
+        return build_summary(
+            created=created,
+            evaluated_symbols=evaluated_symbols,
+            last_evaluated_symbol=last_evaluated_symbol,
+            last_selected_symbol=last_selected_symbol,
+            selected_symbols=selected_symbols,
+            context_preload=context_preload,
+            time_budget_reached=time_budget_reached,
         )
-        return summary
 
     def prepare_backfill_plan(
         self,
@@ -320,6 +618,29 @@ class StrategyResearchService:
             )
         return True
 
+    @staticmethod
+    def _limited_anchor_dates(
+        runnable_anchor_dates: list[Any],
+        anchor_eval_limit: int | None,
+        *,
+        anchor_eval_offset: int | None = None,
+    ) -> list[Any]:
+        if not runnable_anchor_dates:
+            return []
+        offset = max(0, int(anchor_eval_offset or 0))
+        end = max(0, len(runnable_anchor_dates) - offset)
+        window = list(runnable_anchor_dates[:end])
+        if anchor_eval_limit is None or anchor_eval_limit <= 0 or anchor_eval_limit >= len(window):
+            return window
+        return list(window[-anchor_eval_limit:])
+
+    def _anchor_route(self, trade_date: Any) -> str:
+        route = self.contexts._route_cache.get(trade_date)
+        if route is None:
+            route = self.contexts.market.selection_route(trade_date)
+            self.contexts._route_cache[trade_date] = route
+        return str(route.get("route_regime") or self.profile.market_router.default_regime)
+
     def _anchor_matches_strategy_route_filters(self, trade_date: Any, strategies: set[str]) -> bool:
         for key in strategies:
             rule = self.profile.strategies.get(key)
@@ -339,14 +660,26 @@ class StrategyResearchService:
         anchor_count: int | None = None,
         symbol_order: str = "ranked",
         anchor_start: Any | None = None,
+        preload_cross_sections: int | None = None,
+        anchor_eval_limit: int | None = None,
+        anchor_eval_offset: int | None = None,
     ) -> dict[str, Any]:
         plan = self.prepare_backfill_plan(anchor_count=anchor_count, strategy_keys={strategy_key})
         plan.filter_anchor_start(anchor_start)
         if plan.status != "READY":
             return {"status": plan.status, "strategy_key": strategy_key}
+        evaluated_anchor_dates = self._limited_anchor_dates(
+            plan.runnable_anchor_dates,
+            anchor_eval_limit,
+            anchor_eval_offset=anchor_eval_offset,
+        )
+        context_preload = self._preload_research_contexts(
+            evaluated_anchor_dates,
+            cross_section_limit=preload_cross_sections,
+        )
         rows, selected_symbols = self._history_rows(
-            min(plan.runnable_anchor_dates),
-            max(plan.runnable_anchor_dates),
+            min(evaluated_anchor_dates),
+            max(evaluated_anchor_dates),
             limit=max(1, max_symbols),
             symbol_after=symbol_after,
             allowed_sector_groups=plan.allowed_sector_groups,
@@ -358,7 +691,7 @@ class StrategyResearchService:
         symbols: list[dict[str, Any]] = []
         for symbol, sector, frame in rows:
             date_positions = {value: index for index, value in enumerate(frame["trade_date"].tolist())}
-            positions = [date_positions[value] for value in plan.runnable_anchor_dates if value in date_positions]
+            positions = [date_positions[value] for value in evaluated_anchor_dates if value in date_positions]
             symbol_blockers: Counter[str] = Counter()
             symbol_matched = 0
             symbol_diagnosed = 0
@@ -409,6 +742,11 @@ class StrategyResearchService:
             },
             "symbols": symbols,
             "runnable_anchor_dates": plan.runnable_anchor_dates,
+            "evaluated_anchor_dates": evaluated_anchor_dates,
+            "anchor_eval_limit": anchor_eval_limit,
+            "anchor_eval_offset": anchor_eval_offset,
+            "preload_cross_sections": preload_cross_sections,
+            "context_preload": context_preload,
         }
 
     def experiment_trend_pullback_thresholds(
@@ -419,15 +757,29 @@ class StrategyResearchService:
         anchor_count: int | None = None,
         symbol_order: str = "ranked",
         anchor_start: Any | None = None,
+        preload_cross_sections: int | None = None,
+        anchor_eval_limit: int | None = None,
+        anchor_eval_offset: int | None = None,
+        time_budget_seconds: float | None = None,
     ) -> dict[str, Any]:
+        _ = time_budget_seconds
         strategy_key = "TREND_PULLBACK"
         plan = self.prepare_backfill_plan(anchor_count=anchor_count, strategy_keys={strategy_key})
         plan.filter_anchor_start(anchor_start)
         if plan.status != "READY":
             return {"status": plan.status, "strategy_key": strategy_key}
+        evaluated_anchor_dates = self._limited_anchor_dates(
+            plan.runnable_anchor_dates,
+            anchor_eval_limit,
+            anchor_eval_offset=anchor_eval_offset,
+        )
+        context_preload = self._preload_research_contexts(
+            evaluated_anchor_dates,
+            cross_section_limit=preload_cross_sections,
+        )
         rows, selected_symbols = self._history_rows(
-            min(plan.runnable_anchor_dates),
-            max(plan.runnable_anchor_dates),
+            min(evaluated_anchor_dates),
+            max(evaluated_anchor_dates),
             limit=max(1, max_symbols),
             symbol_after=symbol_after,
             allowed_sector_groups=plan.allowed_sector_groups,
@@ -480,58 +832,16 @@ class StrategyResearchService:
                 matched = 0
                 blockers: Counter[str] = Counter()
                 execution_blockers: Counter[str] = Counter()
-                for symbol, sector, frame in rows:
-                    date_positions = {value: index for index, value in enumerate(frame["trade_date"].tolist())}
-                    positions = [date_positions[value] for value in plan.runnable_anchor_dates if value in date_positions]
-                    context_map = {
-                        frame["trade_date"].iloc[position]: self.contexts.strategy_context(
-                            symbol,
-                            sector,
-                            frame["trade_date"].iloc[position],
-                        )
-                        for position in positions
-                    }
-                    for position in positions:
-                        history = frame.iloc[
-                            max(0, position - self.engine.target_bars + 1) : position + 1
-                        ].reset_index(drop=True)
-                        future = frame.iloc[
-                            position + 1 : position + self.profile.research.horizon_days + 1
-                        ].reset_index(drop=True)
-                        if len(history) < self.engine.minimum_bars or len(future) < self.profile.research.horizon_days:
-                            continue
-                        signal_date = history_date(history["trade_date"].iloc[-1])
-                        context = context_map[signal_date]
-                        diagnosis = next(
-                            item
-                            for item in self.engine.diagnose(history, context=context)
-                            if item["strategy_key"] == strategy_key
-                        )
-                        diagnosed += 1
-                        if not diagnosis.get("matched"):
-                            for item in diagnosis.get("failed_checks") or ["UNKNOWN"]:
-                                blockers[str(item)] += 1
-                            continue
-                        matched += 1
-                        signals = self.engine.analyze(
-                            history,
-                            context=context,
-                            include_shadow=True,
-                            allowed_strategy_keys={strategy_key},
-                        )
-                        signal = next((item for item in signals if item.strategy_key == strategy_key), None)
-                        if signal is None:
-                            execution_blockers["MATCHED_BUT_NO_SIGNAL"] += 1
-                            continue
-                        rejection_reason = self._sample_rejection_reason(signal, future)
-                        if rejection_reason:
-                            execution_blockers[rejection_reason] += 1
-                            continue
-                        sample = self._sample(symbol, signal, future, position)
-                        if sample:
-                            sample["sector"] = sector
-                            sample["shadow_exits"] = self._shadow_exit_variants(sample, future)
-                            samples.append(sample)
+                counters = self._collect_experiment_samples(
+                    rows=rows,
+                    anchor_dates=evaluated_anchor_dates,
+                    strategy_key=strategy_key,
+                    samples=samples,
+                    blockers=blockers,
+                    execution_blockers=execution_blockers,
+                )
+                diagnosed = counters["diagnosed"]
+                matched = counters["matched"]
                 managed_returns = [sample["managed_exit"]["return_pct"] for sample in samples]
                 output.append(
                     {
@@ -588,6 +898,1467 @@ class StrategyResearchService:
             "selected_symbols": selected_symbols,
             "experiments": output,
             "runnable_anchor_dates": plan.runnable_anchor_dates,
+            "evaluated_anchor_dates": evaluated_anchor_dates,
+            "anchor_eval_limit": anchor_eval_limit,
+            "anchor_eval_offset": anchor_eval_offset,
+            "preload_cross_sections": preload_cross_sections,
+            "context_preload": context_preload,
+        }
+
+    def experiment_weak_support_thresholds(
+        self,
+        *,
+        max_symbols: int = 5,
+        symbol_after: str | None = None,
+        anchor_count: int | None = None,
+        symbol_order: str = "ranked",
+        anchor_start: Any | None = None,
+        preload_cross_sections: int | None = None,
+        anchor_eval_limit: int | None = None,
+        anchor_eval_offset: int | None = None,
+        time_budget_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        _ = time_budget_seconds
+        strategy_key = "WEAK_SUPPORT_RECLAIM"
+        plan = self.prepare_backfill_plan(anchor_count=anchor_count, strategy_keys={strategy_key})
+        plan.filter_anchor_start(anchor_start)
+        if plan.status != "READY":
+            return {"status": plan.status, "strategy_key": strategy_key}
+        evaluated_anchor_dates = self._limited_anchor_dates(
+            plan.runnable_anchor_dates,
+            anchor_eval_limit,
+            anchor_eval_offset=anchor_eval_offset,
+        )
+        context_preload = self._preload_research_contexts(
+            evaluated_anchor_dates,
+            cross_section_limit=preload_cross_sections,
+        )
+        rows, selected_symbols = self._history_rows(
+            min(evaluated_anchor_dates),
+            max(evaluated_anchor_dates),
+            limit=max(1, max_symbols),
+            symbol_after=symbol_after,
+            allowed_sector_groups=plan.allowed_sector_groups,
+            order=symbol_order,
+        )
+        experiments = [
+            {"name": "baseline", "overrides": {}},
+            {"name": "lowvol_0_40_0_90", "overrides": {"minimum_lowvol_rank": 0.40, "maximum_lowvol_rank": 0.90}},
+            {"name": "rps_50_55", "overrides": {"minimum_rps_fast": 50.0, "minimum_rps_slow": 55.0}},
+            {"name": "support_0_010", "overrides": {"spring_support_tolerance": 0.010}},
+            {"name": "price_position_0_78", "overrides": {"maximum_price_position_60": 0.78}},
+            {
+                "name": "weak_balanced_relax",
+                "overrides": {
+                    "minimum_lowvol_rank": 0.40,
+                    "maximum_lowvol_rank": 0.90,
+                    "minimum_rps_fast": 50.0,
+                    "minimum_rps_slow": 55.0,
+                    "spring_support_tolerance": 0.010,
+                    "maximum_price_position_60": 0.78,
+                },
+            },
+        ]
+        output = []
+        for experiment in experiments:
+            with self._temporary_rule_overrides(strategy_key, experiment["overrides"]):
+                samples: list[dict[str, Any]] = []
+                blockers: Counter[str] = Counter()
+                execution_blockers: Counter[str] = Counter()
+                counters = self._collect_experiment_samples(
+                    rows=rows,
+                    anchor_dates=evaluated_anchor_dates,
+                    strategy_key=strategy_key,
+                    samples=samples,
+                    blockers=blockers,
+                    execution_blockers=execution_blockers,
+                )
+                managed_returns = [sample["managed_exit"]["return_pct"] for sample in samples]
+                output.append(
+                    {
+                        "name": experiment["name"],
+                        "overrides": experiment["overrides"],
+                        "diagnosed": counters["diagnosed"],
+                        "matched": counters["matched"],
+                        "sample_count": len(samples),
+                        "managed_win_rate": (
+                            sum(value > 0 for value in managed_returns) / len(managed_returns) * 100
+                            if managed_returns
+                            else None
+                        ),
+                        "managed_average_return": (
+                            sum(managed_returns) / len(managed_returns) if managed_returns else None
+                        ),
+                        "average_holding_days": (
+                            sum(sample["managed_exit"]["holding_days"] for sample in samples) / len(samples)
+                            if samples
+                            else None
+                        ),
+                        "top_blockers": dict(blockers.most_common(5)),
+                        "execution_blockers": dict(execution_blockers.most_common(5)),
+                        "sample_segments": self._sample_segments(samples),
+                        "shadow_exit_summary": self._shadow_exit_summary(samples),
+                        "shadow_filter_summary": self._shadow_filter_summary(samples),
+                        "samples": [
+                            {
+                                "symbol": sample["symbol"],
+                                "sector": sample.get("sector"),
+                                "signal_date": sample["signal_date"],
+                                "managed_return": sample["managed_exit"]["return_pct"],
+                                "holding_days": sample["managed_exit"]["holding_days"],
+                                "exit_reason": sample["managed_exit"]["exit_reason"],
+                                "strategy_context": sample.get("strategy_context") or {},
+                                "route_regime": (sample.get("strategy_context") or {}).get("route_regime"),
+                                "market_breadth_60": (sample.get("strategy_context") or {}).get("market_breadth_60"),
+                                "lowvol_rank": (sample.get("strategy_context") or {}).get("lowvol_rank"),
+                                "rps_fast": (sample.get("strategy_context") or {}).get("rps_fast"),
+                                "rps_slow": (sample.get("strategy_context") or {}).get("rps_slow"),
+                                "shadow_exits": sample.get("shadow_exits") or {},
+                            }
+                            for sample in samples
+                        ],
+                    }
+                )
+        return {
+            "status": "COMPLETED",
+            "strategy_key": strategy_key,
+            "max_symbols": max_symbols,
+            "symbol_after": symbol_after,
+            "next_symbol_after": max(selected_symbols) if selected_symbols else symbol_after,
+            "selected_symbols": selected_symbols,
+            "experiments": output,
+            "runnable_anchor_dates": plan.runnable_anchor_dates,
+            "evaluated_anchor_dates": evaluated_anchor_dates,
+            "anchor_eval_limit": anchor_eval_limit,
+            "anchor_eval_offset": anchor_eval_offset,
+            "preload_cross_sections": preload_cross_sections,
+            "context_preload": context_preload,
+        }
+
+    def experiment_weak_exit_filter(
+        self,
+        *,
+        max_symbols: int = 5,
+        symbol_after: str | None = None,
+        anchor_count: int | None = None,
+        symbol_order: str = "ranked",
+        anchor_start: Any | None = None,
+        preload_cross_sections: int | None = None,
+        anchor_eval_limit: int | None = None,
+        anchor_eval_offset: int | None = None,
+        time_budget_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        _ = (
+            max_symbols,
+            symbol_after,
+            anchor_count,
+            symbol_order,
+            preload_cross_sections,
+            anchor_eval_limit,
+            anchor_eval_offset,
+            time_budget_seconds,
+        )
+        strategy_key = "WEAK_SUPPORT_RECLAIM"
+        rows = list(
+            self.db.execute(
+                select(StrategyResearchSampleRecord).where(
+                    StrategyResearchSampleRecord.strategy_version == self.engine.VERSION,
+                    StrategyResearchSampleRecord.source_type == "HISTORICAL_REPLAY",
+                    StrategyResearchSampleRecord.strategy_key == strategy_key,
+                )
+            ).scalars()
+        )
+        rule = self.engine.profile.strategies[strategy_key]
+        rows = [row for row in rows if self._sample_matches_current_research_rule(row, rule)]
+        if anchor_start is not None:
+            rows = [row for row in rows if row.signal_date >= anchor_start]
+        rows.sort(key=lambda row: (row.signal_date, row.symbol, row.sample_id))
+
+        experiments = [
+            {
+                "name": "baseline_current_config",
+                "label": "当前 WEAK 正式条件",
+                "filters": {},
+                "exit_variant": "managed_exit",
+                "rows": rows,
+            },
+            {
+                "name": "loss5_break_5d_low",
+                "label": "当前 WEAK + 亏损5%且跌破5日低点早退",
+                "filters": {},
+                "exit_variant": "loss5_break_5d_low",
+                "rows": rows,
+            },
+            {
+                "name": "lowvol_045_075_rpsslow_80",
+                "label": "WEAK 低波0.45-0.75且慢RPS>=80",
+                "filters": {
+                    "minimum_lowvol_rank": 0.45,
+                    "maximum_lowvol_rank": 0.75,
+                    "minimum_rps_slow": 80.0,
+                },
+                "exit_variant": "managed_exit",
+                "rows": self._filter_records_by_context(
+                    rows,
+                    minimum_lowvol_rank=0.45,
+                    maximum_lowvol_rank=0.75,
+                    minimum_rps_slow=80.0,
+                ),
+            },
+            {
+                "name": "lowvol_045_075_rpsslow_80_loss5_break_5d_low",
+                "label": "WEAK 低波强RPS + loss5_break_5d_low",
+                "filters": {
+                    "minimum_lowvol_rank": 0.45,
+                    "maximum_lowvol_rank": 0.75,
+                    "minimum_rps_slow": 80.0,
+                },
+                "exit_variant": "loss5_break_5d_low",
+                "rows": self._filter_records_by_context(
+                    rows,
+                    minimum_lowvol_rank=0.45,
+                    maximum_lowvol_rank=0.75,
+                    minimum_rps_slow=80.0,
+                ),
+            },
+        ]
+
+        output = []
+        for experiment in experiments:
+            output.append(
+                self._weak_exit_filter_summary(
+                    experiment["name"],
+                    experiment["label"],
+                    experiment["rows"],
+                    filters=experiment["filters"],
+                    exit_variant=experiment["exit_variant"],
+                )
+            )
+
+        return {
+            "status": "COMPLETED",
+            "experiment_family": "WEAK_EXIT_FILTER",
+            "strategy_key": strategy_key,
+            "strategy_version": self.engine.VERSION,
+            "anchor_start": anchor_start,
+            "sample_count": len(rows),
+            "experiments": output,
+            "decision": self._weak_exit_filter_decision(output),
+        }
+
+    def experiment_trend_exit_replace(
+        self,
+        *,
+        max_symbols: int = 5,
+        symbol_after: str | None = None,
+        anchor_count: int | None = None,
+        symbol_order: str = "ranked",
+        anchor_start: Any | None = None,
+        preload_cross_sections: int | None = None,
+        anchor_eval_limit: int | None = None,
+        anchor_eval_offset: int | None = None,
+        time_budget_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        _ = (
+            max_symbols,
+            symbol_after,
+            anchor_count,
+            symbol_order,
+            preload_cross_sections,
+            anchor_eval_limit,
+            anchor_eval_offset,
+            time_budget_seconds,
+        )
+        strategy_key = "TREND_PULLBACK"
+        rows = list(
+            self.db.execute(
+                select(StrategyResearchSampleRecord).where(
+                    StrategyResearchSampleRecord.strategy_version == self.engine.VERSION,
+                    StrategyResearchSampleRecord.source_type == "HISTORICAL_REPLAY",
+                    StrategyResearchSampleRecord.strategy_key == strategy_key,
+                )
+            ).scalars()
+        )
+        rule = self.engine.profile.strategies[strategy_key]
+        rows = [row for row in rows if self._sample_matches_current_research_rule(row, rule)]
+        if anchor_start is not None:
+            rows = [row for row in rows if row.signal_date >= anchor_start]
+        rows.sort(key=lambda row: (row.signal_date, row.symbol, row.sample_id))
+        valid = [
+            (row, plan)
+            for row in rows
+            if (plan := self._record_exit_plan(row, "managed_exit")) is not None
+        ]
+        experiments = []
+        for execution_mode in self._trend_exit_replace_execution_modes():
+            replay = self._trend_exit_replace_capital_replay(valid, execution_mode=execution_mode)
+            experiments.append(
+                {
+                    "name": execution_mode,
+                    "label": self._trend_exit_replace_label(execution_mode),
+                    "capital_replay": replay,
+                    "research_gate": self._trend_exit_replace_research_gate(replay),
+                }
+            )
+        return {
+            "status": "COMPLETED",
+            "experiment_family": "TREND_EXIT_REPLACE",
+            "strategy_key": strategy_key,
+            "strategy_version": self.engine.VERSION,
+            "anchor_start": anchor_start,
+            "sample_count": len(rows),
+            "managed_sample_count": len(valid),
+            "baseline_metrics": self._record_metrics_for_pairs(valid),
+            "experiments": experiments,
+            "decision": self._trend_exit_replace_decision(experiments),
+            "note": "只读 TREND 退出/替换代理实验；不得直接修改正式策略、今日计划排序或自动交易边界。",
+        }
+
+    def experiment_complementary_candidates(
+        self,
+        *,
+        max_symbols: int = 5,
+        symbol_after: str | None = None,
+        anchor_count: int | None = None,
+        symbol_order: str = "ranked",
+        anchor_start: Any | None = None,
+        preload_cross_sections: int | None = None,
+        anchor_eval_limit: int | None = None,
+        anchor_eval_offset: int | None = None,
+        time_budget_seconds: float | None = None,
+        candidate_keys: set[str] | None = None,
+        symbol_limit: int | None = None,
+    ) -> dict[str, Any]:
+        started_at = time.monotonic()
+
+        def budget_reached() -> bool:
+            return time_budget_seconds is not None and time.monotonic() - started_at >= max(0.0, time_budget_seconds)
+
+        plan = self.prepare_backfill_plan(
+            anchor_count=anchor_count,
+            strategy_keys={"TREND_PULLBACK", "WEAK_SUPPORT_RECLAIM"},
+        )
+        plan.filter_anchor_start(anchor_start)
+        if plan.status != "READY":
+            return {"status": plan.status, "experiment_family": "COMPLEMENTARY_CANDIDATES"}
+        self._preload_selection_routes(plan.anchor_dates)
+        route_candidates = [
+            value
+            for value in plan.anchor_dates
+            if self._anchor_route(value) in {"REPAIR", "EXPANSION"}
+        ]
+        evaluated_anchor_dates = self._limited_anchor_dates(
+            route_candidates,
+            anchor_eval_limit,
+            anchor_eval_offset=anchor_eval_offset,
+        )
+        if not evaluated_anchor_dates:
+            return {
+                "status": "NO_RUNNABLE_ANCHOR",
+                "experiment_family": "COMPLEMENTARY_CANDIDATES",
+                "runnable_anchor_dates": plan.runnable_anchor_dates,
+                "evaluated_anchor_dates": [],
+                "symbol_limit": symbol_limit,
+                "anchor_eval_limit": anchor_eval_limit,
+                "anchor_eval_offset": anchor_eval_offset,
+                "time_budget_seconds": time_budget_seconds,
+                "time_budget_reached": budget_reached(),
+                "elapsed_seconds": time.monotonic() - started_at,
+            }
+        context_preload = self._preload_research_contexts(
+            evaluated_anchor_dates,
+            started_at=started_at,
+            time_budget_seconds=time_budget_seconds,
+            cross_section_limit=preload_cross_sections,
+        )
+        time_budget_reached = budget_reached()
+        if time_budget_reached:
+            return {
+                "status": "COMPLETED",
+                "experiment_family": "COMPLEMENTARY_CANDIDATES",
+                "max_symbols": max_symbols,
+                "symbol_limit": symbol_limit,
+                "symbol_after": symbol_after,
+                "next_symbol_after": symbol_after,
+                "selected_symbols": [],
+                "source_selected_symbols": [],
+                "experiments": [],
+                "runnable_anchor_dates": plan.runnable_anchor_dates,
+                "evaluated_anchor_dates": evaluated_anchor_dates,
+                "anchor_eval_limit": anchor_eval_limit,
+                "anchor_eval_offset": anchor_eval_offset,
+                "preload_cross_sections": preload_cross_sections,
+                "context_preload": context_preload,
+                "time_budget_seconds": time_budget_seconds,
+                "time_budget_reached": True,
+                "stop_reason": "TIME_BUDGET_REACHED",
+                "elapsed_seconds": time.monotonic() - started_at,
+            }
+        rows, selected_symbols = self._history_rows(
+            min(evaluated_anchor_dates),
+            max(evaluated_anchor_dates),
+            limit=max(1, max_symbols),
+            symbol_after=symbol_after,
+            allowed_sector_groups=None,
+            order=symbol_order,
+        )
+        source_selected_symbols = list(selected_symbols)
+        if symbol_limit is not None and symbol_limit > 0:
+            rows = rows[:symbol_limit]
+            selected_symbols = selected_symbols[:symbol_limit]
+        specs = [
+            CandidateExperimentSpec(
+                key="REPAIR_MA_RECLAIM",
+                label="修复路由均线收回",
+                route_regimes=("REPAIR",),
+                stop_buffer_pct=0.07,
+                take_profit_r_multiple=1.8,
+            ),
+            CandidateExperimentSpec(
+                key="EXPANSION_RS_PULLBACK",
+                label="扩张路由强势回踩",
+                route_regimes=("EXPANSION",),
+                stop_buffer_pct=0.075,
+                take_profit_r_multiple=1.8,
+            ),
+            CandidateExperimentSpec(
+                key="REPAIR_CORE_RS_RECLAIM",
+                label="修复路由核心强RS收回",
+                route_regimes=("REPAIR",),
+                stop_buffer_pct=0.07,
+                take_profit_r_multiple=1.8,
+                allowed_sector_groups=("科技成长", "先进制造", "周期资源"),
+                minimum_rps_slow=90.0,
+                minimum_lowvol_rank=0.25,
+                maximum_lowvol_rank=0.65,
+            ),
+            CandidateExperimentSpec(
+                key="EXPANSION_CORE_RS_PULLBACK",
+                label="扩张路由核心强RS回踩",
+                route_regimes=("EXPANSION",),
+                stop_buffer_pct=0.075,
+                take_profit_r_multiple=1.8,
+                allowed_sector_groups=("科技成长", "先进制造", "周期资源"),
+                minimum_rps_slow=90.0,
+                minimum_lowvol_rank=0.25,
+                maximum_lowvol_rank=0.55,
+            ),
+            CandidateExperimentSpec(
+                key="EXPANSION_ELECTRICAL_CORE_PULLBACK",
+                label="扩张路由电气设备强RS回踩",
+                route_regimes=("EXPANSION",),
+                stop_buffer_pct=0.075,
+                take_profit_r_multiple=1.8,
+                allowed_sectors=("电气设备",),
+                minimum_rps_slow=90.0,
+                minimum_lowvol_rank=0.20,
+                maximum_lowvol_rank=0.40,
+            ),
+            CandidateExperimentSpec(
+                key="EXPANSION_MEDICAL_LOWVOL_PULLBACK",
+                label="扩张路由医药低波回踩",
+                route_regimes=("EXPANSION",),
+                stop_buffer_pct=0.075,
+                take_profit_r_multiple=1.8,
+                allowed_sector_groups=("医药健康",),
+                minimum_lowvol_rank=0.35,
+                maximum_lowvol_rank=0.55,
+            ),
+            CandidateExperimentSpec(
+                key="EXPANSION_FILTERED_LOWVOL_MID",
+                label="扩张路由中低波过滤回踩",
+                route_regimes=("EXPANSION",),
+                stop_buffer_pct=0.075,
+                take_profit_r_multiple=1.8,
+                excluded_sector_groups=("综合行业", "公用运输"),
+                minimum_lowvol_rank=0.35,
+                maximum_lowvol_rank=0.55,
+                minimum_rps_fast=80.0,
+                minimum_rps_slow=80.0,
+            ),
+            CandidateExperimentSpec(
+                key="EXPANSION_CYCLICAL_RPS80_LOWVOL_PULLBACK",
+                label="扩张路由周期资源RPS80中低波回踩",
+                route_regimes=("EXPANSION",),
+                stop_buffer_pct=0.075,
+                take_profit_r_multiple=1.8,
+                allowed_sector_groups=("周期资源",),
+                minimum_lowvol_rank=0.35,
+                maximum_lowvol_rank=0.55,
+                minimum_rps_fast=80.0,
+                maximum_rps_fast=90.0,
+                minimum_rps_slow=80.0,
+                maximum_rps_slow=90.0,
+            ),
+            CandidateExperimentSpec(
+                key="EXPANSION_CYCLICAL_RPS75_LOWVOL_BAND_PULLBACK",
+                label="扩张路由周期资源RPS75低波带回踩",
+                route_regimes=("EXPANSION",),
+                stop_buffer_pct=0.075,
+                take_profit_r_multiple=1.8,
+                allowed_sector_groups=("周期资源",),
+                minimum_lowvol_rank=0.30,
+                maximum_lowvol_rank=0.60,
+                minimum_rps_fast=75.0,
+                maximum_rps_fast=90.0,
+                minimum_rps_slow=75.0,
+                maximum_rps_slow=90.0,
+            ),
+            CandidateExperimentSpec(
+                key="EXPANSION_FILTERED_MEDICAL_LOWVOL",
+                label="扩张路由医药低波RS过滤回踩",
+                route_regimes=("EXPANSION",),
+                stop_buffer_pct=0.075,
+                take_profit_r_multiple=1.8,
+                allowed_sector_groups=("医药健康",),
+                minimum_lowvol_rank=0.35,
+                maximum_lowvol_rank=0.55,
+                minimum_rps_slow=80.0,
+            ),
+            CandidateExperimentSpec(
+                key="REPAIR_FILTERED_LOWVOL_RPS",
+                label="修复路由低波中强RS过滤收回",
+                route_regimes=("REPAIR",),
+                stop_buffer_pct=0.07,
+                take_profit_r_multiple=1.8,
+                minimum_lowvol_rank=0.25,
+                maximum_lowvol_rank=0.35,
+                minimum_rps_slow=80.0,
+                maximum_rps_slow=90.0,
+            ),
+            CandidateExperimentSpec(
+                key="REPAIR_STRONG_LOWVOL_RECLAIM",
+                label="修复路由强RS低波收回",
+                route_regimes=("REPAIR",),
+                stop_buffer_pct=0.07,
+                take_profit_r_multiple=1.8,
+                minimum_lowvol_rank=0.20,
+                maximum_lowvol_rank=0.60,
+                minimum_rps_fast=60.0,
+                minimum_rps_slow=80.0,
+            ),
+        ]
+        if candidate_keys:
+            normalized_candidate_keys = {str(value).upper() for value in candidate_keys if str(value).strip()}
+            specs = [spec for spec in specs if spec.key.upper() in normalized_candidate_keys]
+            if not specs:
+                return {
+                    "status": "NO_MATCHING_CANDIDATE_SPEC",
+                    "experiment_family": "COMPLEMENTARY_CANDIDATES",
+                    "candidate_keys": sorted(normalized_candidate_keys),
+                    "max_symbols": max_symbols,
+                    "symbol_limit": symbol_limit,
+                    "symbol_after": symbol_after,
+                    "selected_symbols": selected_symbols,
+                    "source_selected_symbols": source_selected_symbols,
+                    "experiments": [],
+                    "runnable_anchor_dates": plan.runnable_anchor_dates,
+                    "evaluated_anchor_dates": evaluated_anchor_dates,
+                    "anchor_eval_limit": anchor_eval_limit,
+                    "anchor_eval_offset": anchor_eval_offset,
+                    "preload_cross_sections": preload_cross_sections,
+                    "context_preload": context_preload,
+                    "time_budget_seconds": time_budget_seconds,
+                    "time_budget_reached": time_budget_reached,
+                    "elapsed_seconds": time.monotonic() - started_at,
+                }
+        spec_states: dict[str, dict[str, Any]] = {
+            spec.key: {
+                "spec": spec,
+                "samples": [],
+                "diagnosed": 0,
+                "matched": 0,
+                "blockers": Counter(),
+                "execution_blockers": Counter(),
+            }
+            for spec in specs
+        }
+        last_evaluated_symbol: str | None = None
+        for symbol, sector, frame in rows:
+            if budget_reached():
+                time_budget_reached = True
+                break
+            last_evaluated_symbol = symbol
+            date_positions = {value: index for index, value in enumerate(frame["trade_date"].tolist())}
+            positions = [date_positions[value] for value in evaluated_anchor_dates if value in date_positions]
+            context_map = {}
+            for position in positions:
+                if budget_reached():
+                    time_budget_reached = True
+                    break
+                trade_date = frame["trade_date"].iloc[position]
+                context_map[trade_date] = self.contexts.strategy_context(symbol, sector, trade_date)
+            if time_budget_reached:
+                break
+            for position in positions:
+                if budget_reached():
+                    time_budget_reached = True
+                    break
+                history = frame.iloc[max(0, position - self.engine.target_bars + 1) : position + 1].reset_index(
+                    drop=True
+                )
+                future = frame.iloc[position + 1 : position + self.profile.research.horizon_days + 1].reset_index(
+                    drop=True
+                )
+                if len(history) < self.engine.minimum_bars or len(future) < self.profile.research.horizon_days:
+                    continue
+                signal_date = history_date(history["trade_date"].iloc[-1])
+                context = context_map[signal_date]
+                for spec in specs:
+                    if budget_reached():
+                        time_budget_reached = True
+                        break
+                    state = spec_states[spec.key]
+                    state["diagnosed"] += 1
+                    signal, failed_checks = self._complementary_candidate_signal(
+                        spec,
+                        symbol=symbol,
+                        sector=sector,
+                        history=history,
+                        context=context,
+                    )
+                    if signal is None:
+                        for item in failed_checks or ["UNKNOWN"]:
+                            state["blockers"][str(item)] += 1
+                        continue
+                    state["matched"] += 1
+                    rejection_reason = self._sample_rejection_reason(signal, future)
+                    if rejection_reason:
+                        state["execution_blockers"][rejection_reason] += 1
+                        continue
+                    sample = self._sample(symbol, signal, future, position)
+                    if sample:
+                        sample["sector"] = sector
+                        sample["shadow_exits"] = self._shadow_exit_variants(sample, future)
+                        state["samples"].append(sample)
+                if time_budget_reached:
+                    break
+            if time_budget_reached:
+                break
+        output = [
+            self._candidate_experiment_summary(
+                state["spec"],
+                state["samples"],
+                state["diagnosed"],
+                state["matched"],
+                state["blockers"],
+                state["execution_blockers"],
+            )
+            for state in spec_states.values()
+            if state["diagnosed"] or state["matched"] or state["samples"]
+        ]
+        return {
+            "status": "COMPLETED",
+            "experiment_family": "COMPLEMENTARY_CANDIDATES",
+            "max_symbols": max_symbols,
+            "symbol_limit": symbol_limit,
+            "symbol_after": symbol_after,
+            "candidate_keys": sorted(candidate_keys) if candidate_keys else None,
+            "last_evaluated_symbol": last_evaluated_symbol,
+            "next_symbol_after": last_evaluated_symbol if time_budget_reached else max(selected_symbols) if selected_symbols else symbol_after,
+            "selected_symbols": selected_symbols,
+            "source_selected_symbols": source_selected_symbols,
+            "experiments": output,
+            "runnable_anchor_dates": plan.runnable_anchor_dates,
+            "evaluated_anchor_dates": evaluated_anchor_dates,
+            "anchor_eval_limit": anchor_eval_limit,
+            "anchor_eval_offset": anchor_eval_offset,
+            "preload_cross_sections": preload_cross_sections,
+            "context_preload": context_preload,
+            "time_budget_seconds": time_budget_seconds,
+            "time_budget_reached": time_budget_reached,
+            "stop_reason": "TIME_BUDGET_REACHED" if time_budget_reached else None,
+            "elapsed_seconds": time.monotonic() - started_at,
+        }
+
+    def _collect_experiment_samples(
+        self,
+        *,
+        rows: list[tuple[str, str, pd.DataFrame]],
+        anchor_dates: list[Any],
+        strategy_key: str,
+        samples: list[dict[str, Any]],
+        blockers: Counter[str],
+        execution_blockers: Counter[str],
+    ) -> dict[str, int]:
+        diagnosed = 0
+        matched = 0
+        for symbol, sector, frame in rows:
+            date_positions = {value: index for index, value in enumerate(frame["trade_date"].tolist())}
+            positions = [date_positions[value] for value in anchor_dates if value in date_positions]
+            context_map = {
+                frame["trade_date"].iloc[position]: self.contexts.strategy_context(
+                    symbol,
+                    sector,
+                    frame["trade_date"].iloc[position],
+                )
+                for position in positions
+            }
+            for position in positions:
+                history = frame.iloc[max(0, position - self.engine.target_bars + 1) : position + 1].reset_index(
+                    drop=True
+                )
+                future = frame.iloc[position + 1 : position + self.profile.research.horizon_days + 1].reset_index(
+                    drop=True
+                )
+                if len(history) < self.engine.minimum_bars or len(future) < self.profile.research.horizon_days:
+                    continue
+                signal_date = history_date(history["trade_date"].iloc[-1])
+                context = context_map[signal_date]
+                diagnosis = next(
+                    item
+                    for item in self.engine.diagnose(history, context=context)
+                    if item["strategy_key"] == strategy_key
+                )
+                diagnosed += 1
+                if not diagnosis.get("matched"):
+                    for item in diagnosis.get("failed_checks") or ["UNKNOWN"]:
+                        blockers[str(item)] += 1
+                    continue
+                matched += 1
+                signals = self.engine.analyze(
+                    history,
+                    context=context,
+                    include_shadow=True,
+                    allowed_strategy_keys={strategy_key},
+                )
+                signal = next((item for item in signals if item.strategy_key == strategy_key), None)
+                if signal is None:
+                    execution_blockers["MATCHED_BUT_NO_SIGNAL"] += 1
+                    continue
+                rejection_reason = self._sample_rejection_reason(signal, future)
+                if rejection_reason:
+                    execution_blockers[rejection_reason] += 1
+                    continue
+                sample = self._sample(symbol, signal, future, position)
+                if sample:
+                    sample["sector"] = sector
+                    sample["shadow_exits"] = self._shadow_exit_variants(sample, future)
+                    samples.append(sample)
+        return {"diagnosed": diagnosed, "matched": matched}
+
+    def _complementary_candidate_signal(
+        self,
+        spec: CandidateExperimentSpec,
+        *,
+        symbol: str,
+        sector: str | None,
+        history: pd.DataFrame,
+        context: StrategyContext,
+    ) -> tuple[Any | None, list[str]]:
+        features = self._complementary_candidate_features(history)
+        failed: list[str] = []
+        if context.route_regime not in set(spec.route_regimes):
+            failed.append(f"当前市场路由{context.route_regime}不属于候选路由")
+        if spec.allowed_sector_groups and context.sector_group not in set(spec.allowed_sector_groups):
+            failed.append(f"行业组{context.sector_group}不属于候选核心行业")
+        if spec.excluded_sector_groups and context.sector_group in set(spec.excluded_sector_groups):
+            failed.append(f"行业组{context.sector_group}属于候选排除行业组")
+        if spec.allowed_sectors and sector not in set(spec.allowed_sectors):
+            failed.append(f"行业{sector or 'UNKNOWN'}不属于候选行业")
+        if spec.excluded_sectors and sector in set(spec.excluded_sectors):
+            failed.append(f"行业{sector or 'UNKNOWN'}属于候选排除行业")
+        if spec.minimum_rps_fast is not None and context.rps_fast < spec.minimum_rps_fast:
+            failed.append("短周期相对强度未达过滤阈值")
+        if spec.maximum_rps_fast is not None and context.rps_fast > spec.maximum_rps_fast:
+            failed.append("短周期相对强度超过过滤上限")
+        if spec.minimum_rps_slow is not None and context.rps_slow < spec.minimum_rps_slow:
+            failed.append("中周期相对强度未达强化阈值")
+        if spec.maximum_rps_slow is not None and context.rps_slow > spec.maximum_rps_slow:
+            failed.append("中周期相对强度超过过滤上限")
+        if spec.minimum_lowvol_rank is not None and context.lowvol_rank < spec.minimum_lowvol_rank:
+            failed.append("低波分位过低")
+        if spec.maximum_lowvol_rank is not None and context.lowvol_rank > spec.maximum_lowvol_rank:
+            failed.append("低波分位过高")
+        if (
+            spec.minimum_market_breadth_60 is not None
+            and context.market_breadth_60 < spec.minimum_market_breadth_60
+        ):
+            failed.append("市场宽度未达过滤阈值")
+        if (
+            spec.maximum_market_breadth_60 is not None
+            and context.market_breadth_60 > spec.maximum_market_breadth_60
+        ):
+            failed.append("市场宽度超过过滤上限")
+        if spec.key.startswith("REPAIR_"):
+            failed.extend(self._repair_candidate_failures(features, context))
+        elif spec.key.startswith("EXPANSION_"):
+            failed.extend(self._expansion_candidate_failures(features, context, spec))
+        else:
+            failed.append("未知互补候选")
+        if failed:
+            return None, failed
+        reference_price = float(history["close"].iloc[-1])
+        stop_loss = reference_price * (1 - spec.stop_buffer_pct)
+        take_profit_1 = reference_price * (1 + spec.stop_buffer_pct * spec.take_profit_r_multiple)
+        score = self._complementary_candidate_score(spec, features, context)
+        strategy_context = {
+            "route_regime": context.route_regime,
+            "market_breadth_60": context.market_breadth_60,
+            "rps_fast": context.rps_fast,
+            "rps_slow": context.rps_slow,
+            "lowvol_rank": context.lowvol_rank,
+            "sector_group": context.sector_group,
+            "sector": sector,
+            "candidate_family": spec.key,
+            **features,
+        }
+        signal = SimpleNamespace(
+            strategy_key=spec.key,
+            strategy_version=f"{self.engine.VERSION}-candidate",
+            score=score,
+            status="RESEARCH_ONLY",
+            reference_price=reference_price,
+            entry_low=reference_price * self.profile.signal_plan.entry_low_multiplier,
+            entry_high=reference_price * self.profile.signal_plan.entry_high_multiplier,
+            stop_loss=stop_loss,
+            take_profit_1=take_profit_1,
+            take_profit_2=reference_price * (1 + spec.stop_buffer_pct * self.profile.signal_plan.take_profit_2_r_multiple),
+            max_holding_days=self.profile.research.horizon_days,
+            reasons=[spec.label, f"路由={context.route_regime}", "仅用于离线互补研究"],
+            counter_evidence=[],
+            features={
+                "trade_date": history_date(history["trade_date"].iloc[-1]),
+                "history_bars": len(history),
+                "strategy_context": strategy_context,
+            },
+        )
+        return signal, []
+
+    def _complementary_candidate_features(self, history: pd.DataFrame) -> dict[str, float | bool]:
+        close = history["close"].astype(float)
+        high = history["high"].astype(float)
+        low = history["low"].astype(float)
+        volume = history["volume"].astype(float)
+        ma20 = close.rolling(self.profile.indicators.trend_ma).mean()
+        ma50 = close.rolling(self.profile.indicators.medium_ma).mean()
+        ma120 = close.rolling(self.profile.data.minimum_bars).mean()
+        high60 = float(high.tail(self.profile.indicators.structure_window).max())
+        low60 = float(low.tail(self.profile.indicators.structure_window).min())
+        close_now = float(close.iloc[-1])
+        volume60 = float(volume.tail(60).mean()) if len(volume) >= 60 else 0.0
+        return {
+            "close": close_now,
+            "ma20": float(ma20.iloc[-1]),
+            "ma50": float(ma50.iloc[-1]),
+            "ma120": float(ma120.iloc[-1]),
+            "above_ma20": bool(close_now > float(ma20.iloc[-1])),
+            "above_ma50": bool(close_now > float(ma50.iloc[-1])),
+            "above_ma120": bool(close_now > float(ma120.iloc[-1])),
+            "drawdown_60": close_now / high60 - 1 if high60 > 0 else 0.0,
+            "price_position_60": (close_now - low60) / (high60 - low60) if high60 > low60 else 0.5,
+            "support20": float(low.tail(self.profile.indicators.support_window).min()),
+            "volume_ratio_5_60": float(volume.tail(5).mean() / volume60) if volume60 > 0 else 1.0,
+        }
+
+    @staticmethod
+    def _repair_candidate_failures(features: dict[str, Any], context: StrategyContext) -> list[str]:
+        checks = [
+            ("收回二十日均线", features["above_ma20"]),
+            ("接近或收回五十日均线", features["close"] >= features["ma50"] * 0.985),
+            ("短周期相对强度修复", context.rps_fast >= 55),
+            ("中周期相对强度不弱", context.rps_slow >= 50),
+            ("低波分位适中", 0.15 <= context.lowvol_rank <= 0.65),
+            ("六十日回撤处于修复区", -0.22 <= features["drawdown_60"] <= -0.03),
+            ("六十日区间位置不过热", features["price_position_60"] <= 0.72),
+            ("短期量能不过热", features["volume_ratio_5_60"] <= 1.8),
+        ]
+        return [label for label, passed in checks if not passed]
+
+    @staticmethod
+    def _expansion_candidate_failures(
+        features: dict[str, Any],
+        context: StrategyContext,
+        spec: CandidateExperimentSpec | None = None,
+    ) -> list[str]:
+        maximum_lowvol_rank = spec.maximum_lowvol_rank if spec and spec.maximum_lowvol_rank is not None else 0.55
+        checks = [
+            ("站上二十日均线", features["above_ma20"]),
+            ("站上五十日均线", features["above_ma50"]),
+            ("站上一百二十日均线", features["above_ma120"]),
+            ("短周期相对强度靠前", context.rps_fast >= 68),
+            ("中周期相对强度靠前", context.rps_slow >= 62),
+            ("低波趋势回踩区", 0.10 <= context.lowvol_rank <= maximum_lowvol_rank),
+            ("六十日回撤不过深", -0.18 <= features["drawdown_60"] <= 0.02),
+            ("短期量能不过热", features["volume_ratio_5_60"] <= 2.2),
+        ]
+        return [label for label, passed in checks if not passed]
+
+    @staticmethod
+    def _complementary_candidate_score(
+        spec: CandidateExperimentSpec,
+        features: dict[str, Any],
+        context: StrategyContext,
+    ) -> float:
+        base = 62.0 if spec.key.startswith("REPAIR_") else 64.0
+        return (
+            base
+            + min(max(context.rps_fast - 50, 0), 50) * 0.10
+            + min(max(context.rps_slow - 50, 0), 50) * 0.08
+            + max(0.0, 0.7 - float(context.lowvol_rank)) * 8
+            + max(0.0, 0.75 - float(features["price_position_60"])) * 5
+        )
+
+    def _candidate_experiment_summary(
+        self,
+        spec: CandidateExperimentSpec,
+        samples: list[dict[str, Any]],
+        diagnosed: int,
+        matched: int,
+        blockers: Counter[str],
+        execution_blockers: Counter[str],
+    ) -> dict[str, Any]:
+        managed_returns = [sample["managed_exit"]["return_pct"] for sample in samples]
+        return_20d = [sample["return_20d"] for sample in samples if sample.get("return_20d") is not None]
+        managed_win_rate = (
+            sum(value > 0 for value in managed_returns) / len(managed_returns) * 100
+            if managed_returns
+            else None
+        )
+        managed_average_return = sum(managed_returns) / len(managed_returns) if managed_returns else None
+        win_rate_20d = (sum(value > 0 for value in return_20d) / len(return_20d) * 100 if return_20d else None)
+        average_return_20d = sum(return_20d) / len(return_20d) if return_20d else None
+        concentration = self._sample_concentration(samples)
+        capital_replay = self._candidate_capital_replay(spec, samples)
+        period_slices = self._candidate_period_slices(samples)
+        regime_slices = self._candidate_regime_slices(samples)
+        research_gate = self._candidate_research_gate(
+            sample_count=len(samples),
+            managed_win_rate=managed_win_rate,
+            managed_average_return=managed_average_return,
+            average_return_20d=average_return_20d,
+            concentration=concentration,
+            period_slices=period_slices,
+            regime_slices=regime_slices,
+        )
+        return {
+            "name": spec.key,
+            "label": spec.label,
+            "route_regimes": list(spec.route_regimes),
+            "diagnosed": diagnosed,
+            "matched": matched,
+            "sample_count": len(samples),
+            "managed_win_rate": managed_win_rate,
+            "managed_average_return": managed_average_return,
+            "win_rate_20d": win_rate_20d,
+            "average_return_20d": average_return_20d,
+            "average_holding_days": (
+                sum(sample["managed_exit"]["holding_days"] for sample in samples) / len(samples)
+                if samples
+                else None
+            ),
+            "max_mae": min((sample["mae_pct"] for sample in samples), default=None),
+            "top_blockers": dict(blockers.most_common(8)),
+            "execution_blockers": dict(execution_blockers.most_common(5)),
+            "concentration": concentration,
+            "capital_replay": capital_replay,
+            "period_slices": period_slices,
+            "regime_slices": regime_slices,
+            "context_slices": self._candidate_context_slices(samples),
+            "research_gate": research_gate,
+            "sample_segments": self._sample_segments(samples),
+            "shadow_exit_summary": self._shadow_exit_summary(samples),
+            "samples": [
+                {
+                    "symbol": sample["symbol"],
+                    "sector": sample.get("sector"),
+                    "signal_date": sample["signal_date"],
+                    "managed_return": sample["managed_exit"]["return_pct"],
+                    "return_20d": sample.get("return_20d"),
+                    "holding_days": sample["managed_exit"]["holding_days"],
+                    "exit_reason": sample["managed_exit"]["exit_reason"],
+                    "strategy_context": sample.get("strategy_context") or {},
+                    "route_regime": (sample.get("strategy_context") or {}).get("route_regime"),
+                    "sector_group": (sample.get("strategy_context") or {}).get("sector_group"),
+                    "sector_strength": (sample.get("strategy_context") or {}).get("sector_strength"),
+                    "market_breadth_60": (sample.get("strategy_context") or {}).get("market_breadth_60"),
+                    "lowvol_rank": (sample.get("strategy_context") or {}).get("lowvol_rank"),
+                    "rps_fast": (sample.get("strategy_context") or {}).get("rps_fast"),
+                    "rps_slow": (sample.get("strategy_context") or {}).get("rps_slow"),
+                    "price_position_60": (sample.get("strategy_context") or {}).get("price_position_60"),
+                    "drawdown_60": (sample.get("strategy_context") or {}).get("drawdown_60"),
+                }
+                for sample in samples
+            ],
+        }
+
+    def _candidate_capital_replay(
+        self,
+        spec: CandidateExperimentSpec,
+        samples: list[dict[str, Any]],
+        *,
+        max_positions: int = 5,
+        daily_limit: int = 3,
+        include_examples: bool = True,
+    ) -> dict[str, Any]:
+        by_day: defaultdict[Any, list[dict[str, Any]]] = defaultdict(list)
+        for sample in samples:
+            by_day[self._candidate_sample_date(sample.get("signal_date"))].append(sample)
+        selected: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        skipped_details: list[dict[str, Any]] = []
+        open_positions: list[dict[str, Any]] = []
+        replacement_events: list[dict[str, Any]] = []
+        same_symbol_rollover_events: list[dict[str, Any]] = []
+        for signal_date in sorted(value for value in by_day if value is not None):
+            open_positions = [
+                item for item in open_positions
+                if self._candidate_sample_date(item.get("exit_date")) > signal_date
+            ]
+            selected_today = 0
+            ranked = sorted(
+                by_day[signal_date],
+                key=lambda item: self._candidate_rank_key(spec, item),
+                reverse=True,
+            )
+            for sample in ranked:
+                if selected_today >= daily_limit:
+                    skipped.append(sample)
+                    skipped_details.append(
+                        self._candidate_skip_detail(
+                            spec,
+                            sample,
+                            reason="DAILY_LIMIT",
+                            selected_today=selected_today,
+                            open_positions=open_positions,
+                        )
+                    )
+                    continue
+                duplicate_position = self._candidate_same_symbol_position(open_positions, sample)
+                if duplicate_position:
+                    same_symbol_rollover_events.append(
+                        self._candidate_same_symbol_rollover_event(spec, sample, duplicate_position)
+                    )
+                    skipped.append(sample)
+                    skipped_details.append(
+                        self._candidate_skip_detail(
+                            spec,
+                            sample,
+                            reason="DUPLICATE_SYMBOL",
+                            selected_today=selected_today,
+                            open_positions=open_positions,
+                        )
+                    )
+                    continue
+                if len(open_positions) >= max_positions:
+                    weakest = self._candidate_weakest_position(open_positions)
+                    if weakest:
+                        replacement_events.append(
+                            self._candidate_replacement_event(spec, sample, weakest)
+                        )
+                    skipped.append(sample)
+                    skipped_details.append(
+                        self._candidate_skip_detail(
+                            spec,
+                            sample,
+                            reason="CAPACITY_FULL",
+                            selected_today=selected_today,
+                            open_positions=open_positions,
+                            weakest=weakest,
+                        )
+                    )
+                    continue
+                selected.append(sample)
+                selected_today += 1
+                open_positions.append(self._candidate_position(spec, sample))
+        selected_metrics = self._candidate_sample_metrics(selected)
+        skipped_metrics = self._candidate_sample_metrics(skipped)
+        return {
+            "rank_mode": "candidate_context_rank",
+            "max_positions": max_positions,
+            "daily_limit": daily_limit,
+            "selected_sample_count": len(selected),
+            "skipped_sample_count": len(skipped),
+            "selected_metrics": selected_metrics,
+            "skipped_metrics": skipped_metrics,
+            "opportunity_cost": self._weak_exit_filter_opportunity_cost(selected_metrics, skipped_metrics),
+            "replacement_quality": self._weak_exit_filter_replacement_quality(
+                replacement_events,
+                include_examples=include_examples,
+            ),
+            "same_symbol_rollover_quality": self._weak_exit_filter_replacement_quality(
+                same_symbol_rollover_events,
+                include_examples=include_examples,
+            ),
+            "skipped_alpha": self._weak_exit_filter_skipped_alpha_diagnostics(
+                skipped_details,
+                include_examples=include_examples,
+            ),
+        }
+
+    @staticmethod
+    def _candidate_sample_date(value: Any) -> Any:
+        if value is None:
+            return None
+        if hasattr(value, "to_pydatetime"):
+            value = value.to_pydatetime().date()
+        if hasattr(value, "date") and not hasattr(value, "month"):
+            return value.date()
+        if isinstance(value, str):
+            try:
+                return date.fromisoformat(value[:10])
+            except ValueError:
+                return None
+        return value
+
+    def _candidate_rank_key(self, spec: CandidateExperimentSpec, sample: dict[str, Any]) -> tuple[float, str, str]:
+        context = sample.get("strategy_context") or {}
+        rps_fast = self._as_float(context.get("rps_fast")) or 50.0
+        rps_slow = self._as_float(context.get("rps_slow")) or 50.0
+        lowvol = self._as_float(context.get("lowvol_rank")) or 0.5
+        sector_strength = self._as_float(context.get("sector_strength")) or 0.5
+        score = self._as_float(sample.get("score")) or 0.0
+        lowvol_anchor = 0.40 if spec.key.startswith("REPAIR_") else 0.35
+        mid_lowvol = 1 - abs(lowvol - lowvol_anchor)
+        rank_score = (
+            rps_slow * 0.38
+            + rps_fast * 0.18
+            + mid_lowvol * 24
+            + sector_strength * 10
+            + score * 0.06
+        )
+        signal_date = self._candidate_sample_date(sample.get("signal_date"))
+        return (rank_score, str(signal_date), str(sample.get("symbol") or ""))
+
+    def _candidate_position(self, spec: CandidateExperimentSpec, sample: dict[str, Any]) -> dict[str, Any]:
+        managed = sample.get("managed_exit") or {}
+        signal_date = self._candidate_sample_date(sample.get("signal_date"))
+        exit_date = self._candidate_sample_date(managed.get("exit_date"))
+        if exit_date is None and signal_date is not None:
+            exit_date = signal_date + timedelta(days=max(1, int(managed.get("holding_days") or 20)))
+        return {
+            "sample_id": self._candidate_sample_id(sample),
+            "symbol": sample.get("symbol"),
+            "signal_date": signal_date,
+            "score": self._as_float(sample.get("score")) or 0.0,
+            "rank_score": self._candidate_rank_key(spec, sample)[0],
+            "reference_price": self._as_float(sample.get("reference_price")),
+            "managed_return": self._as_float(managed.get("return_pct")),
+            "exit_reason": managed.get("exit_reason"),
+            "holding_days": managed.get("holding_days"),
+            "exit_date": exit_date,
+            "strategy_context": sample.get("strategy_context") or {},
+        }
+
+    @staticmethod
+    def _candidate_sample_id(sample: dict[str, Any]) -> str:
+        return "|".join(
+            [
+                str(sample.get("symbol") or "UNKNOWN"),
+                str(sample.get("signal_date") or "UNKNOWN"),
+            ]
+        )
+
+    @staticmethod
+    def _candidate_weakest_position(open_positions: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if not open_positions:
+            return None
+        return min(
+            open_positions,
+            key=lambda item: (
+                float(item.get("rank_score") or 0.0),
+                float(item.get("score") or 0.0),
+            ),
+        )
+
+    @staticmethod
+    def _candidate_same_symbol_position(
+        open_positions: list[dict[str, Any]],
+        sample: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        symbol = sample.get("symbol")
+        if not symbol:
+            return None
+        return next((item for item in open_positions if item.get("symbol") == symbol), None)
+
+    def _candidate_skip_detail(
+        self,
+        spec: CandidateExperimentSpec,
+        sample: dict[str, Any],
+        *,
+        reason: str,
+        selected_today: int,
+        open_positions: list[dict[str, Any]],
+        weakest: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        managed = sample.get("managed_exit") or {}
+        return {
+            "sample_id": self._candidate_sample_id(sample),
+            "symbol": sample.get("symbol"),
+            "signal_date": self._candidate_sample_date(sample.get("signal_date")),
+            "reason": reason,
+            "rank_score": self._candidate_rank_key(spec, sample)[0],
+            "score": self._as_float(sample.get("score")),
+            "managed_return": self._as_float(managed.get("return_pct")),
+            "return_20d": self._as_float(sample.get("return_20d")),
+            "exit_reason": managed.get("exit_reason"),
+            "holding_days": managed.get("holding_days"),
+            "selected_today": selected_today,
+            "open_position_count": len(open_positions),
+            "open_symbols": [item.get("symbol") for item in open_positions],
+            "weakest_symbol": (weakest or {}).get("symbol"),
+            "weakest_managed_return": (weakest or {}).get("managed_return"),
+            "weakest_signal_date": (weakest or {}).get("signal_date"),
+            "strategy_context": sample.get("strategy_context") or {},
+        }
+
+    def _candidate_replacement_event(
+        self,
+        spec: CandidateExperimentSpec,
+        sample: dict[str, Any],
+        held_position: dict[str, Any],
+    ) -> dict[str, Any]:
+        managed = sample.get("managed_exit") or {}
+        candidate_return = self._as_float(managed.get("return_pct"))
+        held_return = held_position.get("managed_return")
+        replacement_return = self._replacement_exit_return_pct(
+            held_position,
+            self._candidate_sample_date(sample.get("signal_date")),
+        )
+        advantage = None
+        if candidate_return is not None and held_return is not None:
+            advantage = candidate_return - float(held_return)
+        replacement_advantage = None
+        if candidate_return is not None and replacement_return is not None:
+            replacement_advantage = candidate_return - replacement_return
+        signal_date = self._candidate_sample_date(sample.get("signal_date"))
+        held_signal_date = held_position.get("signal_date")
+        held_exit_date = held_position.get("exit_date")
+        return {
+            "candidate_sample_id": self._candidate_sample_id(sample),
+            "candidate_symbol": sample.get("symbol"),
+            "candidate_signal_date": signal_date.isoformat() if hasattr(signal_date, "isoformat") else signal_date,
+            "candidate_score": self._as_float(sample.get("score")) or 0.0,
+            "candidate_rank_score": self._candidate_rank_key(spec, sample)[0],
+            "candidate_managed_return": candidate_return,
+            "candidate_exit_reason": managed.get("exit_reason"),
+            "candidate_holding_days": managed.get("holding_days"),
+            "candidate_strategy_context": sample.get("strategy_context") or {},
+            "against_sample_id": held_position.get("sample_id"),
+            "against_symbol": held_position.get("symbol"),
+            "against_signal_date": held_signal_date.isoformat()
+            if hasattr(held_signal_date, "isoformat")
+            else held_signal_date,
+            "against_exit_date": held_exit_date.isoformat() if hasattr(held_exit_date, "isoformat") else held_exit_date,
+            "against_score": held_position.get("score"),
+            "against_rank_score": held_position.get("rank_score"),
+            "against_managed_return": held_return,
+            "against_replacement_return": replacement_return,
+            "against_exit_reason": held_position.get("exit_reason"),
+            "against_holding_days": held_position.get("holding_days"),
+            "against_strategy_context": held_position.get("strategy_context") or {},
+            "advantage": advantage,
+            "replacement_advantage": replacement_advantage,
+            "verdict": "REPLACE_WOULD_HELP" if advantage is not None and advantage > 0 else "KEEP_WOULD_HELP",
+            "replacement_verdict": "REPLACE_WOULD_HELP"
+            if replacement_advantage is not None and replacement_advantage > 0
+            else "KEEP_WOULD_HELP",
+        }
+
+    def _candidate_same_symbol_rollover_event(
+        self,
+        spec: CandidateExperimentSpec,
+        sample: dict[str, Any],
+        held_position: dict[str, Any],
+    ) -> dict[str, Any]:
+        event = self._candidate_replacement_event(spec, sample, held_position)
+        event["source"] = "SAME_SYMBOL_DUPLICATE_SIGNAL"
+        event["skip_reason"] = "DUPLICATE_SYMBOL"
+        event["replacement_advantage"] = event.get("advantage")
+        event["replacement_verdict"] = event.get("verdict")
+        event["rollover_verdict"] = event.get("replacement_verdict")
+        return event
+
+    def _candidate_sample_metrics(self, samples: list[dict[str, Any]]) -> dict[str, Any]:
+        managed_returns = [
+            float((sample.get("managed_exit") or {})["return_pct"])
+            for sample in samples
+            if (sample.get("managed_exit") or {}).get("return_pct") is not None
+        ]
+        return20 = [
+            float(sample["return_20d"])
+            for sample in samples
+            if sample.get("return_20d") is not None
+        ]
+        return {
+            "sample_count": len(samples),
+            "managed_win_rate": self._win_rate(managed_returns),
+            "managed_average_return": self._average(managed_returns),
+            "win_rate_20d": self._win_rate(return20),
+            "average_return_20d": self._average(return20),
+        }
+
+    def _candidate_period_slices(self, samples: list[dict[str, Any]]) -> dict[str, Any]:
+        by_period: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+        for sample in samples:
+            signal_date = self._candidate_sample_date(sample.get("signal_date"))
+            if signal_date is None:
+                by_period["UNKNOWN"].append(sample)
+                continue
+            quarter = (signal_date.month - 1) // 3 + 1
+            by_period[f"{signal_date.year}Q{quarter}"].append(sample)
+        slices = [
+            self._candidate_stability_slice("period", period, rows)
+            for period, rows in sorted(by_period.items())
+        ]
+        return self._candidate_stability_summary(
+            slices,
+            passed_status="CANDIDATE_PERIOD_STABILITY_PASSED",
+            pending_status="CANDIDATE_PERIOD_STABILITY_SAMPLE_PENDING",
+            failed_status="CANDIDATE_PERIOD_STABILITY_FAILED",
+            minimum_count_key="minimum_period_samples",
+            minimum_stable_key="minimum_stable_periods",
+            included_count_key="included_period_count",
+            passed_count_key="passed_period_count",
+        )
+
+    def _candidate_regime_slices(self, samples: list[dict[str, Any]]) -> dict[str, Any]:
+        by_regime: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+        for sample in samples:
+            context = sample.get("strategy_context") or {}
+            key = context.get("route_regime") or context.get("regime") or "UNKNOWN"
+            by_regime[str(key)].append(sample)
+        slices = [
+            self._candidate_stability_slice("regime", regime, rows)
+            for regime, rows in sorted(by_regime.items())
+        ]
+        return self._candidate_stability_summary(
+            slices,
+            passed_status="CANDIDATE_REGIME_STABILITY_PASSED",
+            pending_status="CANDIDATE_REGIME_STABILITY_SAMPLE_PENDING",
+            failed_status="CANDIDATE_REGIME_STABILITY_FAILED",
+            minimum_count_key="minimum_regime_samples",
+            minimum_stable_key="minimum_stable_regimes",
+            included_count_key="included_regime_count",
+            passed_count_key="passed_regime_count",
+        )
+
+    def _candidate_stability_slice(
+        self,
+        label_key: str,
+        label: str,
+        samples: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        metrics = self._candidate_sample_metrics(samples)
+        managed_count = int(metrics.get("sample_count") or 0)
+        included = managed_count >= self.CANDIDATE_STABILITY_MIN_PERIOD_SAMPLES
+        gate = (
+            "SAMPLE_PENDING"
+            if not included
+            else "PASSED"
+            if (metrics.get("managed_win_rate") or 0) >= self.CANDIDATE_STABILITY_MIN_MANAGED_WIN_RATE
+            and (metrics.get("managed_average_return") or 0) > self.CANDIDATE_STABILITY_MIN_MANAGED_RETURN
+            else "QUALITY_FAILED"
+        )
+        return {
+            label_key: label,
+            "sample_count": len(samples),
+            "managed_sample_count": managed_count,
+            "managed_win_rate": metrics.get("managed_win_rate"),
+            "managed_average_return": metrics.get("managed_average_return"),
+            "win_rate_20d": metrics.get("win_rate_20d"),
+            "average_return_20d": metrics.get("average_return_20d"),
+            "included_in_stability": included,
+            "gate": gate,
+        }
+
+    def _candidate_stability_summary(
+        self,
+        slices: list[dict[str, Any]],
+        *,
+        passed_status: str,
+        pending_status: str,
+        failed_status: str,
+        minimum_count_key: str,
+        minimum_stable_key: str,
+        included_count_key: str,
+        passed_count_key: str,
+    ) -> dict[str, Any]:
+        included_slices = [item for item in slices if item["included_in_stability"]]
+        passed_slices = [item for item in included_slices if item["gate"] == "PASSED"]
+        status = (
+            pending_status
+            if len(included_slices) < self.CANDIDATE_STABILITY_MIN_STABLE_PERIODS
+            else passed_status
+            if len(passed_slices) >= self.CANDIDATE_STABILITY_MIN_STABLE_PERIODS
+            else failed_status
+        )
+        return {
+            "status": status,
+            minimum_count_key: self.CANDIDATE_STABILITY_MIN_PERIOD_SAMPLES,
+            minimum_stable_key: self.CANDIDATE_STABILITY_MIN_STABLE_PERIODS,
+            included_count_key: len(included_slices),
+            passed_count_key: len(passed_slices),
+            "slices": slices,
+        }
+
+    def _candidate_context_slices(self, samples: list[dict[str, Any]]) -> dict[str, Any]:
+        dimensions = {
+            "sector_group": lambda sample: (sample.get("strategy_context") or {}).get("sector_group")
+            or sample.get("sector_group")
+            or "UNKNOWN",
+            "lowvol_bucket": lambda sample: self._lowvol_bucket(
+                (sample.get("strategy_context") or {}).get("lowvol_rank") or sample.get("lowvol_rank")
+            ),
+            "rps_slow_bucket": lambda sample: self._rps_bucket(
+                (sample.get("strategy_context") or {}).get("rps_slow") or sample.get("rps_slow")
+            ),
+            "rps_fast_bucket": lambda sample: self._rps_bucket(
+                (sample.get("strategy_context") or {}).get("rps_fast") or sample.get("rps_fast")
+            ),
+            "breadth_bucket": lambda sample: self._market_breadth_bucket(
+                (sample.get("strategy_context") or {}).get("market_breadth_60") or sample.get("market_breadth_60")
+            ),
+        }
+        return {
+            name: self._candidate_context_dimension(samples, key_fn)
+            for name, key_fn in dimensions.items()
+        }
+
+    def _candidate_context_dimension(self, samples: list[dict[str, Any]], key_fn) -> dict[str, Any]:
+        groups: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+        for sample in samples:
+            groups[str(key_fn(sample))].append(sample)
+        slices = []
+        for key, rows in sorted(groups.items()):
+            metrics = self._candidate_sample_metrics(rows)
+            gate = (
+                "SAMPLE_PENDING"
+                if len(rows) < self.CANDIDATE_STABILITY_MIN_PERIOD_SAMPLES
+                else "PASSED"
+                if (metrics.get("managed_win_rate") or 0) >= self.CANDIDATE_STABILITY_MIN_MANAGED_WIN_RATE
+                and (metrics.get("managed_average_return") or 0) > self.CANDIDATE_STABILITY_MIN_MANAGED_RETURN
+                else "QUALITY_FAILED"
+            )
+            slices.append({"key": key, "gate": gate, **metrics})
+        positive = [
+            item for item in slices
+            if item["gate"] == "PASSED" and item.get("managed_average_return") is not None
+        ]
+        risks = [
+            item for item in slices
+            if item["gate"] == "QUALITY_FAILED" and item.get("managed_average_return") is not None
+        ]
+        positive.sort(
+            key=lambda item: (
+                float(item.get("managed_average_return") or -999),
+                float(item.get("managed_win_rate") or -999),
+                int(item.get("sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        risks.sort(
+            key=lambda item: (
+                float(item.get("managed_average_return") or 999),
+                float(item.get("managed_win_rate") or 999),
+                -int(item.get("sample_count") or 0),
+            )
+        )
+        return {
+            "slice_count": len(slices),
+            "top_positive": positive[:3],
+            "top_risk": risks[:3],
+            "slices": slices,
         }
 
     @contextmanager
@@ -602,6 +2373,57 @@ class StrategyResearchService:
             for key, value in original.items():
                 setattr(rule, key, value)
 
+    @staticmethod
+    def _sample_concentration(samples: list[dict[str, Any]]) -> dict[str, Any]:
+        if not samples:
+            return {
+                "sample_count": 0,
+                "unique_symbols": 0,
+                "unique_sectors": 0,
+                "unique_sector_groups": 0,
+                "top_symbol": None,
+                "top_symbol_count": 0,
+                "top_symbol_share": None,
+                "top_sector": None,
+                "top_sector_count": 0,
+                "top_sector_share": None,
+                "top_sector_group": None,
+                "top_sector_group_count": 0,
+                "top_sector_group_share": None,
+                "is_symbol_concentrated": False,
+                "is_sector_group_concentrated": False,
+            }
+        total = len(samples)
+        symbol_counts = Counter(str(sample.get("symbol") or "UNKNOWN") for sample in samples)
+        sector_counts = Counter(str(sample.get("sector") or "UNKNOWN") for sample in samples)
+        sector_group_counts = Counter(
+            str((sample.get("strategy_context") or {}).get("sector_group") or "UNKNOWN")
+            for sample in samples
+        )
+        top_symbol, top_symbol_count = symbol_counts.most_common(1)[0]
+        top_sector, top_sector_count = sector_counts.most_common(1)[0]
+        top_sector_group, top_sector_group_count = sector_group_counts.most_common(1)[0]
+        top_symbol_share = top_symbol_count / total * 100
+        top_sector_share = top_sector_count / total * 100
+        top_sector_group_share = top_sector_group_count / total * 100
+        return {
+            "sample_count": total,
+            "unique_symbols": len(symbol_counts),
+            "unique_sectors": len(sector_counts),
+            "unique_sector_groups": len(sector_group_counts),
+            "top_symbol": top_symbol,
+            "top_symbol_count": top_symbol_count,
+            "top_symbol_share": top_symbol_share,
+            "top_sector": top_sector,
+            "top_sector_count": top_sector_count,
+            "top_sector_share": top_sector_share,
+            "top_sector_group": top_sector_group,
+            "top_sector_group_count": top_sector_group_count,
+            "top_sector_group_share": top_sector_group_share,
+            "is_symbol_concentrated": total >= 3 and top_symbol_share >= 50.0,
+            "is_sector_group_concentrated": total >= 3 and top_sector_group_share >= 70.0,
+        }
+
     def _sample_segments(self, samples: list[dict[str, Any]]) -> dict[str, dict[str, dict[str, Any]]]:
         dimensions = {
             "symbol_prefix": lambda sample: str(sample["symbol"])[:3],
@@ -614,6 +2436,1389 @@ class StrategyResearchService:
             name: self._segment_metrics(samples, key_fn)
             for name, key_fn in dimensions.items()
         }
+
+    def _filter_records_by_context(
+        self,
+        rows: list[StrategyResearchSampleRecord],
+        *,
+        minimum_lowvol_rank: float | None = None,
+        maximum_lowvol_rank: float | None = None,
+        minimum_rps_slow: float | None = None,
+    ) -> list[StrategyResearchSampleRecord]:
+        selected = []
+        for row in rows:
+            context = self._record_strategy_context(row)
+            lowvol = self._as_float(context.get("lowvol_rank"))
+            rps_slow = self._as_float(context.get("rps_slow"))
+            if minimum_lowvol_rank is not None and (lowvol is None or lowvol < minimum_lowvol_rank):
+                continue
+            if maximum_lowvol_rank is not None and (lowvol is None or lowvol > maximum_lowvol_rank):
+                continue
+            if minimum_rps_slow is not None and (rps_slow is None or rps_slow < minimum_rps_slow):
+                continue
+            selected.append(row)
+        return selected
+
+    def _weak_exit_filter_summary(
+        self,
+        name: str,
+        label: str,
+        rows: list[StrategyResearchSampleRecord],
+        *,
+        filters: dict[str, Any],
+        exit_variant: str,
+    ) -> dict[str, Any]:
+        exit_plans = [self._record_exit_plan(row, exit_variant) for row in rows]
+        valid = [(row, plan) for row, plan in zip(rows, exit_plans, strict=False) if plan is not None]
+        returns = [float(plan["return_pct"]) for _row, plan in valid]
+        holding_days = [int(plan["holding_days"]) for _row, plan in valid if plan.get("holding_days") is not None]
+        exits = Counter(str(plan.get("exit_reason") or "UNKNOWN") for _row, plan in valid)
+        return_20d = [float(row.return_20d) for row in rows if row.return_20d is not None]
+        mae_values = [float(row.mae_pct) for row in rows if row.mae_pct is not None]
+        capital_replay = self._weak_exit_filter_capital_replay(valid)
+        capital_replay_variants = self._weak_exit_filter_capital_replay_variants(
+            valid,
+            default_replay=capital_replay,
+        )
+        best_capital_replay = self._best_weak_exit_filter_capital_replay(capital_replay_variants)
+        period_slices = self._record_period_slices(valid)
+        research_gate = self._weak_exit_filter_research_gate(
+            sample_count=len(rows),
+            managed_win_rate=self._win_rate(returns),
+            managed_average_return=self._average(returns),
+            average_return_20d=self._average(return_20d),
+            best_capital_replay=best_capital_replay,
+            period_slices=period_slices,
+        )
+        return {
+            "name": name,
+            "label": label,
+            "filters": filters,
+            "exit_variant": exit_variant,
+            "sample_count": len(rows),
+            "managed_sample_count": len(valid),
+            "win_rate_20d": self._win_rate(return_20d),
+            "average_return_20d": self._average(return_20d),
+            "managed_win_rate": self._win_rate(returns),
+            "managed_average_return": self._average(returns),
+            "average_holding_days": self._average(holding_days),
+            "average_mae": self._average(mae_values),
+            "exit_reasons": dict(exits.most_common()),
+            "capital_replay": capital_replay,
+            "capital_replay_variants": capital_replay_variants,
+            "best_capital_replay": best_capital_replay,
+            "research_gate": research_gate,
+            "period_slices": period_slices,
+            "sample_segments": {
+                "sector_group": self._record_segment_metrics(valid, lambda row: self._record_strategy_context(row).get("sector_group") or "UNKNOWN"),
+                "signal_quarter": self._record_segment_metrics(valid, lambda row: self._quarter_key(row.signal_date)),
+                "lowvol_bucket": self._record_segment_metrics(
+                    valid,
+                    lambda row: self._lowvol_bucket(self._record_strategy_context(row).get("lowvol_rank")),
+                ),
+            },
+            "samples": [
+                {
+                    "sample_id": row.sample_id,
+                    "symbol": row.symbol,
+                    "sector": self._record_strategy_context(row).get("sector"),
+                    "signal_date": row.signal_date,
+                    "return_20d": row.return_20d,
+                    "managed_return": plan["return_pct"],
+                    "holding_days": plan["holding_days"],
+                    "exit_reason": plan["exit_reason"],
+                    "strategy_context": self._record_strategy_context(row),
+                }
+                for row, plan in valid[:80]
+            ],
+        }
+
+    def _weak_exit_filter_decision(self, experiments: list[dict[str, Any]]) -> dict[str, Any]:
+        by_name = {item["name"]: item for item in experiments}
+        baseline = by_name.get("baseline_current_config") or {}
+        combo = by_name.get("lowvol_045_075_rpsslow_80_loss5_break_5d_low") or {}
+        blockers = []
+        if (combo.get("sample_count") or 0) < 60:
+            blockers.append("FILTER_SAMPLE_PENDING")
+        if (combo.get("managed_win_rate") or 0) < max(60.0, baseline.get("managed_win_rate") or 0):
+            blockers.append("MANAGED_WIN_GATE_FAILED")
+        if (combo.get("managed_average_return") or 0) <= max(2.5, baseline.get("managed_average_return") or 0):
+            blockers.append("MANAGED_RETURN_GATE_FAILED")
+        capital = combo.get("best_capital_replay") or combo.get("capital_replay") or {}
+        if (capital.get("selected_sample_count") or 0) < 12:
+            blockers.append("CAPITAL_SAMPLE_PENDING")
+        if capital.get("opportunity_cost", {}).get("status") != "OPPORTUNITY_COST_ACCEPTABLE":
+            blockers.append("CAPITAL_OPPORTUNITY_COST_PENDING")
+        replacement = capital.get("replacement_quality") or {}
+        if (replacement.get("comparable_event_count") or 0) < 20:
+            blockers.append("REPLACEMENT_SAMPLE_PENDING")
+        elif (replacement.get("replace_helpful_rate") or 0) < 60.0 or (replacement.get("average_advantage") or 0) <= 2.0:
+            blockers.append("REPLACEMENT_QUALITY_FAILED")
+        q2 = (combo.get("period_slices") or {}).get("2026Q2") or {}
+        if (q2.get("sample_count") or 0) < 12:
+            blockers.append("RECENT_SAMPLE_PENDING")
+        if (q2.get("managed_win_rate") or 0) < 55.0:
+            blockers.append("RECENT_WIN_GATE_FAILED")
+        if (q2.get("managed_average_return") or 0) <= 2.5:
+            blockers.append("RECENT_RETURN_GATE_FAILED")
+        return {
+            "status": "RESEARCH_ONLY" if blockers else "PROMOTION_CANDIDATE",
+            "blockers": blockers,
+            "candidate": "lowvol_045_075_rpsslow_80_loss5_break_5d_low",
+            "note": "只读研究实验；通过前不得修改正式策略池、今日计划排序或持仓替换逻辑。",
+        }
+
+    @staticmethod
+    def _weak_exit_filter_research_gate(
+        *,
+        sample_count: int,
+        managed_win_rate: float | None,
+        managed_average_return: float | None,
+        average_return_20d: float | None,
+        best_capital_replay: dict[str, Any],
+        period_slices: dict[str, Any],
+    ) -> dict[str, Any]:
+        blockers: list[str] = []
+        if sample_count < 60:
+            blockers.append("FILTER_SAMPLE_PENDING")
+        if managed_win_rate is None or managed_win_rate < 60.0:
+            blockers.append("MANAGED_WIN_GATE_FAILED")
+        if managed_average_return is None or managed_average_return <= 2.5:
+            blockers.append("MANAGED_RETURN_GATE_FAILED")
+        if average_return_20d is None or average_return_20d <= 2.5:
+            blockers.append("WINDOW_RETURN_GATE_FAILED")
+        selected_count = int(best_capital_replay.get("selected_sample_count") or 0)
+        if selected_count < 12:
+            blockers.append("CAPITAL_SAMPLE_PENDING")
+        opportunity = best_capital_replay.get("opportunity_cost") or {}
+        if opportunity.get("status") != "OPPORTUNITY_COST_ACCEPTABLE":
+            blockers.append("CAPITAL_OPPORTUNITY_COST_PENDING")
+        replacement = best_capital_replay.get("replacement_quality") or {}
+        if int(replacement.get("comparable_event_count") or 0) < 20:
+            blockers.append("REPLACEMENT_SAMPLE_PENDING")
+        replacement_helpful_rate = replacement.get("replacement_helpful_rate")
+        replacement_advantage = replacement.get("average_replacement_advantage")
+        if replacement_helpful_rate is None or float(replacement_helpful_rate) < 60.0:
+            blockers.append("REPLACEMENT_HELPFUL_GATE_FAILED")
+        if replacement_advantage is None or float(replacement_advantage) <= 2.0:
+            blockers.append("REPLACEMENT_ADVANTAGE_GATE_FAILED")
+        recent = period_slices.get("2026Q2") or {}
+        if int(recent.get("sample_count") or 0) < 12:
+            blockers.append("RECENT_SAMPLE_PENDING")
+        if (recent.get("managed_win_rate") or 0) < 55.0:
+            blockers.append("RECENT_WIN_GATE_FAILED")
+        if (recent.get("managed_average_return") or 0) <= 2.5:
+            blockers.append("RECENT_RETURN_GATE_FAILED")
+        return {
+            "status": "PASS" if not blockers else "RESEARCH_ONLY",
+            "blockers": blockers,
+            "minimum_sample_count": 60,
+            "minimum_managed_win_rate": 60.0,
+            "minimum_managed_average_return": 2.5,
+            "minimum_20d_average_return": 2.5,
+            "minimum_selected_capital_samples": 12,
+            "minimum_replacement_events": 20,
+            "minimum_replacement_helpful_rate": 60.0,
+            "minimum_replacement_advantage": 2.0,
+            "minimum_recent_samples": 12,
+            "minimum_recent_win_rate": 55.0,
+            "minimum_recent_average_return": 2.5,
+        }
+
+    def _record_exit_plan(self, row: StrategyResearchSampleRecord, exit_variant: str) -> dict[str, Any] | None:
+        managed = self._record_managed_exit(row)
+        if managed is None:
+            return None
+        if exit_variant == "managed_exit":
+            return dict(managed)
+        if exit_variant == "loss5_break_5d_low":
+            future = self._future_bars_for_record(row)
+            if future.empty or row.reference_price is None:
+                return dict(managed)
+            return self._loss_break_recent_low_exit(
+                future,
+                float(row.reference_price),
+                managed,
+                minimum_days=10,
+                loss_threshold_pct=-5.0,
+                lookback=5,
+            )
+        return dict(managed)
+
+    def _weak_exit_filter_capital_replay(
+        self,
+        valid: list[tuple[StrategyResearchSampleRecord, dict[str, Any]]],
+        *,
+        rank_mode: str = "weak_default",
+        execution_mode: str = "hold_until_exit",
+        include_examples: bool = True,
+    ) -> dict[str, Any]:
+        by_day: defaultdict[Any, list[tuple[StrategyResearchSampleRecord, dict[str, Any]]]] = defaultdict(list)
+        for row, plan in valid:
+            by_day[row.signal_date].append((row, plan))
+        selected: list[tuple[StrategyResearchSampleRecord, dict[str, Any]]] = []
+        skipped: list[tuple[StrategyResearchSampleRecord, dict[str, Any]]] = []
+        skipped_details: list[dict[str, Any]] = []
+        open_positions: list[dict[str, Any]] = []
+        replacement_events: list[dict[str, Any]] = []
+        executed_replacements: list[dict[str, Any]] = []
+        for signal_date in sorted(by_day):
+            open_positions = [item for item in open_positions if item["exit_date"] > signal_date]
+            selected_today = 0
+            ranked = sorted(
+                by_day[signal_date],
+                key=lambda pair: self._weak_exit_filter_rank_key(pair[0], rank_mode=rank_mode),
+                reverse=True,
+            )
+            for row, plan in ranked:
+                if selected_today >= 3:
+                    skipped.append((row, plan))
+                    skipped_details.append(
+                        self._weak_exit_filter_skip_detail(
+                            row,
+                            plan,
+                            reason="DAILY_LIMIT",
+                            rank_mode=rank_mode,
+                            selected_today=selected_today,
+                            open_positions=open_positions,
+                        )
+                    )
+                    continue
+                if len(open_positions) >= 5:
+                    weakest = self._weakest_exit_filter_position(open_positions)
+                    if weakest:
+                        event = self._weak_exit_filter_replacement_event(row, plan, weakest)
+                        replacement_events.append(event)
+                        if self._weak_exit_filter_should_execute_replacement(
+                            row,
+                            plan,
+                            weakest,
+                            execution_mode=execution_mode,
+                            rank_mode=rank_mode,
+                        ):
+                            open_positions.remove(weakest)
+                            executed_replacements.append(event)
+                            selected.append((row, plan))
+                            selected_today += 1
+                            open_positions.append(
+                                self._weak_exit_filter_position_from_record(row, plan)
+                            )
+                            continue
+                    skipped.append((row, plan))
+                    skipped_details.append(
+                        self._weak_exit_filter_skip_detail(
+                            row,
+                            plan,
+                            reason="CAPACITY_FULL",
+                            rank_mode=rank_mode,
+                            selected_today=selected_today,
+                            open_positions=open_positions,
+                            weakest=weakest,
+                        )
+                    )
+                    continue
+                if any(item["symbol"] == row.symbol for item in open_positions):
+                    skipped.append((row, plan))
+                    skipped_details.append(
+                        self._weak_exit_filter_skip_detail(
+                            row,
+                            plan,
+                            reason="DUPLICATE_SYMBOL",
+                            rank_mode=rank_mode,
+                            selected_today=selected_today,
+                            open_positions=open_positions,
+                        )
+                    )
+                    continue
+                selected.append((row, plan))
+                selected_today += 1
+                open_positions.append(self._weak_exit_filter_position_from_record(row, plan))
+        selected_metrics = self._record_metrics_for_pairs(selected)
+        skipped_metrics = self._record_metrics_for_pairs(skipped)
+        opportunity_cost = self._weak_exit_filter_opportunity_cost(selected_metrics, skipped_metrics)
+        replacement_quality = self._weak_exit_filter_replacement_quality(
+            replacement_events,
+            include_examples=include_examples,
+        )
+        skipped_alpha = self._weak_exit_filter_skipped_alpha_diagnostics(
+            skipped_details,
+            include_examples=include_examples,
+        )
+        return {
+            "rank_mode": rank_mode,
+            "execution_mode": execution_mode,
+            "max_positions": 5,
+            "daily_limit": 3,
+            "selected_sample_count": len(selected),
+            "skipped_sample_count": len(skipped),
+            "selected_metrics": selected_metrics,
+            "skipped_metrics": skipped_metrics,
+            "opportunity_cost": opportunity_cost,
+            "replacement_quality": replacement_quality,
+            "executed_replacement_quality": self._weak_exit_filter_replacement_quality(
+                executed_replacements,
+                include_examples=include_examples,
+            ),
+            "skipped_alpha": skipped_alpha,
+        }
+
+    def _trend_exit_replace_capital_replay(
+        self,
+        valid: list[tuple[StrategyResearchSampleRecord, dict[str, Any]]],
+        *,
+        execution_mode: str,
+        include_examples: bool = True,
+    ) -> dict[str, Any]:
+        by_day: defaultdict[Any, list[tuple[StrategyResearchSampleRecord, dict[str, Any]]]] = defaultdict(list)
+        for row, plan in valid:
+            by_day[row.signal_date].append((row, plan))
+        selected: list[tuple[StrategyResearchSampleRecord, dict[str, Any]]] = []
+        skipped: list[tuple[StrategyResearchSampleRecord, dict[str, Any]]] = []
+        open_positions: list[dict[str, Any]] = []
+        replacement_events: list[dict[str, Any]] = []
+        executed_replacements: list[dict[str, Any]] = []
+        early_release_events: list[dict[str, Any]] = []
+        skipped_details: list[dict[str, Any]] = []
+        for signal_date in sorted(by_day):
+            if execution_mode in {"early_review_time_loss", "replace_time_loss_with_stronger_candidate"}:
+                kept_positions = []
+                for position in open_positions:
+                    release = self._trend_time_loss_release_event(position, signal_date)
+                    if release:
+                        early_release_events.append(release)
+                        continue
+                    kept_positions.append(position)
+                open_positions = kept_positions
+            open_positions = [item for item in open_positions if item["exit_date"] > signal_date]
+            selected_today = 0
+            ranked = sorted(
+                by_day[signal_date],
+                key=lambda pair: self._trend_exit_replace_rank_key(pair[0]),
+                reverse=True,
+            )
+            for row, plan in ranked:
+                if selected_today >= 3:
+                    skipped.append((row, plan))
+                    skipped_details.append(
+                        self._trend_exit_replace_skip_detail(
+                            row,
+                            plan,
+                            reason="DAILY_LIMIT",
+                            selected_today=selected_today,
+                            open_positions=open_positions,
+                        )
+                    )
+                    continue
+                if any(item["symbol"] == row.symbol for item in open_positions):
+                    skipped.append((row, plan))
+                    skipped_details.append(
+                        self._trend_exit_replace_skip_detail(
+                            row,
+                            plan,
+                            reason="DUPLICATE_SYMBOL",
+                            selected_today=selected_today,
+                            open_positions=open_positions,
+                        )
+                    )
+                    continue
+                if len(open_positions) >= 5:
+                    weakest = self._weakest_trend_position(open_positions)
+                    if weakest:
+                        event = self._weak_exit_filter_replacement_event(row, plan, weakest)
+                        replacement_events.append(event)
+                        if self._trend_should_execute_replacement(
+                            row,
+                            weakest,
+                            execution_mode=execution_mode,
+                        ):
+                            open_positions.remove(weakest)
+                            executed_replacements.append(event)
+                            selected.append((row, plan))
+                            selected_today += 1
+                            open_positions.append(self._trend_position_from_record(row, plan))
+                            continue
+                    skipped.append((row, plan))
+                    skipped_details.append(
+                        self._trend_exit_replace_skip_detail(
+                            row,
+                            plan,
+                            reason="CAPACITY_FULL",
+                            selected_today=selected_today,
+                            open_positions=open_positions,
+                            weakest=weakest,
+                        )
+                    )
+                    continue
+                selected.append((row, plan))
+                selected_today += 1
+                open_positions.append(self._trend_position_from_record(row, plan))
+        selected_metrics = self._record_metrics_for_pairs(selected)
+        skipped_metrics = self._record_metrics_for_pairs(skipped)
+        return {
+            "execution_mode": execution_mode,
+            "max_positions": 5,
+            "daily_limit": 3,
+            "selected_sample_count": len(selected),
+            "skipped_sample_count": len(skipped),
+            "selected_metrics": selected_metrics,
+            "skipped_metrics": skipped_metrics,
+            "opportunity_cost": self._weak_exit_filter_opportunity_cost(selected_metrics, skipped_metrics),
+            "replacement_quality": self._weak_exit_filter_replacement_quality(
+                replacement_events,
+                include_examples=include_examples,
+            ),
+            "executed_replacement_quality": self._weak_exit_filter_replacement_quality(
+                executed_replacements,
+                include_examples=include_examples,
+            ),
+            "early_release_quality": self._trend_early_release_quality(early_release_events),
+            "skipped_alpha": self._weak_exit_filter_skipped_alpha_diagnostics(
+                skipped_details,
+                include_examples=include_examples,
+            ),
+            "period_slices": self._record_period_slices(selected),
+            "exit_reasons": self._exit_reason_counts(selected),
+        }
+
+    @staticmethod
+    def _trend_exit_replace_execution_modes() -> tuple[str, ...]:
+        return (
+            "hold_until_exit",
+            "early_review_time_loss",
+            "replace_time_loss_with_stronger_candidate",
+            "replace_losing_holding_candidate",
+            "replace_deep_loss_mature_holding_candidate",
+        )
+
+    @staticmethod
+    def _trend_exit_replace_label(execution_mode: str) -> str:
+        labels = {
+            "hold_until_exit": "TREND 当前管理路径",
+            "early_review_time_loss": "TREND 到期亏损占用提前复核释放",
+            "replace_time_loss_with_stronger_candidate": "TREND 低预期持仓被强候选替换",
+            "replace_losing_holding_candidate": "TREND 亏损持仓被候选替换",
+            "replace_deep_loss_mature_holding_candidate": "TREND 深亏且持有较久持仓被候选替换",
+        }
+        return labels.get(execution_mode, execution_mode)
+
+    def _trend_exit_replace_rank_key(self, row: StrategyResearchSampleRecord) -> tuple[float, str, str]:
+        context = self._record_strategy_context(row)
+        rank_score = self._trend_context_rank_score(context, score=float(row.score or 0.0))
+        return (rank_score, str(row.signal_date), row.sample_id)
+
+    def _trend_context_rank_score(self, context: dict[str, Any], *, score: float) -> float:
+        rps_fast = self._as_float(context.get("rps_fast")) or 50.0
+        rps_slow = self._as_float(context.get("rps_slow")) or 50.0
+        lowvol = self._as_float(context.get("lowvol_rank")) or 0.5
+        sector_strength = self._as_float(context.get("sector_strength")) or 0.5
+        market_breadth = self._as_float(context.get("market_breadth_60")) or 0.5
+        trend_lowvol = 1 - abs(lowvol - 0.25)
+        return (
+            rps_fast * 0.34
+            + rps_slow * 0.26
+            + trend_lowvol * 22
+            + sector_strength * 12
+            + max(0.0, market_breadth - 0.70) * 20
+            + score * 0.06
+        )
+
+    def _trend_position_from_record(
+        self,
+        row: StrategyResearchSampleRecord,
+        plan: dict[str, Any],
+    ) -> dict[str, Any]:
+        position = self._weak_exit_filter_position_from_record(row, plan)
+        position["rank_score"] = self._trend_exit_replace_rank_key(row)[0]
+        position["visible_quality"] = self._trend_visible_quality(self._record_strategy_context(row), float(row.score or 0.0))
+        return position
+
+    def _trend_visible_quality(self, context: dict[str, Any], score: float) -> float:
+        rps_fast = self._as_float(context.get("rps_fast")) or 50.0
+        rps_slow = self._as_float(context.get("rps_slow")) or 50.0
+        lowvol = self._as_float(context.get("lowvol_rank")) or 0.5
+        sector_strength = self._as_float(context.get("sector_strength")) or 0.5
+        return rps_fast * 0.36 + rps_slow * 0.28 + (1 - abs(lowvol - 0.25)) * 20 + sector_strength * 12 + score * 0.04
+
+    def _trend_time_loss_release_event(self, position: dict[str, Any], signal_date: Any) -> dict[str, Any] | None:
+        if position.get("exit_reason") != "TIME_EXIT":
+            return None
+        managed_return = position.get("managed_return")
+        if managed_return is None or float(managed_return) >= 0:
+            return None
+        age_days = self._weak_exit_filter_held_age_days(signal_date, position.get("signal_date"))
+        if age_days < 14:
+            return None
+        return {
+            "sample_id": position.get("sample_id"),
+            "symbol": position.get("symbol"),
+            "signal_date": position.get("signal_date"),
+            "release_date": signal_date,
+            "age_days": age_days,
+            "managed_return": managed_return,
+            "exit_reason": position.get("exit_reason"),
+            "visible_quality": position.get("visible_quality"),
+        }
+
+    def _trend_should_execute_replacement(
+        self,
+        candidate: StrategyResearchSampleRecord,
+        held_position: dict[str, Any],
+        *,
+        execution_mode: str,
+    ) -> bool:
+        if execution_mode == "replace_losing_holding_candidate":
+            return self._trend_replace_losing_holding(candidate, held_position, min_loss=0.0, min_age_days=10)
+        if execution_mode == "replace_deep_loss_mature_holding_candidate":
+            return self._trend_replace_losing_holding(candidate, held_position, min_loss=3.0, min_age_days=14)
+        if execution_mode != "replace_time_loss_with_stronger_candidate":
+            return False
+        if held_position.get("exit_reason") != "TIME_EXIT":
+            return False
+        if (held_position.get("managed_return") or 0) >= 0:
+            return False
+        held_age_days = self._weak_exit_filter_held_age_days(candidate.signal_date, held_position.get("signal_date"))
+        if held_age_days < 10:
+            return False
+        context = self._record_strategy_context(candidate)
+        candidate_quality = self._trend_visible_quality(context, float(candidate.score or 0.0))
+        held_quality = float(held_position.get("visible_quality") or 0.0)
+        candidate_rps_fast = self._as_float(context.get("rps_fast")) or 0.0
+        candidate_lowvol = self._as_float(context.get("lowvol_rank")) or 1.0
+        return candidate_rps_fast >= 80.0 and candidate_lowvol <= 0.35 and candidate_quality >= held_quality - 2.0
+
+    def _trend_replace_losing_holding(
+        self,
+        candidate: StrategyResearchSampleRecord,
+        held_position: dict[str, Any],
+        *,
+        min_loss: float,
+        min_age_days: int,
+    ) -> bool:
+        held_return = held_position.get("managed_return")
+        if held_return is None or float(held_return) > -abs(min_loss):
+            return False
+        held_age_days = self._weak_exit_filter_held_age_days(candidate.signal_date, held_position.get("signal_date"))
+        if held_age_days < min_age_days:
+            return False
+        context = self._record_strategy_context(candidate)
+        held_context = held_position.get("strategy_context") or {}
+        candidate_quality = self._trend_visible_quality(context, float(candidate.score or 0.0))
+        held_quality = float(held_position.get("visible_quality") or 0.0)
+        candidate_rps_slow = self._as_float(context.get("rps_slow")) or 0.0
+        held_rps_slow = self._as_float(held_context.get("rps_slow")) or 0.0
+        candidate_lowvol = self._as_float(context.get("lowvol_rank")) or 1.0
+        return (
+            candidate_rps_slow >= 88.0
+            and candidate_lowvol <= 0.35
+            and candidate_quality >= held_quality - 1.0
+            and candidate_rps_slow >= held_rps_slow
+        )
+
+    @staticmethod
+    def _weakest_trend_position(open_positions: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if not open_positions:
+            return None
+        return min(
+            open_positions,
+            key=lambda item: (
+                float(item.get("managed_return")) if item.get("managed_return") is not None else -999.0,
+                float(item.get("visible_quality") or 0.0),
+            ),
+        )
+
+    def _trend_exit_replace_skip_detail(
+        self,
+        row: StrategyResearchSampleRecord,
+        plan: dict[str, Any],
+        *,
+        reason: str,
+        selected_today: int,
+        open_positions: list[dict[str, Any]],
+        weakest: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        context = self._record_strategy_context(row)
+        return {
+            "sample_id": row.sample_id,
+            "symbol": row.symbol,
+            "signal_date": row.signal_date,
+            "reason": reason,
+            "rank_score": self._trend_exit_replace_rank_key(row)[0],
+            "score": float(row.score or 0.0),
+            "managed_return": float(plan["return_pct"]) if plan.get("return_pct") is not None else None,
+            "return_20d": float(row.return_20d) if row.return_20d is not None else None,
+            "exit_reason": plan.get("exit_reason"),
+            "holding_days": plan.get("holding_days"),
+            "selected_today": selected_today,
+            "open_position_count": len(open_positions),
+            "open_symbols": [item.get("symbol") for item in open_positions],
+            "weakest_symbol": (weakest or {}).get("symbol"),
+            "weakest_managed_return": (weakest or {}).get("managed_return"),
+            "weakest_signal_date": (weakest or {}).get("signal_date"),
+            "strategy_context": context,
+        }
+
+    @staticmethod
+    def _trend_early_release_quality(events: list[dict[str, Any]]) -> dict[str, Any]:
+        returns = [float(event["managed_return"]) for event in events if event.get("managed_return") is not None]
+        ages = [int(event["age_days"]) for event in events if event.get("age_days") is not None]
+        return {
+            "event_count": len(events),
+            "average_original_managed_return": sum(returns) / len(returns) if returns else None,
+            "average_age_days": sum(ages) / len(ages) if ages else None,
+            "release_reasons": {"TIME_EXIT_LOSS_REVIEW": len(events)} if events else {},
+        }
+
+    @staticmethod
+    def _exit_reason_counts(rows: list[tuple[StrategyResearchSampleRecord, dict[str, Any]]]) -> dict[str, int]:
+        return dict(Counter(str(plan.get("exit_reason") or "UNKNOWN") for _row, plan in rows).most_common())
+
+    @staticmethod
+    def _trend_exit_replace_research_gate(replay: dict[str, Any]) -> dict[str, Any]:
+        selected = replay.get("selected_metrics") or {}
+        opportunity = replay.get("opportunity_cost") or {}
+        replacement = replay.get("executed_replacement_quality") or {}
+        period_slices = replay.get("period_slices") or {}
+        blockers: list[str] = []
+        if int(replay.get("selected_sample_count") or 0) < 20:
+            blockers.append("CAPITAL_SAMPLE_PENDING")
+        if (selected.get("managed_win_rate") or 0) < 50.0:
+            blockers.append("CAPITAL_WIN_GATE_FAILED")
+        if (selected.get("managed_average_return") or 0) <= 3.0:
+            blockers.append("CAPITAL_RETURN_GATE_FAILED")
+        if opportunity.get("status") != "OPPORTUNITY_COST_ACCEPTABLE":
+            blockers.append("CAPITAL_OPPORTUNITY_COST_PENDING")
+        if int(replacement.get("replacement_comparable_event_count") or 0) < 10:
+            blockers.append("REPLACEMENT_SAMPLE_PENDING")
+        q4 = period_slices.get("2025Q4") or {}
+        q1 = period_slices.get("2026Q1") or {}
+        if int(q4.get("sample_count") or 0) + int(q1.get("sample_count") or 0) < 8:
+            blockers.append("RECENT_SAMPLE_PENDING")
+        return {
+            "status": "PASS" if not blockers else "RESEARCH_ONLY",
+            "blockers": blockers,
+            "minimum_selected_samples": 20,
+            "minimum_selected_win_rate": 50.0,
+            "minimum_selected_average_return": 3.0,
+            "requires_opportunity_cost": "OPPORTUNITY_COST_ACCEPTABLE",
+            "minimum_executed_replacement_events": 10,
+        }
+
+    @staticmethod
+    def _trend_exit_replace_decision(experiments: list[dict[str, Any]]) -> dict[str, Any]:
+        best = max(
+            experiments,
+            key=lambda item: (
+                1 if (item.get("capital_replay") or {}).get("opportunity_cost", {}).get("status") == "OPPORTUNITY_COST_ACCEPTABLE" else 0,
+                float(((item.get("capital_replay") or {}).get("selected_metrics") or {}).get("managed_average_return") or -999.0),
+                float(((item.get("capital_replay") or {}).get("selected_metrics") or {}).get("managed_win_rate") or -999.0),
+            ),
+            default={},
+        )
+        gate = best.get("research_gate") or {}
+        return {
+            "status": "RESEARCH_ONLY" if gate.get("status") != "PASS" else "PROMOTION_CANDIDATE",
+            "best_experiment": best.get("name"),
+            "blockers": gate.get("blockers") or [],
+            "note": "TREND 退出/替换代理仅用于研究；正式化前必须补足近期样本、替换事件和真实前向验证。",
+        }
+
+    def _weak_exit_filter_capital_replay_variants(
+        self,
+        valid: list[tuple[StrategyResearchSampleRecord, dict[str, Any]]],
+        *,
+        default_replay: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        variants = [self._compact_weak_exit_filter_capital_replay(default_replay)]
+        for rank_mode in self._weak_exit_filter_rank_modes():
+            if rank_mode == "weak_default":
+                continue
+            replay = self._weak_exit_filter_capital_replay(
+                valid,
+                rank_mode=rank_mode,
+                include_examples=False,
+            )
+            variants.append(self._compact_weak_exit_filter_capital_replay(replay))
+        for execution_mode in self._weak_exit_filter_execution_modes():
+            if execution_mode == "hold_until_exit":
+                continue
+            replay = self._weak_exit_filter_capital_replay(
+                valid,
+                rank_mode="return_capture",
+                execution_mode=execution_mode,
+                include_examples=False,
+            )
+            variants.append(self._compact_weak_exit_filter_capital_replay(replay))
+        return variants
+
+    @staticmethod
+    def _weak_exit_filter_rank_modes() -> tuple[str, ...]:
+        return (
+            "weak_default",
+            "rps_slow_priority",
+            "return_capture",
+            "lowvol_mid_guard",
+            "context_defensive",
+        )
+
+    @staticmethod
+    def _weak_exit_filter_execution_modes() -> tuple[str, ...]:
+        return (
+            "hold_until_exit",
+            "replace_high_confidence",
+            "replace_high_confidence_strict",
+        )
+
+    @staticmethod
+    def _compact_weak_exit_filter_capital_replay(replay: dict[str, Any]) -> dict[str, Any]:
+        replacement = replay.get("replacement_quality") or {}
+        executed_replacement = replay.get("executed_replacement_quality") or {}
+        skipped_alpha = replay.get("skipped_alpha") or {}
+        return {
+            "rank_mode": replay.get("rank_mode") or "weak_default",
+            "execution_mode": replay.get("execution_mode") or "hold_until_exit",
+            "max_positions": replay.get("max_positions"),
+            "daily_limit": replay.get("daily_limit"),
+            "selected_sample_count": replay.get("selected_sample_count"),
+            "skipped_sample_count": replay.get("skipped_sample_count"),
+            "selected_metrics": replay.get("selected_metrics") or {},
+            "skipped_metrics": replay.get("skipped_metrics") or {},
+            "opportunity_cost": replay.get("opportunity_cost") or {},
+            "replacement_quality": {
+                "event_count": replacement.get("event_count"),
+                "comparable_event_count": replacement.get("comparable_event_count"),
+                "replace_helpful_count": replacement.get("replace_helpful_count"),
+                "replace_harmful_count": replacement.get("replace_harmful_count"),
+                "replace_helpful_rate": replacement.get("replace_helpful_rate"),
+                "average_advantage": replacement.get("average_advantage"),
+                "replacement_comparable_event_count": replacement.get("replacement_comparable_event_count"),
+                "replacement_helpful_count": replacement.get("replacement_helpful_count"),
+                "replacement_helpful_rate": replacement.get("replacement_helpful_rate"),
+                "average_replacement_advantage": replacement.get("average_replacement_advantage"),
+            },
+            "executed_replacement_quality": {
+                "event_count": executed_replacement.get("event_count"),
+                "comparable_event_count": executed_replacement.get("comparable_event_count"),
+                "replace_helpful_count": executed_replacement.get("replace_helpful_count"),
+                "replace_harmful_count": executed_replacement.get("replace_harmful_count"),
+                "replace_helpful_rate": executed_replacement.get("replace_helpful_rate"),
+                "average_advantage": executed_replacement.get("average_advantage"),
+                "replacement_comparable_event_count": executed_replacement.get("replacement_comparable_event_count"),
+                "replacement_helpful_count": executed_replacement.get("replacement_helpful_count"),
+                "replacement_helpful_rate": executed_replacement.get("replacement_helpful_rate"),
+                "average_replacement_advantage": executed_replacement.get("average_replacement_advantage"),
+            },
+            "skipped_alpha": {
+                "skipped_sample_count": skipped_alpha.get("skipped_sample_count"),
+                "positive_skipped_count": skipped_alpha.get("positive_skipped_count"),
+                "high_return_skipped_count": skipped_alpha.get("high_return_skipped_count"),
+                "high_return_threshold": skipped_alpha.get("high_return_threshold"),
+                "average_high_return": skipped_alpha.get("average_high_return"),
+                "skip_reasons": skipped_alpha.get("skip_reasons") or {},
+                "high_return_skip_reasons": skipped_alpha.get("high_return_skip_reasons") or {},
+                "high_return_segments": skipped_alpha.get("high_return_segments") or {},
+            },
+        }
+
+    @staticmethod
+    def _candidate_research_gate(
+        *,
+        sample_count: int,
+        managed_win_rate: float | None,
+        managed_average_return: float | None,
+        average_return_20d: float | None,
+        concentration: dict[str, Any],
+        period_slices: dict[str, Any] | None = None,
+        regime_slices: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        blockers: list[str] = []
+        if sample_count < 20:
+            blockers.append("SAMPLE_COUNT_PENDING")
+        if managed_win_rate is None or managed_win_rate < 55.0:
+            blockers.append("MANAGED_WIN_RATE_PENDING")
+        if managed_average_return is None or managed_average_return <= 0:
+            blockers.append("MANAGED_RETURN_PENDING")
+        if average_return_20d is None or average_return_20d <= 0:
+            blockers.append("WINDOW_RETURN_PENDING")
+        if concentration.get("is_symbol_concentrated"):
+            blockers.append("SYMBOL_CONCENTRATION_HIGH")
+        if concentration.get("is_sector_group_concentrated"):
+            blockers.append("SECTOR_GROUP_CONCENTRATION_HIGH")
+        period_status = (period_slices or {}).get("status")
+        if period_status == "CANDIDATE_PERIOD_STABILITY_SAMPLE_PENDING":
+            blockers.append("PERIOD_STABILITY_SAMPLE_PENDING")
+        elif period_status and period_status != "CANDIDATE_PERIOD_STABILITY_PASSED":
+            blockers.append(period_status)
+        regime_status = (regime_slices or {}).get("status")
+        if regime_status == "CANDIDATE_REGIME_STABILITY_SAMPLE_PENDING":
+            blockers.append("REGIME_STABILITY_SAMPLE_PENDING")
+        elif regime_status and regime_status != "CANDIDATE_REGIME_STABILITY_PASSED":
+            blockers.append(regime_status)
+        return {
+            "status": "PASS" if not blockers else "RESEARCH_ONLY",
+            "blockers": blockers,
+            "minimum_sample_count": 20,
+            "minimum_managed_win_rate": 55.0,
+            "require_positive_managed_return": True,
+            "require_positive_20d_return": True,
+            "require_unconcentrated_symbols": True,
+            "require_unconcentrated_sector_groups": True,
+            "period_stability": period_status,
+            "regime_stability": regime_status,
+        }
+
+    @staticmethod
+    def _best_weak_exit_filter_capital_replay(variants: list[dict[str, Any]]) -> dict[str, Any]:
+        if not variants:
+            return {}
+
+        def score(variant: dict[str, Any]) -> tuple[int, int, float, float, float, int]:
+            opportunity = variant.get("opportunity_cost") or {}
+            selected = variant.get("selected_metrics") or {}
+            replacement = variant.get("replacement_quality") or {}
+            selected_count = int(variant.get("selected_sample_count") or 0)
+            comparable = int(replacement.get("comparable_event_count") or 0)
+            acceptable = 1 if opportunity.get("status") == "OPPORTUNITY_COST_ACCEPTABLE" else 0
+            enough_selected = 1 if selected_count >= 12 else 0
+            average_return = float(selected.get("managed_average_return") or -999.0)
+            win_rate = float(selected.get("managed_win_rate") or -999.0)
+            advantage = float(replacement.get("average_advantage") or -999.0)
+            return (acceptable, enough_selected, average_return, win_rate, advantage, comparable)
+
+        return max(variants, key=score)
+
+    def _weak_exit_filter_position_from_record(
+        self,
+        row: StrategyResearchSampleRecord,
+        plan: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {
+            "sample_id": row.sample_id,
+            "symbol": row.symbol,
+            "signal_date": row.signal_date,
+            "score": float(row.score or 0.0),
+            "reference_price": float(row.reference_price) if row.reference_price is not None else None,
+            "managed_return": float(plan["return_pct"]) if plan.get("return_pct") is not None else None,
+            "exit_reason": plan.get("exit_reason"),
+            "holding_days": plan.get("holding_days"),
+            "exit_date": self._exit_date_from_plan(row, plan),
+            "strategy_context": self._record_strategy_context(row),
+        }
+
+    def _weak_exit_filter_should_execute_replacement(
+        self,
+        row: StrategyResearchSampleRecord,
+        plan: dict[str, Any],
+        weakest: dict[str, Any],
+        *,
+        execution_mode: str,
+        rank_mode: str,
+    ) -> bool:
+        if execution_mode == "hold_until_exit":
+            return False
+        candidate_context = self._record_strategy_context(row)
+        held_context = weakest.get("strategy_context") or {}
+        candidate_rank = self._weak_exit_filter_rank_key(row, rank_mode=rank_mode)[0]
+        held_rank = self._weak_exit_filter_context_rank_score(
+            held_context,
+            score=float(weakest.get("score") or 0.0),
+            rank_mode=rank_mode,
+        )
+        candidate_slow = self._as_float(candidate_context.get("rps_slow")) or 0.0
+        rank_advantage = candidate_rank - held_rank
+        held_age_days = self._weak_exit_filter_held_age_days(row.signal_date, weakest.get("signal_date"))
+        candidate_score = float(row.score or 0.0)
+        held_score = float(weakest.get("score") or 0.0)
+        if execution_mode == "replace_high_confidence":
+            return (
+                candidate_slow >= 80.0
+                and held_age_days >= 14
+                and rank_advantage >= -4.0
+                and candidate_score >= held_score - 4.0
+            )
+        if execution_mode == "replace_high_confidence_strict":
+            return (
+                candidate_slow >= 85.0
+                and held_age_days >= 14
+                and rank_advantage >= -2.0
+                and candidate_score >= held_score - 2.0
+            )
+        return False
+
+    @staticmethod
+    def _weak_exit_filter_held_age_days(candidate_signal_date: Any, held_signal_date: Any) -> int:
+        if hasattr(candidate_signal_date, "to_pydatetime"):
+            candidate_signal_date = candidate_signal_date.to_pydatetime().date()
+        if hasattr(held_signal_date, "to_pydatetime"):
+            held_signal_date = held_signal_date.to_pydatetime().date()
+        if hasattr(candidate_signal_date, "date") and not hasattr(candidate_signal_date, "month"):
+            candidate_signal_date = candidate_signal_date.date()
+        if hasattr(held_signal_date, "date") and not hasattr(held_signal_date, "month"):
+            held_signal_date = held_signal_date.date()
+        try:
+            return max(0, (candidate_signal_date - held_signal_date).days)
+        except (AttributeError, TypeError):
+            return 0
+
+    def _weak_exit_filter_skip_detail(
+        self,
+        row: StrategyResearchSampleRecord,
+        plan: dict[str, Any],
+        *,
+        reason: str,
+        rank_mode: str,
+        selected_today: int,
+        open_positions: list[dict[str, Any]],
+        weakest: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        context = self._record_strategy_context(row)
+        rank_score = self._weak_exit_filter_rank_key(row, rank_mode=rank_mode)[0]
+        return {
+            "sample_id": row.sample_id,
+            "symbol": row.symbol,
+            "signal_date": row.signal_date,
+            "reason": reason,
+            "rank_score": rank_score,
+            "score": float(row.score or 0.0),
+            "managed_return": float(plan["return_pct"]) if plan.get("return_pct") is not None else None,
+            "return_20d": float(row.return_20d) if row.return_20d is not None else None,
+            "exit_reason": plan.get("exit_reason"),
+            "holding_days": plan.get("holding_days"),
+            "selected_today": selected_today,
+            "open_position_count": len(open_positions),
+            "open_symbols": [item.get("symbol") for item in open_positions],
+            "weakest_symbol": (weakest or {}).get("symbol"),
+            "weakest_managed_return": (weakest or {}).get("managed_return"),
+            "weakest_signal_date": (weakest or {}).get("signal_date"),
+            "strategy_context": context,
+        }
+
+    def _weak_exit_filter_skipped_alpha_diagnostics(
+        self,
+        skipped_details: list[dict[str, Any]],
+        *,
+        include_examples: bool = True,
+    ) -> dict[str, Any]:
+        positive = [
+            item for item in skipped_details
+            if item.get("managed_return") is not None and float(item["managed_return"]) > 0
+        ]
+        high_return_threshold = 5.0
+        high_return = [
+            item for item in skipped_details
+            if item.get("managed_return") is not None and float(item["managed_return"]) >= high_return_threshold
+        ]
+        high_returns = [float(item["managed_return"]) for item in high_return]
+        summary = {
+            "skipped_sample_count": len(skipped_details),
+            "positive_skipped_count": len(positive),
+            "high_return_skipped_count": len(high_return),
+            "high_return_threshold": high_return_threshold,
+            "average_high_return": self._average(high_returns),
+            "skip_reasons": self._skip_reason_counts(skipped_details),
+            "high_return_skip_reasons": self._skip_reason_counts(high_return),
+            "high_return_segments": {
+                "sector_group": self._skip_detail_segment_metrics(
+                    high_return,
+                    lambda item: (item.get("strategy_context") or {}).get("sector_group") or "UNKNOWN",
+                ),
+                "signal_quarter": self._skip_detail_segment_metrics(
+                    high_return,
+                    lambda item: self._quarter_key(item.get("signal_date")),
+                ),
+                "lowvol_bucket": self._skip_detail_segment_metrics(
+                    high_return,
+                    lambda item: self._lowvol_bucket((item.get("strategy_context") or {}).get("lowvol_rank")),
+                ),
+                "rps_slow_bucket": self._skip_detail_segment_metrics(
+                    high_return,
+                    lambda item: self._rps_bucket((item.get("strategy_context") or {}).get("rps_slow")),
+                ),
+                "market_breadth_bucket": self._skip_detail_segment_metrics(
+                    high_return,
+                    lambda item: self._market_breadth_bucket(
+                        (item.get("strategy_context") or {}).get("market_breadth_60")
+                    ),
+                ),
+            },
+        }
+        if include_examples:
+            summary["top_high_return_skipped"] = [
+                self._public_skip_detail(item)
+                for item in sorted(high_return, key=lambda value: float(value["managed_return"]), reverse=True)[:8]
+            ]
+        return summary
+
+    @staticmethod
+    def _skip_reason_counts(items: list[dict[str, Any]]) -> dict[str, int]:
+        return dict(Counter(str(item.get("reason") or "UNKNOWN") for item in items).most_common())
+
+    def _skip_detail_segment_metrics(self, items: list[dict[str, Any]], key_fn) -> dict[str, Any]:
+        groups: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+        for item in items:
+            groups[str(key_fn(item))].append(item)
+        output = {}
+        for key, rows in sorted(groups.items()):
+            returns = [float(item["managed_return"]) for item in rows if item.get("managed_return") is not None]
+            output[key] = {
+                "sample_count": len(rows),
+                "average_return": self._average(returns),
+                "skip_reasons": self._skip_reason_counts(rows),
+            }
+        return output
+
+    @staticmethod
+    def _public_skip_detail(item: dict[str, Any]) -> dict[str, Any]:
+        signal_date = item.get("signal_date")
+        weakest_signal_date = item.get("weakest_signal_date")
+        return {
+            "sample_id": item.get("sample_id"),
+            "symbol": item.get("symbol"),
+            "signal_date": signal_date.isoformat() if hasattr(signal_date, "isoformat") else signal_date,
+            "reason": item.get("reason"),
+            "rank_score": item.get("rank_score"),
+            "score": item.get("score"),
+            "managed_return": item.get("managed_return"),
+            "return_20d": item.get("return_20d"),
+            "exit_reason": item.get("exit_reason"),
+            "holding_days": item.get("holding_days"),
+            "open_position_count": item.get("open_position_count"),
+            "weakest_symbol": item.get("weakest_symbol"),
+            "weakest_managed_return": item.get("weakest_managed_return"),
+            "weakest_signal_date": weakest_signal_date.isoformat()
+            if hasattr(weakest_signal_date, "isoformat")
+            else weakest_signal_date,
+            "strategy_context": item.get("strategy_context") or {},
+        }
+
+    @staticmethod
+    def _weakest_exit_filter_position(open_positions: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if not open_positions:
+            return None
+        return min(
+            open_positions,
+            key=lambda item: (
+                float(item["managed_return"]) if item.get("managed_return") is not None else -999.0,
+                float(item.get("score") or 0.0),
+            ),
+        )
+
+    def _weak_exit_filter_replacement_event(
+        self,
+        candidate: StrategyResearchSampleRecord,
+        candidate_plan: dict[str, Any],
+        held_position: dict[str, Any],
+    ) -> dict[str, Any]:
+        candidate_return = (
+            float(candidate_plan["return_pct"]) if candidate_plan.get("return_pct") is not None else None
+        )
+        held_return = held_position.get("managed_return")
+        replacement_return = self._replacement_exit_return_pct(
+            held_position,
+            candidate.signal_date,
+        )
+        advantage = None
+        if candidate_return is not None and held_return is not None:
+            advantage = candidate_return - float(held_return)
+        replacement_advantage = None
+        if candidate_return is not None and replacement_return is not None:
+            replacement_advantage = candidate_return - replacement_return
+        held_signal_date = held_position.get("signal_date")
+        held_exit_date = held_position.get("exit_date")
+        return {
+            "candidate_sample_id": candidate.sample_id,
+            "candidate_symbol": candidate.symbol,
+            "candidate_signal_date": candidate.signal_date.isoformat(),
+            "candidate_score": float(candidate.score or 0.0),
+            "candidate_managed_return": candidate_return,
+            "candidate_exit_reason": candidate_plan.get("exit_reason"),
+            "candidate_holding_days": candidate_plan.get("holding_days"),
+            "candidate_strategy_context": self._record_strategy_context(candidate),
+            "against_sample_id": held_position.get("sample_id"),
+            "against_symbol": held_position.get("symbol"),
+            "against_signal_date": held_signal_date.isoformat()
+            if hasattr(held_signal_date, "isoformat")
+            else held_signal_date,
+            "against_exit_date": held_exit_date.isoformat() if hasattr(held_exit_date, "isoformat") else held_exit_date,
+            "against_score": held_position.get("score"),
+            "against_managed_return": held_return,
+            "against_replacement_return": replacement_return,
+            "against_exit_reason": held_position.get("exit_reason"),
+            "against_holding_days": held_position.get("holding_days"),
+            "against_strategy_context": held_position.get("strategy_context") or {},
+            "advantage": advantage,
+            "replacement_advantage": replacement_advantage,
+            "verdict": "REPLACE_WOULD_HELP" if advantage is not None and advantage > 0 else "KEEP_WOULD_HELP",
+            "replacement_verdict": "REPLACE_WOULD_HELP"
+            if replacement_advantage is not None and replacement_advantage > 0
+            else "KEEP_WOULD_HELP",
+        }
+
+    def _replacement_exit_return_pct(
+        self,
+        held_position: dict[str, Any],
+        replacement_date: Any,
+    ) -> float | None:
+        reference_price = held_position.get("reference_price")
+        symbol = held_position.get("symbol")
+        if reference_price in (None, 0) or not symbol or replacement_date is None:
+            return None
+        exit_price = self._close_price_on_or_before(symbol, replacement_date)
+        if exit_price is None:
+            return None
+        return exit_price / float(reference_price) * 100 - 100
+
+    def _close_price_on_or_before(self, symbol: str, trade_date: Any) -> float | None:
+        row = self.db.execute(
+            select(DailyBarRecord)
+            .where(
+                DailyBarRecord.symbol == symbol,
+                DailyBarRecord.trade_date <= trade_date,
+                DailyBarRecord.quality_status == "VALID",
+            )
+            .order_by(DailyBarRecord.trade_date.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        close = row.qfq_close or row.close
+        return float(close) if close is not None else None
+
+    @staticmethod
+    def _weak_exit_filter_replacement_quality(
+        events: list[dict[str, Any]],
+        *,
+        include_examples: bool = True,
+    ) -> dict[str, Any]:
+        comparable = [event for event in events if event.get("advantage") is not None]
+        helpful = [event for event in comparable if float(event["advantage"]) > 0]
+        harmful = [event for event in comparable if float(event["advantage"]) <= 0]
+        advantages = [float(event["advantage"]) for event in comparable]
+        replacement_comparable = [event for event in events if event.get("replacement_advantage") is not None]
+        replacement_helpful = [
+            event for event in replacement_comparable
+            if float(event["replacement_advantage"]) > 0
+        ]
+        replacement_advantages = [float(event["replacement_advantage"]) for event in replacement_comparable]
+        summary = {
+            "event_count": len(events),
+            "comparable_event_count": len(comparable),
+            "replace_helpful_count": len(helpful),
+            "replace_harmful_count": len(harmful),
+            "replace_helpful_rate": len(helpful) / len(comparable) * 100 if comparable else None,
+            "average_advantage": sum(advantages) / len(advantages) if advantages else None,
+            "replacement_comparable_event_count": len(replacement_comparable),
+            "replacement_helpful_count": len(replacement_helpful),
+            "replacement_helpful_rate": len(replacement_helpful) / len(replacement_comparable) * 100
+            if replacement_comparable
+            else None,
+            "average_replacement_advantage": sum(replacement_advantages) / len(replacement_advantages)
+            if replacement_advantages
+            else None,
+        }
+        if include_examples:
+            summary["top_helpful"] = sorted(helpful, key=lambda item: float(item["advantage"]), reverse=True)[:5]
+            summary["top_harmful"] = sorted(harmful, key=lambda item: float(item["advantage"]))[:5]
+        return summary
+
+    def _weak_exit_filter_rank_key(
+        self,
+        row: StrategyResearchSampleRecord,
+        *,
+        rank_mode: str = "weak_default",
+    ) -> tuple[float, str, str]:
+        context = self._record_strategy_context(row)
+        rank_score = self._weak_exit_filter_context_rank_score(
+            context,
+            score=float(row.score or 0.0),
+            rank_mode=rank_mode,
+        )
+        return (rank_score, str(row.signal_date), row.sample_id)
+
+    def _weak_exit_filter_context_rank_score(
+        self,
+        context: dict[str, Any],
+        *,
+        score: float,
+        rank_mode: str = "weak_default",
+    ) -> float:
+        rps_fast = self._as_float(context.get("rps_fast")) or 50.0
+        rps_slow = self._as_float(context.get("rps_slow")) or 50.0
+        lowvol = self._as_float(context.get("lowvol_rank")) or 0.5
+        sector_strength = self._as_float(context.get("sector_strength")) or 0.5
+        mid_lowvol = 1 - abs(lowvol - 0.60)
+        weak_zone = 1 - abs(sector_strength - 0.35)
+        if rank_mode == "rps_slow_priority":
+            rank_score = rps_slow * 0.52 + rps_fast * 0.14 + mid_lowvol * 20 + sector_strength * 6 + score * 0.04
+        elif rank_mode == "return_capture":
+            rank_score = rps_slow * 0.34 + rps_fast * 0.18 + mid_lowvol * 14 + sector_strength * 22 + score * 0.06
+        elif rank_mode == "lowvol_mid_guard":
+            rank_score = rps_slow * 0.30 + rps_fast * 0.16 + mid_lowvol * 34 + sector_strength * 8 + score * 0.05
+        elif rank_mode == "context_defensive":
+            rank_score = rps_slow * 0.32 + rps_fast * 0.14 + mid_lowvol * 24 + weak_zone * 14 + score * 0.05
+        else:
+            rank_score = (
+                rps_slow * 0.36
+                + rps_fast * 0.22
+                + mid_lowvol * 24
+                + sector_strength * 10
+                + score * 0.06
+            )
+        return rank_score
+
+    def _weak_exit_filter_opportunity_cost(
+        self,
+        selected_metrics: dict[str, Any],
+        skipped_metrics: dict[str, Any],
+    ) -> dict[str, Any]:
+        selected_count = selected_metrics.get("sample_count") or 0
+        skipped_count = skipped_metrics.get("sample_count") or 0
+        selected_average = selected_metrics.get("managed_average_return")
+        skipped_average = skipped_metrics.get("managed_average_return")
+        selected_win = selected_metrics.get("managed_win_rate")
+        skipped_win = skipped_metrics.get("managed_win_rate")
+        status = "OPPORTUNITY_COST_SAMPLE_PENDING"
+        if selected_count >= 12 and skipped_count >= 12 and selected_average is not None and skipped_average is not None:
+            average_gap = float(skipped_average) - float(selected_average)
+            win_gap = float(skipped_win or 0.0) - float(selected_win or 0.0)
+            status = (
+                "OPPORTUNITY_COST_HIGH"
+                if average_gap > 0.75 and win_gap > 3.0
+                else "OPPORTUNITY_COST_ACCEPTABLE"
+            )
+        else:
+            average_gap = None
+            win_gap = None
+        return {
+            "status": status,
+            "selected_sample_count": selected_count,
+            "skipped_sample_count": skipped_count,
+            "managed_average_return_gap": average_gap,
+            "managed_win_rate_gap": win_gap,
+        }
+
+    def _exit_date_from_plan(self, row: StrategyResearchSampleRecord, plan: dict[str, Any]) -> Any:
+        raw = plan.get("exit_date")
+        if raw:
+            try:
+                return date.fromisoformat(str(raw))
+            except ValueError:
+                pass
+        holding_days = int(plan.get("holding_days") or self.profile.research.horizon_days)
+        return row.signal_date + timedelta(days=max(1, holding_days))
+
+    def _record_managed_exit(self, row: StrategyResearchSampleRecord) -> dict[str, Any] | None:
+        details = row.details_json or {}
+        managed = details.get("managed_exit")
+        if isinstance(managed, dict) and managed.get("return_pct") is not None:
+            return {
+                "first_hit": managed.get("first_hit"),
+                "exit_reason": managed.get("exit_reason") or details.get("managed_exit_reason") or "UNKNOWN",
+                "exit_date": managed.get("exit_date") or details.get("managed_exit_date"),
+                "holding_days": managed.get("holding_days") or details.get("managed_holding_days"),
+                "exit_price": managed.get("exit_price"),
+                "return_pct": float(managed["return_pct"]),
+            }
+        if details.get("managed_return") is None:
+            return None
+        return {
+            "first_hit": None,
+            "exit_reason": details.get("managed_exit_reason") or "UNKNOWN",
+            "exit_date": details.get("managed_exit_date") or row.mature_date,
+            "holding_days": details.get("managed_holding_days") or self.profile.research.horizon_days,
+            "exit_price": None,
+            "return_pct": float(details["managed_return"]),
+        }
+
+    def _future_bars_for_record(self, row: StrategyResearchSampleRecord) -> pd.DataFrame:
+        if row.signal_date is None:
+            return pd.DataFrame()
+        rows = list(
+            self.db.execute(
+                select(DailyBarRecord)
+                .where(DailyBarRecord.symbol == row.symbol, DailyBarRecord.trade_date > row.signal_date)
+                .order_by(DailyBarRecord.trade_date)
+                .limit(self.profile.research.horizon_days)
+            ).scalars()
+        )
+        if len(rows) < self.profile.research.horizon_days:
+            return pd.DataFrame()
+        return pd.DataFrame(
+            [
+                {
+                    "trade_date": item.trade_date,
+                    "open": float(item.qfq_open or item.open),
+                    "high": float(item.qfq_high or item.high),
+                    "low": float(item.qfq_low or item.low),
+                    "close": float(item.qfq_close or item.close),
+                }
+                for item in rows
+            ]
+        )
+
+    @staticmethod
+    def _record_strategy_context(row: StrategyResearchSampleRecord) -> dict[str, Any]:
+        details = row.details_json or {}
+        context = details.get("strategy_context")
+        return context if isinstance(context, dict) else {}
+
+    def _record_period_slices(self, valid: list[tuple[StrategyResearchSampleRecord, dict[str, Any]]]) -> dict[str, Any]:
+        groups: defaultdict[str, list[tuple[StrategyResearchSampleRecord, dict[str, Any]]]] = defaultdict(list)
+        for row, plan in valid:
+            groups[self._quarter_key(row.signal_date)].append((row, plan))
+        return {
+            key: self._record_metrics_for_pairs(rows)
+            for key, rows in sorted(groups.items())
+        }
+
+    def _record_segment_metrics(
+        self,
+        valid: list[tuple[StrategyResearchSampleRecord, dict[str, Any]]],
+        key_fn,
+    ) -> dict[str, Any]:
+        groups: defaultdict[str, list[tuple[StrategyResearchSampleRecord, dict[str, Any]]]] = defaultdict(list)
+        for row, plan in valid:
+            groups[str(key_fn(row))].append((row, plan))
+        return {
+            key: self._record_metrics_for_pairs(rows)
+            for key, rows in sorted(groups.items())
+        }
+
+    def _record_metrics_for_pairs(self, rows: list[tuple[StrategyResearchSampleRecord, dict[str, Any]]]) -> dict[str, Any]:
+        returns = [float(plan["return_pct"]) for _row, plan in rows]
+        return20 = [float(row.return_20d) for row, _plan in rows if row.return_20d is not None]
+        return {
+            "sample_count": len(rows),
+            "managed_win_rate": self._win_rate(returns),
+            "managed_average_return": self._average(returns),
+            "win_rate_20d": self._win_rate(return20),
+            "average_return_20d": self._average(return20),
+        }
+
+    @staticmethod
+    def _quarter_key(value: Any) -> str:
+        if value is None:
+            return "UNKNOWN"
+        quarter = (value.month - 1) // 3 + 1
+        return f"{value.year}Q{quarter}"
+
+    @staticmethod
+    def _as_float(value: Any) -> float | None:
+        if value is None:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _average(values: list[Any]) -> float | None:
+        numbers = [float(value) for value in values if value is not None]
+        return sum(numbers) / len(numbers) if numbers else None
+
+    @classmethod
+    def _win_rate(cls, values: list[Any]) -> float | None:
+        numbers = [float(value) for value in values if value is not None]
+        return sum(value > 0 for value in numbers) / len(numbers) * 100 if numbers else None
 
     def _segment_metrics(self, samples: list[dict[str, Any]], key_fn) -> dict[str, dict[str, Any]]:
         groups: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -704,6 +3909,34 @@ class StrategyResearchService:
         if rank < 0.35:
             return "0_30_0_35"
         return "gte_0_35"
+
+    def _rps_bucket(self, value: Any) -> str:
+        if value is None:
+            return "UNKNOWN"
+        rank = float(value)
+        if rank < 60:
+            return "lt_60"
+        if rank < 70:
+            return "60_70"
+        if rank < 80:
+            return "70_80"
+        if rank < 90:
+            return "80_90"
+        return "gte_90"
+
+    def _market_breadth_bucket(self, value: Any) -> str:
+        if value is None:
+            return "UNKNOWN"
+        breadth = float(value)
+        if breadth < 0.35:
+            return "lt_0_35"
+        if breadth < 0.40:
+            return "0_35_0_40"
+        if breadth < 0.45:
+            return "0_40_0_45"
+        if breadth < 0.55:
+            return "0_45_0_55"
+        return "gte_0_55"
 
     def _shadow_filter_dimension(self, samples: list[dict[str, Any]], key_fn) -> dict[str, Any]:
         groups: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -820,14 +4053,24 @@ class StrategyResearchService:
             if route:
                 route_positions[str(route)].append(position)
         priority_routes = ("HOT", "WEAK", "EXPANSION", "REPAIR")
+        route_cursors = {route: 0 for route in priority_routes}
+        route_candidates = {
+            route: list(reversed(sorted(set(route_positions.get(route) or [])))) for route in priority_routes
+        }
         while len(positions) < target_count:
             before = len(positions)
             for route in priority_routes:
-                candidates = route_positions.get(route) or []
+                candidates = route_candidates.get(route) or []
                 if not candidates:
                     continue
-                index = min(len(candidates) - 1, max(0, len(candidates) * len(positions) // target_count))
+                index = route_cursors[route]
+                while index < len(candidates) and candidates[index] in positions:
+                    index += 1
+                if index >= len(candidates):
+                    route_cursors[route] = index
+                    continue
                 positions.add(candidates[index])
+                route_cursors[route] = index + 1
                 if len(positions) >= target_count:
                     break
             if len(positions) == before:
@@ -932,6 +4175,39 @@ class StrategyResearchService:
                 "thresholds": thresholds,
                 "source": "BATCH_PRELOAD",
             }
+
+    def _preload_research_contexts(
+        self,
+        trade_dates: list[Any],
+        *,
+        started_at: float | None = None,
+        time_budget_seconds: float | None = None,
+        cross_section_limit: int | None = None,
+    ) -> dict[str, int]:
+        unique_dates = sorted({trade_date for trade_date in trade_dates if trade_date is not None})
+        if not unique_dates:
+            return {"route_dates": 0, "cross_section_dates": 0, "cross_section_pending_dates": 0}
+        self._preload_selection_routes(unique_dates)
+        cross_section_dates = 0
+        for trade_date in unique_dates:
+            if cross_section_limit is not None and cross_section_dates >= max(0, cross_section_limit):
+                break
+            if (
+                started_at is not None
+                and time_budget_seconds is not None
+                and time.monotonic() - started_at >= max(0.0, time_budget_seconds)
+            ):
+                break
+            if trade_date not in self.contexts._cross_section_cache:
+                self.contexts.cross_section(trade_date)
+                cross_section_dates += 1
+        return {
+            "route_dates": len(unique_dates),
+            "cross_section_dates": cross_section_dates,
+            "cross_section_pending_dates": sum(
+                1 for trade_date in unique_dates if trade_date not in self.contexts._cross_section_cache
+            ),
+        }
 
     def replay_symbol(
         self,
@@ -1297,11 +4573,18 @@ class StrategyResearchService:
             "score": signal.score,
             "reasons": signal.reasons,
             "counter_evidence": signal.counter_evidence,
-            "strategy_context": signal.features.get("strategy_context") or {},
+            "strategy_context": self._sample_strategy_context(signal),
             "entry_date": history_date(first["trade_date"]),
             "signal_reference_price": signal_close,
             "execution_config_version": self.backtest.version,
         }
+
+    def _sample_strategy_context(self, signal) -> dict[str, Any]:
+        context = dict(signal.features.get("strategy_context") or {})
+        for key in self.SIGNAL_DIAGNOSTIC_REPAIR_FIELDS:
+            if context.get(key) is None and signal.features.get(key) is not None:
+                context[key] = signal.features.get(key)
+        return context
 
     def _sample_rejection_reason(self, signal, future: pd.DataFrame) -> str | None:
         execution = self.backtest.execution
@@ -1534,6 +4817,87 @@ class StrategyResearchService:
                 "market_breadth_60": (sample.get("strategy_context") or {}).get("market_breadth_60"),
             },
         )
+
+    @staticmethod
+    def _first_not_none(*values: Any) -> Any:
+        for value in values:
+            if value is not None:
+                return value
+        return None
+
+    def _sample_sector(
+        self,
+        symbol: str,
+        details: dict[str, Any],
+        context: dict[str, Any],
+        sector_cache: dict[str, str | None],
+    ) -> str | None:
+        if symbol not in sector_cache:
+            sector_cache[symbol] = self.db.scalar(
+                select(SymbolUniverseRecord.industry_board).where(SymbolUniverseRecord.symbol == symbol)
+            )
+        return (
+            sector_cache[symbol]
+            or details.get("sector")
+            or details.get("industry_board")
+            or context.get("sector")
+            or context.get("industry_board")
+        )
+
+    @staticmethod
+    def _strategy_context_snapshot(context: StrategyContext) -> dict[str, Any]:
+        payload = asdict(context) if is_dataclass(context) else dict(vars(context))
+        fallback_reasons = payload.get("fallback_reasons")
+        if isinstance(fallback_reasons, tuple):
+            payload["fallback_reasons"] = list(fallback_reasons)
+        return payload
+
+    def _signal_diagnostic_snapshot(self, symbol: str, signal_date: date) -> dict[str, float]:
+        indicators = self.profile.indicators
+        window = max(indicators.structure_window + 1, indicators.support_window + 1)
+        rows = list(
+            self.db.execute(
+                select(
+                    DailyBarRecord.trade_date,
+                    func.coalesce(DailyBarRecord.qfq_close, DailyBarRecord.close),
+                    func.coalesce(DailyBarRecord.qfq_high, DailyBarRecord.high),
+                    func.coalesce(DailyBarRecord.qfq_low, DailyBarRecord.low),
+                    DailyBarRecord.volume,
+                )
+                .where(
+                    DailyBarRecord.symbol == symbol,
+                    DailyBarRecord.trade_date <= signal_date,
+                    DailyBarRecord.quality_status == "VALID",
+                )
+                .order_by(DailyBarRecord.trade_date.desc())
+                .limit(window)
+            ).all()
+        )
+        if len(rows) < window:
+            return {}
+        rows = list(reversed(rows))
+        closes = [float(row[1]) for row in rows if row[1] is not None]
+        highs = [float(row[2]) for row in rows if row[2] is not None]
+        lows = [float(row[3]) for row in rows if row[3] is not None]
+        volumes = [float(row[4] or 0) for row in rows if row[4] is not None]
+        if not closes or not highs or not lows or not volumes:
+            return {}
+        close_now = closes[-1]
+        high60 = max(highs[-indicators.structure_window :])
+        low60 = min(lows[-indicators.structure_window :])
+        support_volumes = volumes[-indicators.support_window - 1 : -1]
+        reference_volumes = volumes[-indicators.structure_window - 1 : -1]
+        average_volume = sum(support_volumes) / len(support_volumes) if support_volumes else 0.0
+        reference_volume = sum(reference_volumes) / len(reference_volumes) if reference_volumes else 0.0
+        recent_volume = volumes[-indicators.dry_volume_recent :]
+        smooth_momentum = self.engine._smooth_momentum(pd.Series(closes), window=25)
+        return {
+            "drawdown_60": close_now / high60 - 1 if high60 > 0 else 0.0,
+            "price_position_60": (close_now - low60) / (high60 - low60) if high60 > low60 else 0.5,
+            "volume_ratio": volumes[-1] / max(average_volume, 1),
+            "dry_volume_ratio": (sum(recent_volume) / len(recent_volume)) / max(reference_volume, 1),
+            **smooth_momentum,
+        }
 
     def _upsert_record(self, sample: dict[str, Any]) -> StrategyResearchSampleRecord:
         record = self._record(sample)

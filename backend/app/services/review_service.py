@@ -36,10 +36,14 @@ class ReviewService:
         self.backtest = load_backtest_config()
         self.engine = StrategyEngine()
 
-    def mature(self, through_date: date) -> dict[str, int]:
+    def mature(self, through_date: date, *, backfill_missing: bool = True) -> dict[str, int]:
         updated = 0
         theses = self.db.scalars(select(TradeThesisRecord).where(TradeThesisRecord.signal_date < through_date)).all()
-        backfill = self._backfill_review_ranges(theses, through_date)
+        backfill = (
+            self._backfill_review_ranges(theses, through_date)
+            if backfill_missing
+            else self._deferred_review_backfill(theses, through_date)
+        )
         for thesis in theses:
             bars = self.db.scalars(
                 select(DailyBarRecord)
@@ -92,6 +96,49 @@ class ReviewService:
             ),
             "backfill": backfill,
             "forward_gate": forward_gate,
+        }
+
+    def _deferred_review_backfill(self, theses: list[TradeThesisRecord], through_date: date) -> dict:
+        pending = []
+        for thesis in theses:
+            if (through_date - thesis.signal_date).days < 1:
+                continue
+            outcome = self.db.scalar(
+                select(RecommendationOutcomeRecord).where(RecommendationOutcomeRecord.thesis_id == thesis.thesis_id)
+            )
+            if outcome and outcome.maturity_status == "MATURE":
+                continue
+            covered = self.db.scalar(
+                select(func.count(DailyBarRecord.id)).where(
+                    DailyBarRecord.symbol == thesis.symbol,
+                    DailyBarRecord.trade_date > thesis.signal_date,
+                    DailyBarRecord.trade_date <= through_date,
+                    DailyBarRecord.quality_status == "VALID",
+                )
+            )
+            expected = min(max(1, (through_date - thesis.signal_date).days), 20)
+            if int(covered or 0) < expected:
+                pending.append(
+                    {
+                        "thesis_id": thesis.thesis_id,
+                        "symbol": thesis.symbol,
+                        "signal_date": thesis.signal_date.isoformat(),
+                        "through_date": through_date.isoformat(),
+                        "covered_before": int(covered or 0),
+                        "expected_bars": expected,
+                    }
+                )
+        return {
+            "status": "DEFERRED",
+            "reason": "今日计划主链路不同步补齐复盘日线，缺口交由后台补齐或手动复盘任务处理。",
+            "requested": len(pending),
+            "completed": 0,
+            "failed": 0,
+            "inserted": 0,
+            "updated": 0,
+            "improved": 0,
+            "symbols": pending[:20],
+            "errors": [],
         }
 
     def _backfill_review_ranges(self, theses: list[TradeThesisRecord], through_date: date) -> dict:

@@ -31,7 +31,7 @@ SECTOR_GROUP_RULES = (
     ("消费服务", ("食品", "饮料", "酒", "乳制品", "家电", "电器", "家居")),
     ("医药健康", ("医药", "医疗", "药", "生物", "保健")),
     ("金融地产", ("银行", "证券", "保险", "地产", "房地产")),
-    ("公用运输", ("电力", "燃气", "水务", "机场", "港口", "运输", "物流", "高速")),
+    ("公用运输", ("电力", "发电", "燃气", "供气", "供热", "水务", "环保", "环境保护", "机场", "港口", "运输", "物流", "交通", "高速", "公路", "铁路", "路桥")),
     ("农业基础", ("农业", "种植", "养殖", "饲料", "渔业")),
 )
 
@@ -71,6 +71,7 @@ class AnalysisContextService:
         if route is None:
             route = self.market.selection_route(signal_date)
             self._route_cache[signal_date] = route
+        market_momentum = self._market_momentum(signal_date, route.get("breadth_60"))
         cross_section = self.cross_section(signal_date).get(symbol)
         fallbacks: list[str] = []
         if cross_section is None:
@@ -121,10 +122,47 @@ class AnalysisContextService:
             rps_fast=rps_fast,
             rps_slow=rps_slow,
             market_breadth_60=route.get("breadth_60"),
+            market_breadth_60_delta_3d=market_momentum["breadth_60_delta_3d"],
+            recent_risk_off_count_3d=market_momentum["recent_risk_off_count_3d"],
             lowvol_rank=lowvol_rank,
             sector_group=self._sector_group(sector),
             fallback_reasons=tuple(fallbacks),
         )
+
+    def _market_momentum(self, signal_date: date, current_breadth_60: float | None) -> dict:
+        dates = list(
+            self.db.scalars(
+                select(DailyBarRecord.trade_date)
+                .where(DailyBarRecord.trade_date <= signal_date, DailyBarRecord.quality_status == "VALID")
+                .distinct()
+                .order_by(DailyBarRecord.trade_date.desc())
+                .limit(4)
+            ).all()
+        )
+        previous_dates = [item for item in dates if item < signal_date][:3]
+        risk_off_count = 0
+        breadth_values: list[float] = []
+        for item in previous_dates:
+            regime = self._regime_cache.get(item)
+            if regime is None:
+                regime = self.market.calculate(item).regime
+                self._regime_cache[item] = regime
+            if regime == "RISK_OFF":
+                risk_off_count += 1
+            route = self._route_cache.get(item)
+            if route is None:
+                route = self.market.selection_route(item)
+                self._route_cache[item] = route
+            breadth = route.get("breadth_60")
+            if breadth is not None:
+                breadth_values.append(float(breadth))
+        breadth_delta = None
+        if current_breadth_60 is not None and breadth_values:
+            breadth_delta = float(current_breadth_60) - sum(breadth_values) / len(breadth_values)
+        return {
+            "recent_risk_off_count_3d": risk_off_count,
+            "breadth_60_delta_3d": breadth_delta,
+        }
 
     @staticmethod
     def _sector_group(sector: str | None) -> str | None:

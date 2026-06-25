@@ -112,10 +112,10 @@ onMounted(load);
         <div class="path"><span>一日<b>{{ 百分比(detail.return_1d) }}</b></span><span>三日<b>{{ 百分比(detail.return_3d) }}</b></span><span>五日<b>{{ 百分比(detail.return_5d) }}</b></span><span>十日<b>{{ 百分比(detail.return_10d) }}</b></span><span>20日窗口<b>{{ 百分比(detail.return_20d) }}</b></span></div>
         <h3>路径退出</h3>
         <div class="path compact"><span>状态<b>{{ 中文(detail.managed_exit_reason) }}</b></span><span>收益<b>{{ 百分比(detail.managed_return) }}</b></span><span>持有<b>{{ detail.managed_holding_days ?? '—' }}日</b></span><span>日期<b>{{ detail.managed_exit_date || '—' }}</b></span></div>
-        <h3>当时20日论点</h3>
+        <h3>当时20日研究窗口</h3>
         <div class="window-detail">
           <b>{{ 中文(detail.holding_window_thesis?.code) }}</b>
-          <span>可拿满 {{ detail.holding_window_thesis?.can_hold_full_window ? '是' : '否' }}</span>
+          <span>支持观察 {{ detail.holding_window_thesis?.can_hold_full_window ? '是' : '否' }}</span>
           <span>近满窗 {{ 百分比(detail.holding_window_thesis?.near_full_window_sample_ratio, 1) }}</span>
           <span>到期 {{ 百分比(detail.holding_window_thesis?.time_exit_sample_ratio, 1) }}</span>
         </div>

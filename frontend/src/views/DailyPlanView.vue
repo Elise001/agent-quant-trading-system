@@ -30,8 +30,11 @@ const showRecentBackfill = computed(() => ['MISSING', 'RUNNING', 'PARTIAL'].incl
 const marketRegime = computed(() => plan.value.summary?.market_regime?.regime);
 const marketSnapshot = computed(() => plan.value.summary?.market_regime || {});
 const scanExplanation = computed(() => scan.value.explanation || {});
+const strategyCombo = computed(() => scan.value.strategy_combo || {});
+const comboSleeves = computed(() => strategyCombo.value.sleeves || []);
 const productionKeys = computed(() => scan.value.production_strategy_keys || scan.value.paper_observation?.production_strategy_keys || []);
 const researchKeys = computed(() => scan.value.research_observation_keys || scan.value.paper_observation?.research_observation_keys || []);
+const trialKeys = computed(() => scan.value.trial_candidate_keys || scan.value.paper_observation?.trial_candidate_keys || []);
 const productionEmpty = computed(() => plan.value.status === 'COMPLETED' && !productionKeys.value.length);
 const researchObservationText = computed(() => researchKeys.value.map((item: string) => 中文(item)).join('、') || '暂无');
 const generatedCount = computed(() => scan.value.selected ?? recommendations.value.length + inactiveRecommendations.value.length);
@@ -227,7 +230,28 @@ onMounted(load);
     <section v-if="productionEmpty || researchKeys.length" class="strategy-gate-strip section-space">
       <span :class="{ warning: productionEmpty }">正式 {{ productionKeys.length }}</span>
       <span>观察 {{ researchObservationText }}</span>
+      <span v-if="trialKeys.length">试运行 {{ trialKeys.length }}</span>
       <span v-if="productionEmpty">路径门禁已拦截生产</span>
+    </section>
+
+    <section v-if="comboSleeves.length" class="combo-board glass-panel section-space">
+      <div class="combo-head">
+        <div><span>策略组合</span><h2>市场路由 {{ 中文(strategyCombo.current_route) }}</h2></div>
+        <b>{{ strategyCombo.production_strategy_keys?.length || 0 }} 正式 · {{ strategyCombo.trial_candidate_keys?.length || 0 }} 试运行</b>
+      </div>
+      <div class="combo-grid">
+        <article v-for="sleeve in comboSleeves" :key="sleeve.role" class="combo-card" :data-status="sleeve.status">
+          <div><span>{{ sleeve.label }}</span><b>{{ 中文(sleeve.status) }}</b></div>
+          <p>{{ sleeve.purpose }}</p>
+          <small>{{ 中文(sleeve.next_action) }}</small>
+          <div v-if="sleeve.research_queue?.length" class="combo-research">
+            <b v-for="item in sleeve.research_queue.slice(0, 2)" :key="item.candidate_key">
+              {{ item.candidate_key }} · {{ 中文(item.status) }} · {{ 百分比(item.managed_average_return) }}
+            </b>
+          </div>
+          <em>{{ sleeve.strategies?.length || 0 }} 策略 · {{ sleeve.route_supported ? '匹配当前路由' : '等待路由' }}</em>
+        </article>
+      </div>
     </section>
 
     <el-alert v-if="eventSummary.hard_risks" class="risk-alert section-space" :title="`已归档 ${eventSummary.hard_risks} 条官方硬风险证据；仅命中相关股票时触发否决，不是荐股前置步骤`" type="warning" :closable="false" show-icon />
@@ -362,7 +386,7 @@ onMounted(load);
           <el-table-column label="持有进度" width="142"><template #default="scope">{{ scope.row.holding_days || 0 }} / {{ scope.row.max_holding_days || 20 }} 日 · 余 {{ scope.row.days_to_time_exit ?? '--' }}</template></el-table-column>
           <el-table-column label="路径状态" width="128"><template #default="scope">{{ 中文(scope.row.exit_state) }}</template></el-table-column>
           <el-table-column label="窗口计划" width="132"><template #default="scope">{{ 中文(scope.row.holding_window_plan?.code || scope.row.holding_window_gate?.code) }}</template></el-table-column>
-          <el-table-column label="20日论点" width="136"><template #default="scope">{{ 中文(scope.row.holding_window_thesis?.code) }}</template></el-table-column>
+          <el-table-column label="研究窗口" width="136"><template #default="scope">{{ 中文(scope.row.holding_window_thesis?.code) }}</template></el-table-column>
           <el-table-column label="复核证据" min-width="180"><template #default="scope"><span class="evidence-cell">{{ triggerEvidenceText(scope.row) }}</span></template></el-table-column>
           <el-table-column label="今日动作" width="118"><template #default="scope">{{ 中文(scope.row.latest_action) }}</template></el-table-column>
         </el-table>
@@ -371,7 +395,7 @@ onMounted(load);
     </section>
 
     <el-drawer v-model="detailOpen" title="策略证据" size="460px">
-      <template v-if="active"><h2>{{ active.name || active.symbol }}</h2><div class="chip-row"><span class="soft-chip">{{ 中文(active.strategy_key) }}</span><span class="soft-chip">期望收益 {{ 百分比(active.expected_return) }}</span><span class="soft-chip">期望回撤 {{ 百分比(active.expected_drawdown) }}</span></div><h3>支持证据</h3><p v-for="line in active.reasons_json" :key="line">{{ 中文文本(line) }}</p><h3>资金决策</h3><div class="thesis-detail"><b>{{ 中文(capitalAction(active).action) }}</b><span>建议仓位 {{ 百分比(capitalAction(active).planned_position_pct) }} · 持仓 {{ capitalAction(active).open_positions ?? 0 }} · 剩余 {{ capitalAction(active).remaining_slots ?? 0 }}</span><small>{{ capitalAction(active).message || '旧推荐未记录资金取舍建议。' }}</small></div><h3>20日论点</h3><div class="thesis-detail"><b>{{ 中文(holdingThesis(active).code) }}</b><span>可拿满 {{ holdingThesis(active).can_hold_full_window ? '是' : '否' }} · 平均持有 {{ 数值(holdingThesis(active).managed_average_holding_days, 1) }} 日 · 近满窗 {{ 百分比(holdingThesis(active).near_full_window_sample_ratio, 1) }} · 到期 {{ 百分比(holdingThesis(active).time_exit_sample_ratio, 1) }}</span><small>{{ holdingThesis(active).message || '二十日仅作统一研究窗口。' }}</small></div><h3 v-if="holdingPolicies(active).length">持有窗口政策</h3><div v-if="holdingPolicies(active).length" class="policy-detail"><div v-for="policy in holdingPolicies(active)" :key="policy.key" :class="policyTone(policy.action)"><b>{{ 中文(policy.action) }}</b><span>{{ policy.label }}</span><small>{{ policy.sample_count }} 条样本 · 胜率 {{ 百分比(policy.managed_win_rate) }} · 收益 {{ 百分比(policy.managed_average_return) }}</small><em>{{ policy.evidence }}</em></div></div><h3>反证与取消条件</h3><el-alert v-for="line in active.counter_evidence_json" :key="line" :title="中文文本(line)" type="warning" :closable="false" show-icon /></template>
+      <template v-if="active"><h2>{{ active.name || active.symbol }}</h2><div class="chip-row"><span class="soft-chip">{{ 中文(active.strategy_key) }}</span><span class="soft-chip">期望收益 {{ 百分比(active.expected_return) }}</span><span class="soft-chip">期望回撤 {{ 百分比(active.expected_drawdown) }}</span></div><h3>支持证据</h3><p v-for="line in active.reasons_json" :key="line">{{ 中文文本(line) }}</p><h3>资金决策</h3><div class="thesis-detail"><b>{{ 中文(capitalAction(active).action) }}</b><span>建议仓位 {{ 百分比(capitalAction(active).planned_position_pct) }} · 持仓 {{ capitalAction(active).open_positions ?? 0 }} · 剩余 {{ capitalAction(active).remaining_slots ?? 0 }}</span><small>{{ capitalAction(active).message || '旧推荐未记录资金取舍建议。' }}</small></div><h3>20日研究窗口</h3><div class="thesis-detail"><b>{{ 中文(holdingThesis(active).code) }}</b><span>支持观察至窗口 {{ holdingThesis(active).can_hold_full_window ? '是' : '否' }} · 平均持有 {{ 数值(holdingThesis(active).managed_average_holding_days, 1) }} 日 · 近满窗 {{ 百分比(holdingThesis(active).near_full_window_sample_ratio, 1) }} · 到期 {{ 百分比(holdingThesis(active).time_exit_sample_ratio, 1) }}</span><small>{{ holdingThesis(active).message || '二十日仅作统一研究窗口。' }}</small></div><h3 v-if="holdingPolicies(active).length">持有窗口政策</h3><div v-if="holdingPolicies(active).length" class="policy-detail"><div v-for="policy in holdingPolicies(active)" :key="policy.key" :class="policyTone(policy.action)"><b>{{ 中文(policy.action) }}</b><span>{{ policy.label }}</span><small>{{ policy.sample_count }} 条样本 · 胜率 {{ 百分比(policy.managed_win_rate) }} · 收益 {{ 百分比(policy.managed_average_return) }}</small><em>{{ policy.evidence }}</em></div></div><h3>反证与取消条件</h3><el-alert v-for="line in active.counter_evidence_json" :key="line" :title="中文文本(line)" type="warning" :closable="false" show-icon /></template>
     </el-drawer>
     <el-dialog v-model="buyOpen" title="确认实际成交" width="430px">
       <el-form label-position="top"><el-form-item label="实际成交价"><el-input-number v-model="buy.price" :precision="3" :min="0.01" /></el-form-item><el-form-item label="成交数量（整百股）"><el-input-number v-model="buy.quantity" :step="100" :min="100" /></el-form-item><el-form-item label="组合仓位"><el-slider v-model="buy.position_pct" :min="1" :max="20" show-input /></el-form-item></el-form>
@@ -390,4 +414,7 @@ onMounted(load);
 .window-chip.thesis{display:flex;width:max-content;max-width:100%;color:#92400e;background:rgba(245,158,11,.12)}
 .thesis-detail{display:grid;gap:5px;margin-bottom:14px;padding:10px;border-radius:10px;background:rgba(245,158,11,.08)}.thesis-detail b{color:#92400e;font-size:12px}.thesis-detail span{font-size:12px;font-weight:800}.thesis-detail small{color:var(--aq-text-muted);font-size:11px;line-height:1.45}
 .evidence-cell{color:var(--aq-text-muted);font-size:11px;white-space:normal}
+.combo-board{padding:14px}.combo-head{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:10px}.combo-head span{color:var(--aq-primary);font-size:10px;font-weight:800;letter-spacing:.12em}.combo-head h2{margin:3px 0 0;font-size:18px}.combo-head b{color:var(--aq-text-muted);font-size:12px}.combo-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}.combo-card{min-width:0;padding:10px;border:1px solid var(--aq-border-subtle);border-radius:10px;background:var(--aq-surface-subtle)}.combo-card div{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.combo-card span{color:var(--aq-text-muted);font-size:11px}.combo-card b{color:var(--aq-text);font-size:12px;text-align:right}.combo-card p{min-height:34px;margin:7px 0;color:var(--aq-text-secondary);font-size:11px;line-height:1.45}.combo-card small,.combo-card em{display:block;color:var(--aq-text-muted);font-size:10px;font-style:normal}.combo-research{display:block!important;margin:7px 0;padding:6px;border-radius:8px;background:rgba(15,23,42,.05)}.combo-research b{display:block;overflow:hidden;text-align:left;text-overflow:ellipsis;white-space:nowrap;color:var(--aq-text-secondary);font-size:10px;font-weight:700;line-height:1.5}.combo-card[data-status="PRODUCTION_ROUTE_READY"]{border-color:rgba(16,185,129,.26);background:rgba(16,185,129,.08)}.combo-card[data-status="TRIAL_ROUTE_READY"],.combo-card[data-status="RESEARCH_OBSERVATION_ROUTE_READY"]{border-color:rgba(14,165,233,.26);background:rgba(14,165,233,.08)}.combo-card[data-status="MISSING_SLEEVE"],.combo-card[data-status="QUALITY_GATE_BLOCKED"]{border-color:rgba(245,158,11,.28);background:rgba(245,158,11,.08)}
+@media(max-width:1250px){.combo-grid{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:760px){.combo-head{align-items:flex-start;flex-direction:column}.combo-grid{grid-template-columns:1fr}}
 </style>
