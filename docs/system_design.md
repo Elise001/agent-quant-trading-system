@@ -67,11 +67,11 @@ Tushare、MyData、AKShare 不在运行依赖或自动任务中。没有独立�
 | 标的与行情 | `symbol_universe`、`daily_bars`、`quote_snapshots` |
 | 市场上下文 | `market_regimes`、`sector_states` |
 | 策略与计划 | `strategy_versions`、`daily_plan_runs`、`trade_theses` |
-| 结果与研究 | `recommendation_outcomes`、`strategy_research_samples`、`model_versions` |
+| 结果与研究 | `recommendation_outcomes`、`strategy_research_samples` |
 | 持仓 | `positions`、`position_events` |
 | 深度分析 | `deep_analyses`、`deep_analysis_messages` |
 | 事件证据 | `news_materials`、`news_events`、`event_impacts`、`event_evidence` |
-| 数据源审计 | `market_data_source_health`、`data_source_token_states`、`data_source_usage_events` |
+| 数据源审计 | `data_source_token_states`、`data_source_usage_events`、`market_data_backfill_events` |
 
 数据库结构只通过 Alembic 迁移演进。迁移文件即使对应旧阶段也不得随意删除，否则既有运行库无法升级。
 
@@ -86,7 +86,7 @@ Tushare、MyData、AKShare 不在运行依赖或自动任务中。没有独立�
 - 历史回放按上市日和退市日还原时点股票池，不使用“今天仍上市”过滤历史。
 - 入场按次一交易日开盘，执行 T+1、停牌不可买、涨停不可买、滑点、佣金、印花税和过户费。
 - 复权、昨收、交易状态、历史 ST、上市/退市日期覆盖不足时，研究状态保持 `BLOCKED`。
-- 机器学习只允许用于候选排序和风险校准；没有稳定样本外增益时不接入生产。
+- 机器学习只允许用于候选排序和风险校准；没有稳定样本外增益时不接入生产。当前系统只保留 `ml-readiness` 样本门禁，不维护独立模型注册表。
 - 策略只有历史回放、真实前向样本和人工审核全部通过后才能发布。
 
 ## API

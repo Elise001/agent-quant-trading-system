@@ -1,5 +1,4 @@
 from datetime import date
-from typing import Any
 
 from pydantic import Field, model_validator
 
@@ -44,8 +43,3 @@ class DeepAnalysisQuestionRequest(ContractModel):
 
 class EventRefreshRequest(ContractModel):
     limit_per_source: int = Field(default=8, ge=1, le=30)
-
-
-class ApiEnvelope(ContractModel):
-    status: str
-    data: dict[str, Any] = Field(default_factory=dict)

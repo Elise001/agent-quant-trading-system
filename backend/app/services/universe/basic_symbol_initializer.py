@@ -150,11 +150,3 @@ class BasicSymbolInitializer:
 
     def _json_safe_record(self, record: dict[str, Any]) -> dict[str, Any]:
         return {str(key): value.item() if hasattr(value, "item") else value for key, value in record.items()}
-
-
-def local_basic_symbol_count(db: Session) -> int:
-    return len(
-        db.scalars(
-            select(SymbolUniverseRecord.symbol).where(SymbolUniverseRecord.asset_type == AssetType.A_SHARE.value)
-        ).all()
-    )

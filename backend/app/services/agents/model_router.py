@@ -52,9 +52,6 @@ class ModelRouter:
         if len(config_path.parents) >= 3:
             load_dotenv(config_path.parents[2] / ".env", override=False)
 
-    def load_default_config(self) -> ModelConfig:
-        return self.load_configs()[0]
-
     def load_configs(self) -> list[ModelConfig]:
         if self.config_path.exists():
             with self.config_path.open("r", encoding="utf-8") as f:

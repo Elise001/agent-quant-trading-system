@@ -2,6 +2,8 @@
 
 Updated: 2026-06-28
 
+This file is the only short-lived current-objective snapshot. Verify every current fact from local docs, configs, code, and the runtime database before acting.
+
 ## Active Objective
 
 Fastest path is no longer broad strategy exploration. The active priority is to turn the current Daily Plan research combo into an auditable mature-review loop while repairing SECTOR_ROUTE execution left tail.
@@ -13,7 +15,7 @@ Fastest path is no longer broad strategy exploration. The active priority is to 
 - `WEAK_REPAIR=0`
 - `CASH_RESERVE` only fills missing candidate slots
 
-Current preferred research candidate:
+Preferred research candidate:
 
 - `cat_stop_8_time_exit_20d`
 - dynamic defensive rule: `defensive_utility_position_guard_043_or_core`
@@ -46,7 +48,7 @@ Current preferred research candidate:
 ## Next Short Path
 
 - Check current Daily Plan research combo and pending mature preview.
-- If mature review is due, run `ReviewService.mature(..., backfill_missing=False)` and compare sleeve managed outcomes.
+- If mature review is due, run `ReviewService.mature(..., backfill_missing=False)` or the equivalent API path and compare sleeve managed outcomes.
 - If not due, expand research-trial samples over adjacent signal dates in small batches.
 - Run one focused SECTOR_ROUTE execution-left-tail experiment: gap-open stop handling, stop-gap wait/reclaim, or pre-stop risk deweighting.
 

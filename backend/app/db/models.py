@@ -397,34 +397,6 @@ class EventEvidenceRecord(Base, TimestampMixin):
     locator: Mapped[str | None] = mapped_column(String(256))
 
 
-class ModelVersionRecord(Base, TimestampMixin):
-    __tablename__ = "model_versions"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    model_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
-    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
-    sample_count: Mapped[int] = mapped_column(Integer, nullable=False)
-    metrics_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
-    artifact_path: Mapped[str | None] = mapped_column(Text)
-    reviewed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    published_at: Mapped[datetime | None] = mapped_column(DateTime)
-
-
-class MarketDataSourceHealthRecord(Base, TimestampMixin):
-    __tablename__ = "market_data_source_health"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    source: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
-    status: Mapped[str] = mapped_column(String(32), nullable=False)
-    last_success_at: Mapped[datetime | None] = mapped_column(DateTime)
-    last_failed_at: Mapped[datetime | None] = mapped_column(DateTime)
-    latency_ms: Mapped[int | None] = mapped_column(Integer)
-    error_message: Mapped[str | None] = mapped_column(Text)
-    quota_state_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
-    field_coverage_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=beijing_now, nullable=False)
-
-
 class MarketDataBackfillEventRecord(Base, TimestampMixin):
     __tablename__ = "market_data_backfill_events"
 

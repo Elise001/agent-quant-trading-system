@@ -240,7 +240,3 @@ def _config_path() -> Path:
 def load_strategy_document() -> StrategyProfileDocument:
     with _config_path().open("r", encoding="utf-8") as handle:
         return StrategyProfileDocument.model_validate(yaml.safe_load(handle) or {})
-
-
-def clear_strategy_config_cache() -> None:
-    load_strategy_document.cache_clear()

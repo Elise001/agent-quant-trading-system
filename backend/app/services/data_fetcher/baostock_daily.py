@@ -146,7 +146,8 @@ class BaoStockDailyFetcher(MarketDataFetcher):
                 }
             )
         if query.error_code != "0":
-            raise BaoStockDataFetchError(self._clean_error_message(query.error_msg) or f"BaoStock query failed: {symbol}")
+            message = self._clean_error_message(query.error_msg) or f"BaoStock query failed: {symbol}"
+            raise BaoStockDataFetchError(message)
         if not rows:
             message = self._clean_error_message(query.error_msg)
             if message == "用户未登录":
@@ -155,41 +156,6 @@ class BaoStockDailyFetcher(MarketDataFetcher):
                 f"BaoStock returned no daily data for {symbol} from {start.isoformat()} to {end.isoformat()}"
             )
         return rows[-count:]
-
-    def fetch_status_history(
-        self,
-        symbol: str,
-        *,
-        start_date: date,
-        end_date: date,
-    ) -> dict[str, dict[str, Any]]:
-        try:
-            import baostock as bs
-        except ImportError as exc:
-            raise BaoStockDataFetchError("baostock dependency is not installed") from exc
-        self._login(bs)
-        try:
-            query = bs.query_history_k_data_plus(
-                self._to_baostock_code(symbol, AssetType.A_SHARE),
-                "date,tradestatus,isST",
-                start_date=start_date.isoformat(),
-                end_date=end_date.isoformat(),
-                frequency="d",
-                adjustflag="3",
-            )
-            if query.error_code != "0":
-                raise BaoStockDataFetchError(f"BaoStock status query failed: {query.error_msg}")
-            result: dict[str, dict[str, Any]] = {}
-            while query.next():
-                raw = dict(zip(query.fields, query.get_row_data(), strict=True))
-                result[raw["date"]] = {
-                    "trade_status": "TRADING" if raw.get("tradestatus") == "1" else "SUSPENDED",
-                    "is_st": raw.get("isST") == "1",
-                    "baostock_status": raw,
-                }
-            return result
-        finally:
-            bs.logout()
 
     def fetch_a_share_trade_dates(self, *, start_date: date, end_date: date) -> list[date]:
         try:

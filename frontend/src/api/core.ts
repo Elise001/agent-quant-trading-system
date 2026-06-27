@@ -14,17 +14,10 @@ export const getCoverage = async () => (await http.get('/api/data-coverage')).da
 export const getCoverageFull = async () => (await http.get('/api/data-coverage', { timeout: 180000 })).data;
 export const getCoverageSummary = async () => (await http.get('/api/data-coverage/summary', { timeout: 30000 })).data;
 export const getResearchReadiness = async () => (await http.get('/api/research-readiness')).data;
-export const getMlReadiness = async () => (await http.get('/api/ml-readiness')).data;
 export const getStrategies = async (refresh = false) =>
   (await http.get('/api/strategy-versions', { params: { refresh }, timeout: refresh ? 180000 : 30000 })).data;
-export const backfillHistory = async (limit = 20, bars = 3000) =>
-  (await http.post('/api/data-coverage/backfill', null, { params: { limit, bars } })).data;
 export const startHistoryBackfill = async () =>
   (await http.post('/api/data-coverage/backfill-history/start')).data;
-export const backfillRecentDaily = async (days = 3, limit = 500) =>
-  (await http.post('/api/data-coverage/backfill-recent', null, { params: { days, limit } })).data;
-export const startRecentDailyBackfill = async (tradeDate?: string) =>
-  (await http.post('/api/data-coverage/backfill-recent/start', null, { params: { trade_date: tradeDate } })).data;
 export const backfillTrialMonitoringBars = async (tradeDate?: string) =>
   (await http.post('/api/daily-plan/trial-monitoring/backfill-bars', null, { params: { trade_date: tradeDate }, timeout: 120000 })).data;
 export const getDataSourceQuota = async () => (await http.get('/api/data-sources/quota')).data;
@@ -51,8 +44,6 @@ export const getReviewQuality = async () => (await http.get('/api/reviews/qualit
 export const getReview = async (thesisId: string) => (await http.get(`/api/reviews/${thesisId}`)).data;
 export const getStrategyResearch = async (options: { summary?: boolean; refresh?: boolean } = {}) =>
   (await http.get('/api/strategy-research', { params: { summary: options.summary ?? true, refresh: options.refresh ?? false }, timeout: options.refresh ? 180000 : 30000 })).data;
-export const getStrategyResearchWorkbench = async (refresh = false) =>
-  (await http.get('/api/strategy-research/workbench', { params: { refresh }, timeout: refresh ? 180000 : 30000 })).data;
 export const getStrategyResearchDailyPlanBridge = async () =>
   (await http.get('/api/strategy-research/daily-plan-bridge', { timeout: 30000 })).data;
 export const getStrategyRouteResearch = async (refresh = false) =>
