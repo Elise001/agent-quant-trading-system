@@ -182,6 +182,27 @@ profiles:
         minimum_drawdown_60: -0.22
         maximum_price_position_60: 0.72
         maximum_volume_ratio: 1.8
+      DEFENSIVE_REPLACEMENT:
+        name: "弱市低波防守替代"
+        status: "SHADOW"
+        match_mode: "ALL"
+        allowed_route_regimes: ["WEAK"]
+        shadow_route_regimes: []
+        allowed_sector_groups: ["公用运输", "金融地产", "医药健康"]
+        pilot_position_pct: 5.0
+        maximum_holding_days: 15
+        base_score: 68.0
+        sector_weight: 0.0
+        rps_fast_weight: 0.16
+        rps_slow_weight: 0.26
+        stop_buffer_pct: 0.08
+        minimum_rps_fast: 50.0
+        minimum_rps_slow: 65.0
+        minimum_lowvol_rank: 0.55
+        maximum_lowvol_rank: 0.90
+        minimum_drawdown_60: -0.16
+        maximum_price_position_60: 0.72
+        maximum_volume_ratio: 2.0
     research:
       horizon_days: 20
       target_samples_per_strategy: 600

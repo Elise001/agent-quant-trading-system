@@ -11,15 +11,22 @@ export const getDeepAnalysis = async (runId: string) =>
 export const getDeepAnalysisHistory = async (limit = 20) =>
   (await http.get('/api/deep-analyses', { params: { limit } })).data;
 export const getCoverage = async () => (await http.get('/api/data-coverage')).data;
+export const getCoverageFull = async () => (await http.get('/api/data-coverage', { timeout: 180000 })).data;
+export const getCoverageSummary = async () => (await http.get('/api/data-coverage/summary', { timeout: 30000 })).data;
 export const getResearchReadiness = async () => (await http.get('/api/research-readiness')).data;
 export const getMlReadiness = async () => (await http.get('/api/ml-readiness')).data;
-export const getStrategies = async () => (await http.get('/api/strategy-versions')).data;
+export const getStrategies = async (refresh = false) =>
+  (await http.get('/api/strategy-versions', { params: { refresh }, timeout: refresh ? 180000 : 30000 })).data;
 export const backfillHistory = async (limit = 20, bars = 3000) =>
   (await http.post('/api/data-coverage/backfill', null, { params: { limit, bars } })).data;
 export const startHistoryBackfill = async () =>
   (await http.post('/api/data-coverage/backfill-history/start')).data;
 export const backfillRecentDaily = async (days = 3, limit = 500) =>
   (await http.post('/api/data-coverage/backfill-recent', null, { params: { days, limit } })).data;
+export const startRecentDailyBackfill = async (tradeDate?: string) =>
+  (await http.post('/api/data-coverage/backfill-recent/start', null, { params: { trade_date: tradeDate } })).data;
+export const backfillTrialMonitoringBars = async (tradeDate?: string) =>
+  (await http.post('/api/daily-plan/trial-monitoring/backfill-bars', null, { params: { trade_date: tradeDate }, timeout: 120000 })).data;
 export const getDataSourceQuota = async () => (await http.get('/api/data-sources/quota')).data;
 export const getMarketOverview = async () => (await http.get('/api/market-overview')).data;
 export const getSectors = async () => (await http.get('/api/sectors')).data;
@@ -38,12 +45,43 @@ export const getEventSummary = async () => (await http.get('/api/events/summary'
 export const getEvent = async (eventId: string) => (await http.get(`/api/events/${eventId}`)).data;
 export const getReviews = async () => (await http.get('/api/reviews')).data;
 export const getReviewSummary = async () => (await http.get('/api/reviews/summary')).data;
+export const matureReviews = async (throughDate?: string, backfillMissing = false) =>
+  (await http.post('/api/reviews/mature', null, { params: { through_date: throughDate, backfill_missing: backfillMissing } })).data;
 export const getReviewQuality = async () => (await http.get('/api/reviews/quality')).data;
 export const getReview = async (thesisId: string) => (await http.get(`/api/reviews/${thesisId}`)).data;
-export const getStrategyResearch = async () => (await http.get('/api/strategy-research')).data;
-export const getStrategyRouteResearch = async () => (await http.get('/api/strategy-research/routes')).data;
-export const getStrategyComplementarity = async () => (await http.get('/api/strategy-research/complementarity')).data;
-export const backfillStrategyResearch = async () =>
-  (await http.post('/api/strategy-research/backfill')).data;
+export const getStrategyResearch = async (options: { summary?: boolean; refresh?: boolean } = {}) =>
+  (await http.get('/api/strategy-research', { params: { summary: options.summary ?? true, refresh: options.refresh ?? false }, timeout: options.refresh ? 180000 : 30000 })).data;
+export const getStrategyResearchWorkbench = async (refresh = false) =>
+  (await http.get('/api/strategy-research/workbench', { params: { refresh }, timeout: refresh ? 180000 : 30000 })).data;
+export const getStrategyResearchDailyPlanBridge = async () =>
+  (await http.get('/api/strategy-research/daily-plan-bridge', { timeout: 30000 })).data;
+export const getStrategyRouteResearch = async (refresh = false) =>
+  (await http.get('/api/strategy-research/routes', { params: { refresh }, timeout: refresh ? 180000 : 30000 })).data;
+export const getStrategyComplementarity = async (refresh = false) =>
+  (await http.get('/api/strategy-research/complementarity', { params: { refresh }, timeout: refresh ? 180000 : 30000 })).data;
+export const getStrategyComboAllocationEvidence = async (params: { start?: string; end?: string; includeDefensive?: boolean } = {}) =>
+  (await http.get('/api/strategy-research/combo-allocation-evidence', {
+    params: {
+      start: params.start,
+      end: params.end,
+      include_defensive: params.includeDefensive ?? true
+    },
+    timeout: 180000
+  })).data;
+export const getStrategyReworkExperimentPlan = async () =>
+  (await http.get('/api/strategy-research/rework-experiment-plan', { timeout: 30000 })).data;
+export const getStrategyReworkExperimentEvidence = async (includeAllocation = false) =>
+  (await http.get('/api/strategy-research/rework-experiment-evidence', {
+    params: { include_allocation: includeAllocation },
+    timeout: includeAllocation ? 180000 : 30000
+  })).data;
+export const backfillStrategyResearch = async (params: { targetPerStrategy?: number; anchorCount?: number; maxSymbols?: number } = {}) =>
+  (await http.post('/api/strategy-research/backfill', null, {
+    params: {
+      target_per_strategy: params.targetPerStrategy ?? 100,
+      anchor_count: params.anchorCount ?? 16,
+      max_symbols: params.maxSymbols ?? 200
+    }
+  })).data;
 export const askDeepAnalysis = async (runId: string, question: string) =>
   (await http.post(`/api/deep-analysis/${runId}/ask`, { question })).data;

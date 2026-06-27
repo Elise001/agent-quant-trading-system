@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import time
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy import func, select
@@ -14,6 +16,7 @@ from app.db.models import (
     MarketDataBackfillEventRecord,
     PositionRecord,
     QuoteSnapshotRecord,
+    RecommendationOutcomeRecord,
     StrategyVersionRecord,
     SymbolUniverseRecord,
     TradeThesisRecord,
@@ -34,12 +37,22 @@ from app.services.research_data_config import load_research_data_config
 from app.services.research_workspace_service import ResearchWorkspaceService
 from app.services.review_service import ReviewService
 from app.services.strategy_engine import StrategyEngine, valid_until
+from app.services.strategy_research_service import StrategyResearchService
 
 
 class DailyPlanService:
     RECENT_DAILY_MIN_COVERAGE = 0.95
     RECENT_DAILY_BATCH_LIMIT = 50
     RECENT_DAILY_WINDOW_DAYS = 8
+    QUICK_SCAN_SYMBOL_LIMIT = 600
+    QUICK_SCAN_TIME_BUDGET_SECONDS = 45.0
+    RESEARCH_TRIAL_RECOMMENDATION_LIMIT = 4
+    RESEARCH_TRIAL_SLEEVE_LIMITS = {
+        "DEFENSIVE_REPLACEMENT": 2,
+        "SECTOR_ROUTE": 2,
+        "WEAK_REPAIR": 0,
+    }
+    RESEARCH_TRIAL_SLEEVE_PRIORITY = ("DEFENSIVE_REPLACEMENT", "SECTOR_ROUTE")
     PRODUCTION_WALK_FORWARD_STATUSES = {"MANUAL_REVIEW_REQUIRED", "PASSED"}
 
     def __init__(self, db: Session):
@@ -51,7 +64,13 @@ class DailyPlanService:
         self.contexts = AnalysisContextService(db)
         self.news = NewsEventService(db)
 
-    def run(self, trade_date: date, *, refresh_history: bool = True) -> dict:
+    def run(
+        self,
+        trade_date: date,
+        *,
+        refresh_history: bool = True,
+        preserve_paper_observations: bool = False,
+    ) -> dict:
         run = self.db.scalar(select(DailyPlanRunRecord).where(DailyPlanRunRecord.trade_date == trade_date))
         if run is None:
             run = DailyPlanRunRecord(
@@ -92,7 +111,7 @@ class DailyPlanService:
                 if "MARKET_REGIME" not in steps:
                     self._complete(run, steps, "MARKET_REGIME")
             if latest_bar_date:
-                self._scan(run, latest_bar_date)
+                self._scan(run, latest_bar_date, preserve_paper_observations=preserve_paper_observations)
                 if "STRATEGY_SCAN" not in steps:
                     self._complete(run, steps, "STRATEGY_SCAN")
             if "POSITION_PLAN" not in steps:
@@ -116,6 +135,3269 @@ class DailyPlanService:
             self.db.commit()
             raise
         return self.get(trade_date)
+
+    def replay_daily_plan_research_trials(
+        self,
+        *,
+        start: date | None = None,
+        end: date | None = None,
+        limit: int = 3,
+        mature_through: date | None = None,
+    ) -> dict[str, Any]:
+        dates = self._daily_plan_research_replay_dates(start=start, end=end, limit=limit)
+        runs: list[dict[str, Any]] = []
+        totals = {
+            "runs": 0,
+            "research_trials": 0,
+            "historical_research_trials": 0,
+            "actionable": 0,
+            "missed": 0,
+        }
+        sleeve_counts: dict[str, int] = {}
+        source_counts: dict[str, int] = {}
+        for trade_date in dates:
+            plan = self.run(trade_date, refresh_history=False, preserve_paper_observations=True)
+            signal_date_text = (plan.get("summary") or {}).get("signal_date")
+            if signal_date_text:
+                changed = self._mark_historical_daily_plan_research_replay(
+                    signal_date=date.fromisoformat(str(signal_date_text)),
+                    trade_date=trade_date,
+                )
+                if changed:
+                    plan = self.get(trade_date)
+            recommendations = [
+                row
+                for row in plan.get("recommendations") or []
+                if row.get("recommendation_tier") == "RESEARCH_TRIAL"
+            ]
+            historical_trials = [
+                row
+                for row in recommendations
+                if row.get("forward_validation_source") == "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY"
+            ]
+            actionable = [
+                row
+                for row in recommendations
+                if row.get("status") in {"WAITING", "TRIGGERABLE", "RECOMMENDED"}
+            ]
+            missed = [row for row in recommendations if row.get("status") == "MISSED"]
+            for row in recommendations:
+                sleeve = self._research_sleeve_key(row.get("research_sleeve"), row.get("strategy_key"))
+                source = str(row.get("forward_validation_source") or "UNKNOWN")
+                sleeve_counts[sleeve] = sleeve_counts.get(sleeve, 0) + 1
+                source_counts[source] = source_counts.get(source, 0) + 1
+            runs.append(
+                {
+                    "trade_date": trade_date.isoformat(),
+                    "run_id": plan.get("run_id"),
+                    "status": plan.get("status"),
+                    "signal_date": ((plan.get("summary") or {}).get("signal_date")),
+                    "research_trials": len(recommendations),
+                    "historical_research_trials": len(historical_trials),
+                    "actionable": len(actionable),
+                    "missed": len(missed),
+                    "sleeve_counts": self._count_recommendation_sleeves(recommendations),
+                    "sources": self._count_recommendation_sources(recommendations),
+                    "symbols": [
+                        {
+                            "symbol": row.get("symbol"),
+                            "name": row.get("name"),
+                            "strategy_key": row.get("strategy_key"),
+                            "research_sleeve": row.get("research_sleeve"),
+                            "status": row.get("status"),
+                            "forward_validation_source": row.get("forward_validation_source"),
+                        }
+                        for row in recommendations
+                    ],
+                }
+            )
+            totals["runs"] += 1
+            totals["research_trials"] += len(recommendations)
+            totals["historical_research_trials"] += len(historical_trials)
+            totals["actionable"] += len(actionable)
+            totals["missed"] += len(missed)
+        review = None
+        if mature_through is not None:
+            review = ReviewService(self.db).mature(mature_through, backfill_missing=False)
+        outcome_summary = self._historical_research_replay_outcome_summary(
+            start=min(dates) if dates else start,
+            end=max(dates) if dates else end,
+        )
+        return {
+            "requested_start": start.isoformat() if start else None,
+            "requested_end": end.isoformat() if end else None,
+            "limit": limit,
+            "dates": [item.isoformat() for item in dates],
+            **totals,
+            "sleeve_counts": dict(sorted(sleeve_counts.items())),
+            "forward_validation_source_counts": dict(sorted(source_counts.items())),
+            "mature_review": review,
+            "outcome_summary": outcome_summary,
+            "runs_detail": runs,
+            "note": "历史 Daily Plan research replay 仅用于组合研究，所有历史 research trial 均不解锁正式前向门禁。",
+        }
+
+    def _daily_plan_research_replay_dates(
+        self,
+        *,
+        start: date | None,
+        end: date | None,
+        limit: int,
+    ) -> list[date]:
+        if limit <= 0:
+            return []
+        query = select(DailyBarRecord.trade_date).distinct()
+        if start is not None:
+            query = query.where(DailyBarRecord.trade_date >= start)
+        if end is not None:
+            query = query.where(DailyBarRecord.trade_date <= end)
+        query = query.order_by(DailyBarRecord.trade_date.desc()).limit(limit)
+        return sorted(self.db.scalars(query).all())
+
+    def _mark_historical_daily_plan_research_replay(self, *, signal_date: date, trade_date: date) -> int:
+        rows = list(
+            self.db.scalars(
+                select(TradeThesisRecord).where(
+                    TradeThesisRecord.signal_date == signal_date,
+                    TradeThesisRecord.origin == "DAILY_PLAN",
+                )
+            )
+        )
+        changed = 0
+        for row in rows:
+            features = dict(row.features_json or {})
+            if features.get("recommendation_tier") != "RESEARCH_TRIAL":
+                continue
+            current_source = features.get("forward_validation_source")
+            if current_source == "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY":
+                continue
+            features["forward_validation_eligible"] = False
+            features["forward_validation_source"] = "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY"
+            features["forward_validation_note"] = "历史 Daily Plan research replay 补跑样本，仅用于组合研究，不解锁正式前向门禁。"
+            features["forward_validation_base_source"] = features.get("forward_validation_base_source") or current_source
+            features["forward_validation_base_eligible"] = bool(features.get("forward_validation_base_eligible"))
+            features["historical_research_replay_trade_date"] = trade_date.isoformat()
+            row.features_json = features
+            changed += 1
+        if changed:
+            self.db.commit()
+        return changed
+
+    @staticmethod
+    def _count_recommendation_sleeves(recommendations: list[dict[str, Any]]) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for row in recommendations:
+            key = DailyPlanService._research_sleeve_key(row.get("research_sleeve"), row.get("strategy_key"))
+            counts[key] = counts.get(key, 0) + 1
+        return dict(sorted(counts.items()))
+
+    @staticmethod
+    def _count_recommendation_sources(recommendations: list[dict[str, Any]]) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for row in recommendations:
+            key = str(row.get("forward_validation_source") or "UNKNOWN")
+            counts[key] = counts.get(key, 0) + 1
+        return dict(sorted(counts.items()))
+
+    @staticmethod
+    def _research_sleeve_key(research_sleeve: Any, strategy_key: Any) -> str:
+        if research_sleeve:
+            return str(research_sleeve)
+        key = str(strategy_key or "UNKNOWN")
+        return {
+            "SECTOR_ROUTE_RESEARCH": "SECTOR_ROUTE",
+            "WEAK_SUPPORT_RECLAIM": "WEAK_REPAIR",
+        }.get(key, key)
+
+    def _historical_research_replay_outcome_summary(
+        self,
+        *,
+        start: date | None,
+        end: date | None,
+    ) -> dict[str, Any]:
+        if start is None or end is None:
+            return {
+                "total": 0,
+                "mature": 0,
+                "pending": 0,
+                "sleeves": [],
+                "message": "未指定 replay 日期窗口，暂无成熟结果摘要。",
+            }
+        rows = self.db.execute(
+            select(TradeThesisRecord, RecommendationOutcomeRecord)
+            .outerjoin(
+                RecommendationOutcomeRecord,
+                RecommendationOutcomeRecord.thesis_id == TradeThesisRecord.thesis_id,
+            )
+            .where(
+                TradeThesisRecord.origin == "DAILY_PLAN",
+                TradeThesisRecord.signal_date >= start,
+                TradeThesisRecord.signal_date <= end,
+            )
+        ).all()
+        grouped: dict[str, dict[str, Any]] = {}
+        total = mature = pending = 0
+        for thesis, outcome in rows:
+            features = thesis.features_json or {}
+            if features.get("recommendation_tier") != "RESEARCH_TRIAL":
+                continue
+            if features.get("forward_validation_source") != "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY":
+                continue
+            sleeve = self._research_sleeve_key(features.get("research_sleeve"), thesis.strategy_key)
+            item = grouped.setdefault(
+                sleeve,
+                {
+                    "research_sleeve": sleeve,
+                    "total": 0,
+                    "mature": 0,
+                    "pending": 0,
+                    "managed_returns": [],
+                    "exit_reasons": {},
+                    "symbols": [],
+                },
+            )
+            item["total"] += 1
+            total += 1
+            item["symbols"].append(
+                {
+                    "symbol": thesis.symbol,
+                    "name": thesis.name,
+                    "signal_date": thesis.signal_date.isoformat(),
+                    "status": thesis.status,
+                    "strategy_key": thesis.strategy_key,
+                }
+            )
+            if outcome and outcome.maturity_status == "MATURE":
+                item["mature"] += 1
+                mature += 1
+                details = outcome.details_json or {}
+                managed_return = details.get("managed_return")
+                if managed_return is None:
+                    managed_return = details.get("managed_return_pct")
+                if managed_return is not None:
+                    item["managed_returns"].append(float(managed_return))
+                exit_reason = str(details.get("managed_exit_reason") or details.get("exit_reason") or "UNKNOWN")
+                item["exit_reasons"][exit_reason] = int(item["exit_reasons"].get(exit_reason) or 0) + 1
+            else:
+                item["pending"] += 1
+                pending += 1
+        sleeve_rows = []
+        for item in grouped.values():
+            managed_returns = item.pop("managed_returns")
+            sleeve_rows.append(
+                {
+                    **item,
+                    "managed_sample_count": len(managed_returns),
+                    "managed_win_rate": (
+                        sum(value > 0 for value in managed_returns) / len(managed_returns) * 100
+                        if managed_returns
+                        else None
+                    ),
+                    "managed_average_return": (
+                        sum(managed_returns) / len(managed_returns)
+                        if managed_returns
+                        else None
+                    ),
+                    "managed_worst_return": min(managed_returns) if managed_returns else None,
+                    "managed_best_return": max(managed_returns) if managed_returns else None,
+                    "exit_reasons": dict(sorted(item["exit_reasons"].items())),
+                }
+            )
+        return {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "total": total,
+            "mature": mature,
+            "pending": pending,
+            "sleeves": sorted(sleeve_rows, key=lambda item: item["research_sleeve"]),
+            "message": "仅统计 HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY，不能用于正式前向门禁。",
+        }
+
+    def historical_research_replay_slice_diagnostic(
+        self,
+        *,
+        start: date,
+        end: date,
+        sleeve: str = "WEAK_REPAIR",
+    ) -> dict[str, Any]:
+        rows = self._historical_research_replay_slice_rows(start=start, end=end, sleeve=sleeve)
+        dimensions = {
+            "fallback_signal": lambda row: "fallback" if row["fallback_research_signal"] else "strict_signal",
+            "sector_group": lambda row: row["sector_group"],
+            "score_bucket": lambda row: self._score_bucket(row["score"]),
+            "exit_reason": lambda row: row["exit_reason"],
+            "signal_month": lambda row: row["signal_date"][:7],
+        }
+        slices = {
+            name: self._historical_research_replay_dimension(rows, key_fn)
+            for name, key_fn in dimensions.items()
+        }
+        summary = self._historical_research_replay_metrics(rows)
+        decision = self._historical_research_replay_slice_decision(
+            sleeve=sleeve,
+            summary=summary,
+            slices=slices,
+        )
+        filter_experiments = self._historical_research_replay_filter_experiments(
+            rows=rows,
+            sector_slices=slices.get("sector_group") or {},
+        )
+        signal_experiments = self._historical_research_replay_signal_experiments(rows=rows)
+        stop_loss_experiments = self._historical_research_replay_stop_loss_experiments(rows=rows)
+        return {
+            "status": "COMPLETED",
+            "sleeve": sleeve,
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "summary": summary,
+            "dimensions": slices,
+            "filter_experiments": filter_experiments,
+            "signal_experiments": signal_experiments,
+            "stop_loss_experiments": stop_loss_experiments,
+            "decision": decision,
+            "samples": rows[:80],
+            "note": "历史 Daily Plan research replay 切片仅用于研究重做，不计入正式前向门禁。",
+        }
+
+    def research_combo_allocation_experiment(
+        self,
+        *,
+        start: date,
+        end: date,
+        total_limit: int | None = None,
+        sleeve_limits: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        rows = self._historical_research_combo_rows(start=start, end=end)
+        if total_limit is None:
+            total_limit = self.RESEARCH_TRIAL_RECOMMENDATION_LIMIT
+        variants = [
+            self._research_combo_allocation_variant(
+                name="current_observed",
+                rows=rows,
+                total_limit=total_limit,
+                sleeve_limits={},
+                description="按 historical Daily Plan research replay 的实际已生成样本统计，不重算配额。",
+                use_observed=True,
+            ),
+            self._research_combo_allocation_variant(
+                name="balanced_2_2",
+                rows=rows,
+                total_limit=total_limit,
+                sleeve_limits={"SECTOR_ROUTE": 2, "WEAK_REPAIR": 2},
+                description="当前研究组合目标：SECTOR_ROUTE=2 / WEAK_REPAIR=2。",
+            ),
+            self._research_combo_allocation_variant(
+                name="weak_repair_downshift_2_1",
+                rows=rows,
+                total_limit=total_limit,
+                sleeve_limits={"SECTOR_ROUTE": 2, "WEAK_REPAIR": 1},
+                description="WEAK_REPAIR 降配一半，空出 1 个弱市替代 sleeve 研究位。",
+                reserved_replacement_slots={"DEFENSIVE_REPLACEMENT": 1},
+            ),
+            self._research_combo_allocation_variant(
+                name="sector_route_only_2_0",
+                rows=rows,
+                total_limit=total_limit,
+                sleeve_limits={"SECTOR_ROUTE": 2, "WEAK_REPAIR": 0},
+                description="暂停 WEAK_REPAIR，只保留 SECTOR_ROUTE 两个研究位，其余容量必须由新弱市防守 sleeve 填补。",
+                reserved_replacement_slots={"DEFENSIVE_REPLACEMENT": max(0, total_limit - 2)},
+            ),
+            self._research_combo_allocation_variant(
+                name="cash_reserve_downshift_2_1",
+                rows=rows,
+                total_limit=total_limit,
+                sleeve_limits={"SECTOR_ROUTE": 2, "WEAK_REPAIR": 1},
+                description="WEAK_REPAIR 降配后，空缺研究位显式记为现金/观望防守位。",
+                fill_open_slots_with_cash=True,
+            ),
+            self._research_combo_allocation_variant(
+                name="cash_reserve_sector_only_2_0",
+                rows=rows,
+                total_limit=total_limit,
+                sleeve_limits={"SECTOR_ROUTE": 2, "WEAK_REPAIR": 0},
+                description="暂停 WEAK_REPAIR，未被 SECTOR_ROUTE 填满的研究位显式记为现金/观望防守位。",
+                fill_open_slots_with_cash=True,
+            ),
+        ]
+        if sleeve_limits is not None:
+            variants.append(
+                self._research_combo_allocation_variant(
+                    name="custom",
+                    rows=rows,
+                    total_limit=total_limit,
+                    sleeve_limits=sleeve_limits,
+                    description="调用方指定的自定义 sleeve 配额。",
+                )
+            )
+        ranked = sorted(
+            variants[1:],
+            key=lambda item: (
+                item["gate"] == "ALLOCATION_CANDIDATE",
+                float(item["metrics"].get("managed_average_return") or -999.0),
+                float(item["metrics"].get("managed_win_rate") or -999.0),
+                -int(item.get("replacement_slot_count") or 0),
+                int(item["metrics"].get("managed_sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        return {
+            "status": "COMPLETED",
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "total_limit": total_limit,
+            "source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+            "variants": variants,
+            "top_candidates": ranked[:3],
+            "recommended_action": self._research_combo_allocation_action(ranked),
+            "note": "组合配额实验只重算已生成的 historical Daily Plan research replay，不把历史补跑样本当正式 forward；空缺容量代表需要新 sleeve 或现金/观望位验证。",
+        }
+
+    def research_combo_candidate_allocation_experiment(
+        self,
+        *,
+        start: date,
+        end: date,
+        total_limit: int | None = None,
+        defensive_per_date_limit: int = 2,
+        sector_capacity_exit_variant: str = "cat_stop_15_time_exit_10d",
+        sector_groups: set[str] | None = None,
+    ) -> dict[str, Any]:
+        if total_limit is None:
+            total_limit = self.RESEARCH_TRIAL_RECOMMENDATION_LIMIT
+        if sector_groups is None:
+            sector_groups = {"先进制造"}
+        signal_dates = self._research_combo_candidate_signal_dates(start=start, end=end)
+        sector_rows = self._candidate_allocation_sector_route_rows(
+            start=start,
+            end=end,
+            capacity_exit_variant=sector_capacity_exit_variant,
+            sector_groups=sector_groups,
+        )
+        signal_dates = sorted(
+            {
+                *signal_dates,
+                *(
+                    date.fromisoformat(str(row["signal_date"]))
+                    for row in sector_rows
+                    if row.get("signal_date") is not None
+                ),
+            }
+        )
+        defensive_rules = self._candidate_allocation_defensive_rules()
+        defensive_rows_by_rule = {
+            str(rule["name"]): self._candidate_allocation_defensive_rows(
+                signal_dates=signal_dates,
+                per_date_limit=defensive_per_date_limit,
+                rule=rule,
+            )
+            for rule in defensive_rules
+        }
+        defensive_rows = defensive_rows_by_rule.get("defensive_core_lowvol_rs") or next(
+            iter(defensive_rows_by_rule.values()),
+            [],
+        )
+        dynamic_defensive_rules = self._candidate_allocation_dynamic_defensive_rules()
+        dynamic_defensive_rows_by_rule = {
+            str(rule["name"]): self._candidate_allocation_dynamic_defensive_rows(
+                signal_dates=signal_dates,
+                per_date_limit=defensive_per_date_limit,
+                rule=rule,
+                rows_by_rule=defensive_rows_by_rule,
+            )
+            for rule in dynamic_defensive_rules
+        }
+        risk_rules = self._candidate_allocation_risk_rules()
+        risk_rows_by_rule = {
+            str(rule["name"]): self._candidate_allocation_apply_risk_rule(
+                rows=[*defensive_rows, *sector_rows],
+                rule=rule,
+            )
+            for rule in risk_rules
+        }
+        sector_path_rules = self._candidate_allocation_sector_path_rules()
+        sector_rows_by_path_rule = {
+            str(rule["name"]): self._candidate_allocation_apply_sector_path_rule(
+                rows=sector_rows,
+                rule=rule,
+            )
+            for rule in sector_path_rules
+        }
+        sector_convex_rows = self._candidate_allocation_convex_sleeve_rows(
+            rows=sector_rows,
+            source_position_pct=5.0,
+            target_position_pct=3.0,
+        )
+        defensive_variant_rows = [
+            (rule, defensive_rows_by_rule.get(str(rule["name"])) or [])
+            for rule in defensive_rules
+            if str(rule.get("name")) != "defensive_core_lowvol_rs"
+        ]
+        variants = [
+            self._candidate_allocation_variant(
+                name="core_defensive_2_sector_capacity_2_cash",
+                rows=[*defensive_rows, *sector_rows],
+                signal_dates=signal_dates,
+                total_limit=total_limit,
+                sleeve_limits={"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2},
+                description="核心防守=2 / 行业路由容量候选=2，未填满槽位保持现金/观望。",
+            ),
+            self._candidate_allocation_variant(
+                name="core_defensive_2_sector_capacity_1_cash",
+                rows=[*defensive_rows, *sector_rows],
+                signal_dates=signal_dates,
+                total_limit=total_limit,
+                sleeve_limits={"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 1},
+                description="核心防守=2 / 行业路由容量候选=1，其余现金/观望。",
+            ),
+            self._candidate_allocation_variant(
+                name="core_defensive_1_sector_capacity_2_cash",
+                rows=[*defensive_rows, *sector_rows],
+                signal_dates=signal_dates,
+                total_limit=total_limit,
+                sleeve_limits={"DEFENSIVE_REPLACEMENT": 1, "SECTOR_ROUTE": 2},
+                description="核心防守=1 / 行业路由容量候选=2，其余现金/观望。",
+            ),
+            self._candidate_allocation_variant(
+                name="core_defensive_only_2_cash",
+                rows=defensive_rows,
+                signal_dates=signal_dates,
+                total_limit=total_limit,
+                sleeve_limits={"DEFENSIVE_REPLACEMENT": 2},
+                description="仅使用核心防守候选，剩余槽位现金/观望。",
+            ),
+            self._candidate_allocation_variant(
+                name="sector_capacity_only_2_cash",
+                rows=sector_rows,
+                signal_dates=signal_dates,
+                total_limit=total_limit,
+                sleeve_limits={"SECTOR_ROUTE": 2},
+                description="仅使用行业路由容量候选，剩余槽位现金/观望。",
+            ),
+        ]
+        for rule, rule_rows in defensive_variant_rows:
+            rule_name = str(rule["name"])
+            variants.append(
+                self._candidate_allocation_variant(
+                    name=f"{rule_name}_2_sector_capacity_2_cash",
+                    rows=[*rule_rows, *sector_rows],
+                    signal_dates=signal_dates,
+                    total_limit=total_limit,
+                    sleeve_limits={"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2},
+                    description=f"{rule['description']}=2 / 行业路由容量候选=2，未填满槽位保持现金/观望。",
+                )
+            )
+        for rule in dynamic_defensive_rules:
+            rule_name = str(rule["name"])
+            rule_rows = dynamic_defensive_rows_by_rule.get(rule_name) or []
+            variants.append(
+                self._candidate_allocation_variant(
+                    name=f"{rule_name}_2_sector_capacity_2_cash",
+                    rows=[*rule_rows, *sector_rows],
+                    signal_dates=signal_dates,
+                    total_limit=total_limit,
+                    sleeve_limits={"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2},
+                    description=f"{rule['description']}=2 / 行业路由容量候选=2，未填满槽位保持现金/观望。",
+                )
+            )
+            for risk_rule in risk_rules:
+                if str(risk_rule.get("name")) != "left_tail_mae_guard_12":
+                    continue
+                risk_name = str(risk_rule["name"])
+                variants.append(
+                    self._candidate_allocation_variant(
+                        name=f"{rule_name}_2_sector_capacity_2_cash_{risk_name}",
+                        rows=self._candidate_allocation_apply_risk_rule(
+                            rows=[*rule_rows, *sector_rows],
+                            rule=risk_rule,
+                        ),
+                        signal_dates=signal_dates,
+                        total_limit=total_limit,
+                        sleeve_limits={"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2},
+                        description=(
+                            f"{rule['description']}=2 / 行业路由容量候选=2，再叠加"
+                            f"{risk_rule['description']}，未填满槽位保持现金/观望。"
+                        ),
+                    )
+                )
+            for path_rule in sector_path_rules:
+                path_name = str(path_rule["name"])
+                variants.append(
+                    self._candidate_allocation_variant(
+                        name=f"{rule_name}_2_sector_capacity_2_cash_{path_name}",
+                        rows=[*rule_rows, *(sector_rows_by_path_rule.get(path_name) or [])],
+                        signal_dates=signal_dates,
+                        total_limit=total_limit,
+                        sleeve_limits={"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2},
+                        description=(
+                            f"{rule['description']}=2 / 行业路由容量候选=2，再叠加"
+                            f"{path_rule['description']}，未填满槽位保持现金/观望。"
+                        ),
+                    )
+                )
+                if path_name == "sector_first_loss_reclaim_3d_wait":
+                    variants.append(
+                        self._candidate_allocation_variant(
+                            name=f"{rule_name}_2_sector_controlled_1_convex_1_cash",
+                            rows=[
+                                *rule_rows,
+                                *(sector_rows_by_path_rule.get(path_name) or []),
+                                *sector_convex_rows,
+                            ],
+                            signal_dates=signal_dates,
+                            total_limit=total_limit,
+                            sleeve_limits={
+                                "DEFENSIVE_REPLACEMENT": 2,
+                                "SECTOR_ROUTE": 1,
+                                "SECTOR_ROUTE_CONVEX": 1,
+                            },
+                            description=(
+                                f"{rule['description']}=2 / 低左尾 SECTOR_ROUTE=1 / "
+                                "高弹性 SECTOR_ROUTE convex sleeve=1，convex 按 stop-market 保守收益与 3% 仓位折算，"
+                                "未填满槽位保持现金/观望。"
+                            ),
+                        )
+                    )
+                    variants.append(
+                        self._candidate_allocation_variant(
+                            name=f"{rule_name}_2_sector_convex_1_cash",
+                            rows=[*rule_rows, *sector_convex_rows],
+                            signal_dates=signal_dates,
+                            total_limit=total_limit,
+                            sleeve_limits={"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE_CONVEX": 1},
+                            description=(
+                                f"{rule['description']}=2 / 高弹性 SECTOR_ROUTE convex sleeve=1，"
+                                "convex 按 stop-market 保守收益与 3% 仓位折算，其余现金/观望。"
+                            ),
+                        )
+                    )
+                for risk_rule in risk_rules:
+                    if not risk_rule.get("online_candidate"):
+                        continue
+                    risk_name = str(risk_rule["name"])
+                    variants.append(
+                        self._candidate_allocation_variant(
+                            name=f"{rule_name}_2_sector_capacity_2_cash_{path_name}_{risk_name}",
+                            rows=self._candidate_allocation_apply_risk_rule(
+                                rows=[*rule_rows, *(sector_rows_by_path_rule.get(path_name) or [])],
+                                rule=risk_rule,
+                            ),
+                            signal_dates=signal_dates,
+                            total_limit=total_limit,
+                            sleeve_limits={"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2},
+                            description=(
+                                f"{rule['description']}=2 / 行业路由容量候选=2，先叠加"
+                                f"{path_rule['description']}，再叠加{risk_rule['description']}，"
+                                "未填满槽位保持现金/观望。"
+                            ),
+                        )
+                    )
+        for risk_rule in risk_rules:
+            risk_name = str(risk_rule["name"])
+            variants.append(
+                self._candidate_allocation_variant(
+                    name=f"core_defensive_2_sector_capacity_2_cash_{risk_name}",
+                    rows=risk_rows_by_rule.get(risk_name) or [],
+                    signal_dates=signal_dates,
+                    total_limit=total_limit,
+                    sleeve_limits={"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2},
+                    description=(
+                        "核心防守=2 / 行业路由容量候选=2，再叠加"
+                        f"{risk_rule['description']}，未填满槽位保持现金/观望。"
+                    ),
+                )
+            )
+        for path_rule in sector_path_rules:
+            rule_name = str(path_rule["name"])
+            variants.append(
+                self._candidate_allocation_variant(
+                    name=f"core_defensive_2_sector_capacity_2_cash_{rule_name}",
+                    rows=[*defensive_rows, *(sector_rows_by_path_rule.get(rule_name) or [])],
+                    signal_dates=signal_dates,
+                    total_limit=total_limit,
+                    sleeve_limits={"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2},
+                    description=(
+                        "核心防守=2 / 行业路由容量候选=2，再叠加"
+                        f"{path_rule['description']}，未填满槽位保持现金/观望。"
+                    ),
+                )
+            )
+        ranked = sorted(
+            variants,
+            key=lambda item: (
+                item["candidate_gate"] == "ALLOCATION_CANDIDATE",
+                float(item["active_trade_metrics"].get("managed_average_return") or -999.0),
+                float(item["active_trade_metrics"].get("managed_win_rate") or -999.0),
+                int(item["active_trade_metrics"].get("managed_sample_count") or 0),
+                -int(item.get("cash_reserve_slot_count") or 0),
+            ),
+            reverse=True,
+        )
+        top = ranked[0] if ranked else {}
+        top_gate = top.get("candidate_gate")
+        return {
+            "status": "COMPLETED",
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "total_limit": total_limit,
+            "signal_date_count": len(signal_dates),
+            "source": "OFFLINE_CANDIDATE_POOL_ALLOCATION_EXPERIMENT",
+            "candidate_sources": {
+                "defensive_rule": "defensive_core_lowvol_rs",
+                "defensive_rows": len(defensive_rows),
+                "defensive_rule_comparisons": [
+                    {
+                        "defensive_rule": str(rule["name"]),
+                        "defensive_rows": len(rows),
+                        "sector_groups": sorted(rule.get("sector_groups") or []),
+                    }
+                    for rule, rows in defensive_variant_rows
+                ],
+                "dynamic_defensive_rule_comparisons": [
+                    {
+                        "defensive_rule": str(rule["name"]),
+                        "defensive_rows": len(dynamic_defensive_rows_by_rule.get(str(rule["name"])) or []),
+                        "preferred_rule": rule.get("preferred_rule"),
+                        "fallback_rule": rule.get("fallback_rule"),
+                        "minimum_price_position_60": rule.get("minimum_price_position_60"),
+                        "minimum_preferred_candidates_per_date": rule.get("minimum_preferred_candidates_per_date"),
+                        "online_candidate": rule.get("online_candidate"),
+                    }
+                    for rule in dynamic_defensive_rules
+                ],
+                "risk_rule_comparisons": [
+                    {
+                        "risk_rule": str(rule["name"]),
+                        "kept_rows": len(risk_rows_by_rule.get(str(rule["name"])) or []),
+                        "dropped_rows": max(
+                            0,
+                            len(defensive_rows) + len(sector_rows) - len(risk_rows_by_rule.get(str(rule["name"])) or []),
+                        ),
+                        "max_mae_pct": rule.get("max_mae_pct"),
+                        "minimum_drawdown_60": rule.get("minimum_drawdown_60"),
+                        "maximum_price_position_60": rule.get("maximum_price_position_60"),
+                        "minimum_rps_slow": rule.get("minimum_rps_slow"),
+                        "minimum_lowvol_rank": rule.get("minimum_lowvol_rank"),
+                        "research_sleeves": sorted(rule.get("research_sleeves") or []),
+                        "scope_note": rule.get("scope_note"),
+                        "online_candidate": bool(rule.get("online_candidate")),
+                    }
+                    for rule in risk_rules
+                ],
+                "sector_path_rule_comparisons": [
+                    {
+                        "path_rule": str(rule["name"]),
+                        "kept_rows": len(sector_rows_by_path_rule.get(str(rule["name"])) or []),
+                        "dropped_rows": max(
+                            0,
+                            len(sector_rows) - len(sector_rows_by_path_rule.get(str(rule["name"])) or []),
+                        ),
+                        "path_management_candidate": bool(rule.get("path_management_candidate")),
+                        "profit_trigger_pct": rule.get("profit_trigger_pct"),
+                        "trailing_drawdown_pct": rule.get("trailing_drawdown_pct"),
+                    }
+                    for rule in sector_path_rules
+                ],
+                "convex_sleeve_comparison": {
+                    "research_sleeve": "SECTOR_ROUTE_CONVEX",
+                    "source_sector_rows": len(sector_rows),
+                    "convex_rows": len(sector_convex_rows),
+                    "source_return_field": "stop_market_return_pct_when_available",
+                    "source_position_pct": 5.0,
+                    "target_position_pct": 3.0,
+                    "position_scale": 0.6,
+                    "risk_budget": {
+                        "maximum_research_position_pct": 3.0,
+                        "maximum_combo_slots": 1,
+                        "accepted_worst_return_floor": -14.0,
+                        "minimum_average_return": 18.0,
+                    },
+                    "note": "convex sleeve 是高弹性研究腿：承认 stop-market 左尾，用小仓位和单槽限制风险贡献；不等同 -8 左尾控制策略。",
+                },
+                "sector_capacity_exit_variant": sector_capacity_exit_variant,
+                "sector_groups": sorted(sector_groups),
+                "sector_rows": len(sector_rows),
+                "cash_policy": "FILL_OPEN_SLOTS_WITH_CASH_RESERVE",
+            },
+            "variants": variants,
+            "top_candidates": ranked[:3],
+            "decision": {
+                "status": (
+                    "CANDIDATE_ALLOCATION_READY_FOR_DAILY_PLAN_TRIAL"
+                    if top_gate == "ALLOCATION_CANDIDATE"
+                    else "CANDIDATE_ALLOCATION_REWORK_REQUIRED"
+                ),
+                "primary_action": (
+                    "PILOT_TOP_CANDIDATE_ALLOCATION_IN_DAILY_PLAN_RESEARCH"
+                    if top_gate == "ALLOCATION_CANDIDATE"
+                    else "KEEP_RESEARCHING_CANDIDATE_POOLS_OR_KEEP_CASH"
+                ),
+                "top_variant": top.get("name"),
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+            },
+            "note": "候选配额实验使用离线核心防守、纸面行业路由容量候选和假设现金槽做只读比较，不写 TradeThesis，不计入正式 forward。",
+        }
+
+    def research_combo_candidate_allocation_stability_experiment(
+        self,
+        *,
+        start: date,
+        end: date,
+        windows: list[tuple[date, date]] | None = None,
+        include_sector_exit_variants: bool = False,
+    ) -> dict[str, Any]:
+        if windows is None:
+            windows = self._candidate_allocation_default_stability_windows(start=start, end=end)
+        window_results = []
+        for window_start, window_end in windows:
+            if window_end < start or window_start > end:
+                continue
+            bounded_start = max(start, window_start)
+            bounded_end = min(end, window_end)
+            result = self.research_combo_candidate_allocation_experiment(
+                start=bounded_start,
+                end=bounded_end,
+            )
+            window_results.append(
+                {
+                    "start": bounded_start.isoformat(),
+                    "end": bounded_end.isoformat(),
+                    "signal_date_count": result.get("signal_date_count"),
+                    "decision_status": (result.get("decision") or {}).get("status"),
+                    "top_variant": (result.get("decision") or {}).get("top_variant"),
+                    "candidate_sources": result.get("candidate_sources") or {},
+                    "variants": [
+                        self._candidate_allocation_stability_variant_row(item)
+                        for item in result.get("variants") or []
+                        if str(item.get("name")) in self._candidate_allocation_stability_variant_names()
+                    ],
+                }
+            )
+        stability = self._candidate_allocation_stability_summary(window_results)
+        return {
+            "status": "COMPLETED",
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "source": "OFFLINE_CANDIDATE_POOL_ALLOCATION_STABILITY_EXPERIMENT",
+            "window_count": len(window_results),
+            "windows": window_results,
+            "stability": stability,
+            "sector_capacity_exit_variant_summaries": (
+                self._candidate_allocation_sector_exit_variant_summaries(
+                    windows=windows,
+                    start=start,
+                    end=end,
+                )
+                if include_sector_exit_variants
+                else []
+            ),
+            "decision": {
+                "status": (
+                    "CANDIDATE_ALLOCATION_STABILITY_READY"
+                    if stability.get("ready_variant_count")
+                    else "CANDIDATE_ALLOCATION_STABILITY_REWORK_REQUIRED"
+                ),
+                "top_stable_variant": stability.get("top_executable_variant") or stability.get("top_stable_variant"),
+                "top_executable_variant": stability.get("top_executable_variant"),
+                "top_diagnostic_variant": stability.get("top_diagnostic_variant"),
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+            },
+            "note": "多窗口稳定性实验只重跑离线候选池/路径管理对照，不写 TradeThesis，不把 historical replay 计入正式 forward。",
+        }
+
+    def _candidate_allocation_sector_exit_variant_summaries(
+        self,
+        *,
+        windows: list[tuple[date, date]],
+        start: date,
+        end: date,
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        tracked_variants = self._candidate_allocation_sector_exit_matrix_variant_names()
+        for exit_variant in self._candidate_allocation_sector_exit_variant_names():
+            window_rows: list[dict[str, Any]] = []
+            for window_start, window_end in windows:
+                if window_end < start or window_start > end:
+                    continue
+                bounded_start = max(start, window_start)
+                bounded_end = min(end, window_end)
+                result = self.research_combo_candidate_allocation_experiment(
+                    start=bounded_start,
+                    end=bounded_end,
+                    sector_capacity_exit_variant=exit_variant,
+                )
+                variants = {
+                    str(item.get("name")): self._candidate_allocation_stability_variant_row(item)
+                    for item in result.get("variants") or []
+                    if str(item.get("name")) in tracked_variants
+                }
+                window_rows.append(
+                    {
+                        "start": bounded_start.isoformat(),
+                        "end": bounded_end.isoformat(),
+                        "sector_rows": (result.get("candidate_sources") or {}).get("sector_rows"),
+                        "top_variant": (result.get("decision") or {}).get("top_variant"),
+                        "variants": variants,
+                    }
+                )
+            by_variant: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for window in window_rows:
+                for variant_name, variant in (window.get("variants") or {}).items():
+                    by_variant[str(variant_name)].append(variant)
+            for variant_name, variants in sorted(by_variant.items()):
+                if len(variants) != len(window_rows):
+                    continue
+                rows.append(
+                    self._candidate_allocation_sector_exit_variant_summary_row(
+                        exit_variant=exit_variant,
+                        combo_variant=variant_name,
+                        variants=variants,
+                        window_rows=window_rows,
+                    )
+                )
+        return sorted(
+            rows,
+            key=lambda item: (
+                item.get("status") == "STABILITY_CANDIDATE",
+                int(item.get("passed_window_count") or 0),
+                float(item.get("average_managed_return") or -999.0),
+                float(item.get("average_managed_win_rate") or -999.0),
+                float(item.get("worst_window_return") or -999.0),
+            ),
+            reverse=True,
+        )
+
+    @staticmethod
+    def _candidate_allocation_sector_exit_variant_summary_row(
+        *,
+        exit_variant: str,
+        combo_variant: str,
+        variants: list[dict[str, Any]],
+        window_rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        passed = [
+            item
+            for item in variants
+            if item.get("gate") == "ALLOCATION_CANDIDATE"
+            and int(item.get("managed_sample_count") or 0)
+            >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES
+            and float(item.get("managed_win_rate") or 0.0)
+            >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_WIN_RATE
+            and float(item.get("managed_average_return") or 0.0)
+            >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_RETURN
+            and float(item.get("cash_reserve_ratio") or 0.0) <= 0.60
+        ]
+        averages = [
+            float(item.get("managed_average_return") or 0.0)
+            for item in variants
+            if item.get("managed_average_return") is not None
+        ]
+        wins = [
+            float(item.get("managed_win_rate") or 0.0)
+            for item in variants
+            if item.get("managed_win_rate") is not None
+        ]
+        worsts = [
+            float(item.get("managed_worst_return") or 0.0)
+            for item in variants
+            if item.get("managed_worst_return") is not None
+        ]
+        cash_ratios = [
+            float(item.get("cash_reserve_ratio") or 0.0)
+            for item in variants
+            if item.get("cash_reserve_ratio") is not None
+        ]
+        samples = [
+            int(item.get("managed_sample_count") or 0)
+            for item in variants
+            if item.get("managed_sample_count") is not None
+        ]
+        return {
+            "sector_capacity_exit_variant": exit_variant,
+            "combo_variant": combo_variant,
+            "window_count": len(window_rows),
+            "passed_window_count": len(passed),
+            "failed_window_count": max(0, len(window_rows) - len(passed)),
+            "average_managed_return": sum(averages) / len(averages) if averages else None,
+            "average_managed_win_rate": sum(wins) / len(wins) if wins else None,
+            "worst_window_return": min(worsts) if worsts else None,
+            "average_cash_reserve_ratio": sum(cash_ratios) / len(cash_ratios) if cash_ratios else None,
+            "minimum_managed_sample_count": min(samples) if samples else None,
+            "sector_rows_by_window": [window.get("sector_rows") for window in window_rows],
+            "top_variants_by_window": [window.get("top_variant") for window in window_rows],
+            "status": "STABILITY_CANDIDATE" if variants and len(passed) == len(window_rows) else "STABILITY_REWORK",
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+        }
+
+    @staticmethod
+    def _candidate_allocation_sector_exit_variant_names() -> tuple[str, ...]:
+        return (
+            "cat_stop_15_time_exit_10d",
+            "cat_stop_8_time_exit_20d",
+            "cat_stop_8_time_exit_12d",
+            "cat_stop_8_time_exit_10d",
+        )
+
+    @staticmethod
+    def _candidate_allocation_sector_exit_matrix_variant_names() -> set[str]:
+        return {
+            "core_defensive_2_sector_capacity_2_cash",
+            "sector_capacity_only_2_cash",
+            "defensive_utility_position_guard_043_or_core_2_sector_capacity_2_cash",
+            (
+                "defensive_utility_position_guard_043_or_core_2_sector_capacity_2_cash_"
+                "sector_first_loss_reclaim_3d_wait"
+            ),
+            (
+                "defensive_utility_position_guard_043_or_core_2_sector_capacity_2_cash_"
+                "sector_first_loss_reclaim_3d_wait_sector_signal_drawdown_floor_25"
+            ),
+            (
+                "defensive_utility_position_guard_043_or_core_2_sector_capacity_2_cash_"
+                "sector_signal_drawdown_floor_25"
+            ),
+            "defensive_utility_position_guard_043_or_core_2_sector_controlled_1_convex_1_cash",
+            "defensive_utility_position_guard_043_or_core_2_sector_convex_1_cash",
+        }
+
+    @staticmethod
+    def _candidate_allocation_default_stability_windows(*, start: date, end: date) -> list[tuple[date, date]]:
+        windows = [
+            (date(2026, 3, 23), date(2026, 4, 30)),
+            (date(2026, 5, 1), date(2026, 5, 31)),
+            (date(2026, 6, 1), date(2026, 6, 25)),
+        ]
+        return [(max(start, window_start), min(end, window_end)) for window_start, window_end in windows]
+
+    @staticmethod
+    def _candidate_allocation_stability_variant_names() -> set[str]:
+        return {
+            "core_defensive_2_sector_capacity_2_cash",
+            "core_defensive_2_sector_capacity_2_cash_left_tail_mae_guard_12",
+            "core_defensive_2_sector_capacity_2_cash_sector_first_loss_reclaim_3d_wait",
+            "core_defensive_2_sector_capacity_2_cash_sector_reclaim_then_trail_8_15",
+            "defensive_utility_position_guard_043_or_core_2_sector_capacity_2_cash",
+            "defensive_utility_position_guard_043_or_core_2_sector_capacity_2_cash_left_tail_mae_guard_12",
+            "defensive_utility_position_guard_043_or_core_2_sector_capacity_2_cash_sector_first_loss_reclaim_3d_wait",
+            (
+                "defensive_utility_position_guard_043_or_core_2_sector_capacity_2_cash_"
+                "sector_first_loss_reclaim_3d_wait_sector_signal_drawdown_floor_25"
+            ),
+            (
+                "defensive_utility_position_guard_043_or_core_2_sector_capacity_2_cash_"
+                "sector_first_loss_reclaim_3d_wait_sector_lowvol_crowding_guard_001"
+            ),
+            "defensive_utility_position_guard_043_or_core_2_sector_capacity_2_cash_sector_reclaim_then_trail_8_15",
+            "defensive_utility_position_guard_043_or_core_2_sector_capacity_2_cash_sector_reclaim_then_trail_8_12",
+            "defensive_utility_position_guard_043_or_core_2_sector_controlled_1_convex_1_cash",
+            "defensive_utility_position_guard_043_or_core_2_sector_convex_1_cash",
+        }
+
+    @staticmethod
+    def _candidate_allocation_stability_variant_row(item: dict[str, Any]) -> dict[str, Any]:
+        metrics = item.get("decision_metrics") or {}
+        return {
+            "name": item.get("name"),
+            "gate": item.get("candidate_gate") or item.get("gate"),
+            "blockers": item.get("blockers") or [],
+            "managed_sample_count": metrics.get("managed_sample_count"),
+            "managed_win_rate": metrics.get("managed_win_rate"),
+            "managed_average_return": metrics.get("managed_average_return"),
+            "managed_worst_return": metrics.get("managed_worst_return"),
+            "cash_reserve_ratio": item.get("cash_reserve_ratio"),
+        }
+
+    def _candidate_allocation_stability_summary(self, windows: list[dict[str, Any]]) -> dict[str, Any]:
+        by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for window in windows:
+            for variant in window.get("variants") or []:
+                if variant.get("name"):
+                    by_name[str(variant["name"])].append(variant)
+        rows = []
+        for name, variants in sorted(by_name.items()):
+            diagnostic_only = "left_tail_mae_guard" in name
+            passed = [
+                item
+                for item in variants
+                if item.get("gate") == "ALLOCATION_CANDIDATE"
+                and int(item.get("managed_sample_count") or 0)
+                >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES
+                and float(item.get("managed_win_rate") or 0.0)
+                >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_WIN_RATE
+                and float(item.get("managed_average_return") or 0.0)
+                >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_RETURN
+                and float(item.get("cash_reserve_ratio") or 0.0) <= 0.60
+            ]
+            averages = [
+                float(item.get("managed_average_return") or 0.0)
+                for item in variants
+                if item.get("managed_average_return") is not None
+            ]
+            wins = [
+                float(item.get("managed_win_rate") or 0.0)
+                for item in variants
+                if item.get("managed_win_rate") is not None
+            ]
+            worsts = [
+                float(item.get("managed_worst_return") or 0.0)
+                for item in variants
+                if item.get("managed_worst_return") is not None
+            ]
+            rows.append(
+                {
+                    "name": name,
+                    "window_count": len(variants),
+                    "passed_window_count": len(passed),
+                    "failed_window_count": max(0, len(windows) - len(passed)),
+                    "average_managed_return": sum(averages) / len(averages) if averages else None,
+                    "average_managed_win_rate": sum(wins) / len(wins) if wins else None,
+                    "worst_window_return": min(worsts) if worsts else None,
+                    "executable_candidate": not diagnostic_only,
+                    "diagnostic_only": diagnostic_only,
+                    "status": "STABILITY_CANDIDATE" if variants and len(passed) == len(windows) else "STABILITY_REWORK",
+                }
+            )
+        ranked = sorted(
+            rows,
+            key=lambda item: (
+                item["status"] == "STABILITY_CANDIDATE",
+                int(item.get("passed_window_count") or 0),
+                float(item.get("average_managed_return") or -999.0),
+                float(item.get("average_managed_win_rate") or -999.0),
+                float(item.get("worst_window_return") or -999.0),
+            ),
+            reverse=True,
+        )
+        executable_ranked = [
+            item
+            for item in ranked
+            if item.get("status") == "STABILITY_CANDIDATE" and item.get("executable_candidate")
+        ]
+        diagnostic_ranked = [
+            item
+            for item in ranked
+            if item.get("status") == "STABILITY_CANDIDATE" and item.get("diagnostic_only")
+        ]
+        return {
+            "variant_summaries": ranked,
+            "ready_variant_count": sum(1 for item in ranked if item.get("status") == "STABILITY_CANDIDATE"),
+            "top_stable_variant": next(
+                (item["name"] for item in ranked if item.get("status") == "STABILITY_CANDIDATE"),
+                None,
+            ),
+            "top_executable_variant": executable_ranked[0]["name"] if executable_ranked else None,
+            "top_diagnostic_variant": diagnostic_ranked[0]["name"] if diagnostic_ranked else None,
+            "top_ranked_variant": ranked[0]["name"] if ranked else None,
+        }
+
+    def _research_combo_candidate_signal_dates(self, *, start: date, end: date) -> list[date]:
+        rows = self._historical_research_combo_rows(start=start, end=end)
+        signal_dates = {
+            date.fromisoformat(str(row["signal_date"]))
+            for row in rows
+            if row.get("signal_date") is not None
+        }
+        if signal_dates:
+            return sorted(signal_dates)
+        return [start]
+
+    def _candidate_allocation_defensive_rows(
+        self,
+        *,
+        signal_dates: list[date],
+        per_date_limit: int,
+        rule: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        if rule is None:
+            rule = self._candidate_allocation_defensive_rules()[0]
+        rows: list[dict[str, Any]] = []
+        for signal_date in signal_dates:
+            rows.extend(
+                self._defensive_replacement_candidates(
+                    signal_date=signal_date,
+                    rule=rule,
+                    limit=per_date_limit,
+                )
+            )
+        return rows
+
+    def _candidate_allocation_sector_route_rows(
+        self,
+        *,
+        start: date,
+        end: date,
+        capacity_exit_variant: str,
+        sector_groups: set[str],
+    ) -> list[dict[str, Any]]:
+        diagnostic = ResearchWorkspaceService(self.db).sector_route_filtered_paper_path_diagnostic(
+            route_regimes={"WEAK"},
+            sector_groups=sector_groups,
+            rank_mode="sector_visible_score",
+            exit_rule="observe_cat_stop_15_time_exit",
+        )
+        variant = (diagnostic.get("capacity_exit_variants") or {}).get(capacity_exit_variant) or {}
+        capacity_selected = variant.get("capacity_selected") or {}
+        selected_rows = capacity_selected.get("selected_rows") or capacity_selected.get("top_selected") or []
+        rows: list[dict[str, Any]] = []
+        for row in selected_rows:
+            raw_signal_date = row.get("signal_date")
+            signal_date = (
+                raw_signal_date
+                if isinstance(raw_signal_date, date)
+                else date.fromisoformat(str(raw_signal_date))
+                if raw_signal_date
+                else None
+            )
+            if signal_date is None or signal_date < start or signal_date > end:
+                continue
+            signal_features = self._candidate_allocation_signal_features(
+                symbol=str(row.get("symbol") or ""),
+                signal_date=signal_date,
+            )
+            rows.append(
+                {
+                    "thesis_id": f"SECTOR_ROUTE_CAPACITY:{capacity_exit_variant}:{signal_date.isoformat()}:{row.get('symbol')}",
+                    "symbol": str(row.get("symbol") or ""),
+                    "name": str(row.get("name") or row.get("symbol") or "行业路由容量候选"),
+                    "signal_date": signal_date.isoformat(),
+                    "strategy_key": "SECTOR_ROUTE_RESEARCH",
+                    "research_sleeve": "SECTOR_ROUTE",
+                    "status": "WAITING",
+                    "actionability": "ACTIONABLE",
+                    "score": float(row.get("route_rank_score") or 0.0),
+                    "managed_return": row.get("return_pct"),
+                    "model_return_pct": row.get("return_pct"),
+                    "stop_market_return_pct": row.get("stop_market_return_pct"),
+                    "stop_market_or_model_return_pct": (
+                        row.get("stop_market_return_pct")
+                        if row.get("stop_market_return_pct") is not None
+                        else row.get("return_pct")
+                    ),
+                    "stop_market_exit_price": row.get("stop_market_exit_price"),
+                    "stop_gap_through_pct": row.get("stop_gap_through_pct"),
+                    "stop_intraday_penetration_pct": row.get("stop_intraday_penetration_pct"),
+                    "exit_reason": row.get("exit_reason"),
+                    "holding_days": row.get("holding_days"),
+                    "mae_pct": row.get("mae_pct"),
+                    "mfe_pct": row.get("mfe_pct"),
+                    "forward_validation_source": "SECTOR_ROUTE_FILTERED_CAPACITY_PAPER",
+                    "forward_validation_eligible": False,
+                    "sector_group": row.get("sector_group"),
+                    "route_regime": row.get("route_regime"),
+                    "capacity_exit_variant": capacity_exit_variant,
+                    **signal_features,
+                }
+            )
+        return rows
+
+    def _candidate_allocation_signal_features(self, *, symbol: str, signal_date: date) -> dict[str, float | None]:
+        cross_section = self.contexts.cross_section(signal_date)
+        factors = cross_section.get(symbol) or {}
+        history = list(
+            self.db.execute(
+                select(
+                    func.coalesce(DailyBarRecord.qfq_high, DailyBarRecord.high).label("high"),
+                    func.coalesce(DailyBarRecord.qfq_low, DailyBarRecord.low).label("low"),
+                    func.coalesce(DailyBarRecord.qfq_close, DailyBarRecord.close).label("close"),
+                )
+                .where(
+                    DailyBarRecord.symbol == symbol,
+                    DailyBarRecord.trade_date <= signal_date,
+                    DailyBarRecord.quality_status == "VALID",
+                )
+                .order_by(DailyBarRecord.trade_date.desc())
+                .limit(60)
+            ).all()
+        )
+        drawdown_60 = None
+        price_position_60 = None
+        if len(history) >= 20:
+            highs = [float(row.high or 0.0) for row in history if float(row.high or 0.0) > 0]
+            lows = [float(row.low or 0.0) for row in history if float(row.low or 0.0) > 0]
+            latest_close = float(history[0].close or 0.0) if history else 0.0
+            if highs and lows and latest_close > 0:
+                high60 = max(highs)
+                low60 = min(lows)
+                if high60 > 0:
+                    drawdown_60 = latest_close / high60 - 1.0
+                if high60 > low60:
+                    price_position_60 = (latest_close - low60) / (high60 - low60)
+        return {
+            "rps_fast": self._float_or_default(factors.get("rps_fast"), None),
+            "rps_slow": self._float_or_default(factors.get("rps_slow"), None),
+            "lowvol_rank": self._float_or_default(factors.get("lowvol_rank"), None),
+            "drawdown_60": drawdown_60,
+            "price_position_60": price_position_60,
+        }
+
+    @staticmethod
+    def _candidate_allocation_convex_sleeve_rows(
+        *,
+        rows: list[dict[str, Any]],
+        source_position_pct: float,
+        target_position_pct: float,
+    ) -> list[dict[str, Any]]:
+        if source_position_pct <= 0 or target_position_pct <= 0:
+            return []
+        position_scale = target_position_pct / source_position_pct
+        convex_rows: list[dict[str, Any]] = []
+        for row in rows:
+            raw_return = (
+                row.get("stop_market_return_pct")
+                if row.get("stop_market_return_pct") is not None
+                else row.get("stop_market_or_model_return_pct")
+                if row.get("stop_market_or_model_return_pct") is not None
+                else row.get("managed_return")
+            )
+            if raw_return is None:
+                continue
+            scaled_return = float(raw_return) * position_scale
+            convex_rows.append(
+                {
+                    **row,
+                    "thesis_id": f"SECTOR_ROUTE_CONVEX:{row.get('thesis_id')}",
+                    "strategy_key": "SECTOR_ROUTE_CONVEX_RESEARCH",
+                    "research_sleeve": "SECTOR_ROUTE_CONVEX",
+                    "managed_return": scaled_return,
+                    "unscaled_managed_return": float(raw_return),
+                    "convex_source_sleeve": row.get("research_sleeve"),
+                    "convex_source_position_pct": source_position_pct,
+                    "convex_target_position_pct": target_position_pct,
+                    "convex_position_scale": position_scale,
+                    "convex_return_source": (
+                        "stop_market_return_pct"
+                        if row.get("stop_market_return_pct") is not None
+                        else "stop_market_or_model_return_pct"
+                        if row.get("stop_market_or_model_return_pct") is not None
+                        else "managed_return"
+                    ),
+                    "score": float(row.get("score") or 0.0) - 0.01,
+                }
+            )
+        return convex_rows
+
+    @staticmethod
+    def _candidate_allocation_sector_path_rules() -> list[dict[str, Any]]:
+        return [
+            {
+                "name": "sector_first_loss_reclaim_3d_wait",
+                "description": "SECTOR_ROUTE 路径规则：首日亏损后等待 3 日收回参考价，未收回则暂不保留该容量候选",
+                "path_management_candidate": True,
+            },
+            {
+                "name": "sector_reclaim_then_trail_8_15",
+                "description": "SECTOR_ROUTE 路径规则：首日亏损先等 3 日收回参考价，保留样本若浮盈达到 8% 后从峰值回撤 15% 则退出",
+                "path_management_candidate": True,
+                "profit_trigger_pct": 8.0,
+                "trailing_drawdown_pct": 15.0,
+            },
+            {
+                "name": "sector_reclaim_then_trail_8_12",
+                "description": "SECTOR_ROUTE 路径规则：首日亏损先等 3 日收回参考价，保留样本若浮盈达到 8% 后从峰值回撤 12% 则退出",
+                "path_management_candidate": True,
+                "profit_trigger_pct": 8.0,
+                "trailing_drawdown_pct": 12.0,
+            }
+        ]
+
+    def _candidate_allocation_apply_sector_path_rule(
+        self,
+        *,
+        rows: list[dict[str, Any]],
+        rule: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        rule_name = str(rule.get("name"))
+        if rule_name != "sector_first_loss_reclaim_3d_wait" and not self._candidate_allocation_is_sector_trailing_rule(rule):
+            return list(rows)
+        kept: list[dict[str, Any]] = []
+        for row in rows:
+            if str(row.get("research_sleeve")) != "SECTOR_ROUTE":
+                kept.append(row)
+                continue
+            path = self._candidate_allocation_sector_reference_path(row)
+            if not path.get("path_available"):
+                kept.append(row)
+                continue
+            if path.get("first_day_return_pct") is not None and float(path["first_day_return_pct"]) >= 0:
+                kept.append(
+                    self._candidate_allocation_apply_sector_trailing_rule(
+                        {**row, **path},
+                        rule=rule,
+                    )
+                )
+                continue
+            if path.get("reference_reclaimed_within_3d"):
+                kept.append(
+                    self._candidate_allocation_apply_sector_trailing_rule(
+                        {**row, **path},
+                        rule=rule,
+                    )
+                )
+        return kept
+
+    def _candidate_allocation_apply_sector_trailing_rule(
+        self,
+        row: dict[str, Any],
+        *,
+        rule: dict[str, Any],
+    ) -> dict[str, Any]:
+        if not self._candidate_allocation_is_sector_trailing_rule(rule):
+            return row
+        if row.get("sector_trailing_override") is not None:
+            return {**row, **dict(row.get("sector_trailing_override") or {})}
+        outcome = self._candidate_allocation_sector_trailing_outcome(
+            row,
+            profit_trigger_pct=float(rule.get("profit_trigger_pct") or 8.0),
+            trailing_drawdown_pct=float(rule.get("trailing_drawdown_pct") or 15.0),
+        )
+        if outcome is None:
+            return row
+        return {**row, **outcome}
+
+    @staticmethod
+    def _candidate_allocation_is_sector_trailing_rule(rule: dict[str, Any]) -> bool:
+        return rule.get("profit_trigger_pct") is not None and rule.get("trailing_drawdown_pct") is not None
+
+    def _candidate_allocation_sector_trailing_outcome(
+        self,
+        row: dict[str, Any],
+        *,
+        profit_trigger_pct: float,
+        trailing_drawdown_pct: float,
+    ) -> dict[str, Any] | None:
+        symbol = str(row.get("symbol") or "")
+        raw_signal_date = row.get("signal_date")
+        if not symbol or not raw_signal_date:
+            return None
+        signal_date = raw_signal_date if isinstance(raw_signal_date, date) else date.fromisoformat(str(raw_signal_date))
+        path = list(
+            self.db.execute(
+                select(
+                    DailyBarRecord.trade_date,
+                    func.coalesce(DailyBarRecord.qfq_open, DailyBarRecord.open).label("open"),
+                    func.coalesce(DailyBarRecord.qfq_high, DailyBarRecord.high).label("high"),
+                    func.coalesce(DailyBarRecord.qfq_low, DailyBarRecord.low).label("low"),
+                    func.coalesce(DailyBarRecord.qfq_close, DailyBarRecord.close).label("close"),
+                )
+                .where(
+                    DailyBarRecord.symbol == symbol,
+                    DailyBarRecord.trade_date > signal_date,
+                    DailyBarRecord.quality_status == "VALID",
+                )
+                .order_by(DailyBarRecord.trade_date)
+                .limit(10)
+            ).all()
+        )
+        if not path:
+            return None
+        entry = float(path[0].open or 0.0)
+        if entry <= 0:
+            return None
+        base_stop = entry * 0.85
+        peak = entry
+        armed = False
+        exit_price = float(path[-1].close or entry)
+        exit_reason = "TIME_EXIT"
+        holding_days = len(path)
+        mae_pct = 0.0
+        mfe_pct = 0.0
+        for index, bar in enumerate(path, start=1):
+            high = float(bar.high or 0.0)
+            low = float(bar.low or 0.0)
+            close = float(bar.close or 0.0)
+            if high <= 0 or low <= 0 or close <= 0:
+                continue
+            mae_pct = min(mae_pct, (low / entry - 1.0) * 100.0)
+            mfe_pct = max(mfe_pct, (high / entry - 1.0) * 100.0)
+            peak = max(peak, high)
+            if peak >= entry * (1.0 + profit_trigger_pct / 100.0):
+                armed = True
+            if low <= base_stop:
+                exit_price = base_stop
+                exit_reason = "BASE_STOP"
+                holding_days = index
+                break
+            if armed:
+                trail_price = peak * (1.0 - trailing_drawdown_pct / 100.0)
+                if low <= trail_price:
+                    exit_price = max(trail_price, base_stop)
+                    exit_reason = "TRAILING_PROFIT_PROTECT"
+                    holding_days = index
+                    break
+            exit_price = close
+        return {
+            "managed_return": (exit_price / entry - 1.0) * 100.0,
+            "exit_reason": exit_reason,
+            "holding_days": holding_days,
+            "mae_pct": mae_pct,
+            "mfe_pct": mfe_pct,
+            "sector_path_exit_rule": "reclaim_then_trail_8_15",
+        }
+
+    def _candidate_allocation_sector_reference_path(self, row: dict[str, Any]) -> dict[str, Any]:
+        if row.get("path_available") is not None:
+            return {
+                "path_available": bool(row.get("path_available")),
+                "reference_price": row.get("reference_price"),
+                "first_day_return_pct": row.get("first_day_return_pct"),
+                "reference_reclaimed_within_3d": bool(row.get("reference_reclaimed_within_3d")),
+                "reference_reclaim_day": row.get("reference_reclaim_day"),
+            }
+        symbol = str(row.get("symbol") or "")
+        raw_signal_date = row.get("signal_date")
+        if not symbol or not raw_signal_date:
+            return {"path_available": False}
+        signal_date = raw_signal_date if isinstance(raw_signal_date, date) else date.fromisoformat(str(raw_signal_date))
+        reference_price = self.db.scalar(
+            select(func.coalesce(DailyBarRecord.qfq_close, DailyBarRecord.close)).where(
+                DailyBarRecord.symbol == symbol,
+                DailyBarRecord.trade_date == signal_date,
+                DailyBarRecord.quality_status == "VALID",
+            )
+        )
+        if reference_price is None or float(reference_price) <= 0:
+            return {"path_available": False}
+        future = list(
+            self.db.execute(
+                select(
+                    DailyBarRecord.trade_date,
+                    func.coalesce(DailyBarRecord.qfq_close, DailyBarRecord.close).label("close"),
+                )
+                .where(
+                    DailyBarRecord.symbol == symbol,
+                    DailyBarRecord.trade_date > signal_date,
+                    DailyBarRecord.quality_status == "VALID",
+                )
+                .order_by(DailyBarRecord.trade_date)
+                .limit(3)
+            ).all()
+        )
+        if not future or future[0].close is None:
+            return {"path_available": False}
+        reference = float(reference_price)
+        first_close = float(future[0].close or 0.0)
+        first_day_return = (first_close / reference - 1.0) * 100.0
+        reclaim_day = next(
+            (
+                index + 1
+                for index, bar in enumerate(future)
+                if bar.close is not None and float(bar.close) >= reference
+            ),
+            None,
+        )
+        return {
+            "path_available": True,
+            "reference_price": reference,
+            "first_day_return_pct": first_day_return,
+            "reference_reclaimed_within_3d": reclaim_day is not None,
+            "reference_reclaim_day": reclaim_day,
+        }
+
+    def _candidate_allocation_variant(
+        self,
+        *,
+        name: str,
+        rows: list[dict[str, Any]],
+        signal_dates: list[date],
+        total_limit: int,
+        sleeve_limits: dict[str, int],
+        description: str,
+    ) -> dict[str, Any]:
+        rows_with_seed = [*rows]
+        seeded_dates = {str(row.get("signal_date")) for row in rows_with_seed}
+        for signal_date in signal_dates:
+            if signal_date.isoformat() not in seeded_dates:
+                rows_with_seed.append(
+                    {
+                        **self._research_combo_cash_row(signal_date=signal_date.isoformat(), slot_index=0),
+                        "thesis_id": f"CASH_RESERVE_SEED:{signal_date.isoformat()}",
+                        "research_sleeve": "__SEED__",
+                    }
+                )
+        variant = self._research_combo_allocation_variant(
+            name=name,
+            rows=rows_with_seed,
+            total_limit=total_limit,
+            sleeve_limits={**sleeve_limits, "__SEED__": 0},
+            description=description,
+            fill_open_slots_with_cash=True,
+        )
+        active = variant.get("active_trade_metrics") or {}
+        portfolio_blockers = list(variant.get("blockers") or [])
+        blockers: list[str] = []
+        active_sample_count = int(active.get("managed_sample_count") or 0)
+        active_win_rate = active.get("managed_win_rate")
+        active_average_return = active.get("managed_average_return")
+        if active_sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES:
+            blockers.append("ACTIVE_SAMPLE_THIN")
+        if active_sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_TARGET_MATURE_SLEEVE_SAMPLES:
+            blockers.append("ACTIVE_SAMPLE_BELOW_TARGET")
+        if active_win_rate is None or float(active_win_rate) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_WIN_RATE:
+            blockers.append("ACTIVE_WIN_RATE_TOO_LOW")
+        if (
+            active_average_return is None
+            or float(active_average_return) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_RETURN
+        ):
+            blockers.append("ACTIVE_RETURN_TOO_LOW")
+        total_slots = max(1, int(variant.get("metrics", {}).get("managed_sample_count") or 0))
+        cash_ratio = float(variant.get("cash_reserve_slot_count") or 0) / total_slots
+        if cash_ratio > 0.60:
+            blockers.append("CASH_RESERVE_RATIO_TOO_HIGH")
+        blockers = sorted(set(blockers))
+        active_failed = {
+            "ACTIVE_SAMPLE_THIN",
+            "ACTIVE_WIN_RATE_TOO_LOW",
+            "ACTIVE_RETURN_TOO_LOW",
+            "CASH_RESERVE_RATIO_TOO_HIGH",
+        } & set(blockers)
+        variant["portfolio_gate"] = variant.get("gate")
+        variant["portfolio_blockers"] = portfolio_blockers
+        variant["candidate_gate"] = "QUALITY_FAILED" if active_failed else "ALLOCATION_CANDIDATE"
+        if "ACTIVE_SAMPLE_THIN" in blockers:
+            variant["candidate_gate"] = "SAMPLE_THIN"
+        variant["gate"] = variant["candidate_gate"]
+        variant["blockers"] = blockers
+        variant["decision_metrics"] = active
+        variant["cash_reserve_ratio"] = cash_ratio
+        return variant
+
+    def defensive_replacement_experiment(
+        self,
+        *,
+        start: date,
+        end: date,
+        per_date_limit: int = 2,
+        total_limit: int | None = None,
+    ) -> dict[str, Any]:
+        if total_limit is None:
+            total_limit = self.RESEARCH_TRIAL_RECOMMENDATION_LIMIT
+        historical_rows = self._historical_research_combo_rows(start=start, end=end)
+        signal_dates = sorted({date.fromisoformat(str(row["signal_date"])) for row in historical_rows})
+        rules = self._defensive_replacement_rules()
+        variants = []
+        combo_variants = []
+        raw_rows_by_variant: dict[str, list[dict[str, Any]]] = {}
+        for rule in rules:
+            rows: list[dict[str, Any]] = []
+            daily_counts: dict[str, int] = {}
+            for signal_date in signal_dates:
+                chosen = self._defensive_replacement_candidates(
+                    signal_date=signal_date,
+                    rule=rule,
+                    limit=per_date_limit,
+                )
+                rows.extend(chosen)
+                daily_counts[signal_date.isoformat()] = len(chosen)
+            raw_rows_by_variant[str(rule["name"])] = rows
+            summary = self._defensive_replacement_variant_summary(
+                name=str(rule["name"]),
+                description=str(rule["description"]),
+                rows=rows,
+                daily_counts=daily_counts,
+                rule=rule,
+            )
+            variants.append(summary)
+            combo_variants.append(
+                self._research_combo_allocation_variant(
+                    name=f"combo_{rule['name']}_2_1_1",
+                    rows=[*historical_rows, *rows],
+                    total_limit=total_limit,
+                    sleeve_limits={"SECTOR_ROUTE": 2, "WEAK_REPAIR": 1, "DEFENSIVE_REPLACEMENT": 1},
+                    description=(
+                        "组合形态：SECTOR_ROUTE=2 / WEAK_REPAIR=1 / "
+                        f"DEFENSIVE_REPLACEMENT=1，替代腿规则为 {rule['name']}。"
+                    ),
+                )
+            )
+            combo_variants.append(
+                self._research_combo_allocation_variant(
+                    name=f"combo_{rule['name']}_2_0_2",
+                    rows=[*historical_rows, *rows],
+                    total_limit=total_limit,
+                    sleeve_limits={"SECTOR_ROUTE": 2, "WEAK_REPAIR": 0, "DEFENSIVE_REPLACEMENT": 2},
+                    description=(
+                        "组合形态：SECTOR_ROUTE=2 / WEAK_REPAIR=0 / "
+                        f"DEFENSIVE_REPLACEMENT=2，替代腿规则为 {rule['name']}。"
+                    ),
+                )
+            )
+        ranked = sorted(
+            variants,
+            key=lambda item: (
+                item["gate"] == "DEFENSIVE_REPLACEMENT_CANDIDATE",
+                float(item["metrics"].get("managed_average_return") or -999.0),
+                float(item["metrics"].get("managed_win_rate") or -999.0),
+                int(item["metrics"].get("managed_sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        combo_ranked = sorted(
+            combo_variants,
+            key=lambda item: (
+                item["gate"] == "ALLOCATION_CANDIDATE",
+                float(item["metrics"].get("managed_average_return") or -999.0),
+                float(item["metrics"].get("managed_win_rate") or -999.0),
+                int(item["metrics"].get("managed_sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        return {
+            "status": "COMPLETED",
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "signal_date_count": len(signal_dates),
+            "per_date_limit": per_date_limit,
+            "source": "OFFLINE_DEFENSIVE_REPLACEMENT_EXPERIMENT",
+            "variants": variants,
+            "top_candidates": ranked[:3],
+            "utility_exit_grid": self._defensive_replacement_exit_grid(
+                historical_rows=historical_rows,
+                source_rows=raw_rows_by_variant.get("public_utility_lowvol") or [],
+            ),
+            "combo_variants": combo_variants,
+            "top_combo_candidates": combo_ranked[:3],
+            "recommended_action": self._defensive_replacement_action(ranked, combo_ranked),
+            "note": "弱市防守替代实验只用历史横截面和后续行情做研究诊断，不写 TradeThesis，不计入正式 forward。",
+        }
+
+    @staticmethod
+    def _defensive_replacement_rules() -> list[dict[str, Any]]:
+        return [
+            {
+                "name": "defensive_core_lowvol_rs",
+                "description": "核心防守行业低波 RS：医药健康、金融地产、公用运输，剔除近端拖累的消费/农业。",
+                "sector_groups": {"金融地产", "公用运输", "医药健康"},
+                "min_rps_fast": 55.0,
+                "min_rps_slow": 65.0,
+                "min_lowvol_rank": 0.55,
+                "max_lowvol_rank": 0.9,
+                "min_drawdown_60": -0.16,
+                "max_price_position_60": 0.72,
+                "stop_loss_pct": -8.0,
+                "take_profit_pct": 12.0,
+                "horizon_days": 10,
+            },
+            {
+                "name": "defensive_finance_medical_lowvol_rs",
+                "description": "金融/医药低波 RS 对照：测试剔除公用运输后能否降低左尾拖累。",
+                "sector_groups": {"金融地产", "医药健康"},
+                "min_rps_fast": 55.0,
+                "min_rps_slow": 65.0,
+                "min_lowvol_rank": 0.55,
+                "max_lowvol_rank": 0.9,
+                "min_drawdown_60": -0.16,
+                "max_price_position_60": 0.72,
+                "stop_loss_pct": -8.0,
+                "take_profit_pct": 12.0,
+                "horizon_days": 10,
+            },
+            {
+                "name": "defensive_finance_lowvol_rs",
+                "description": "金融地产低波 RS 对照：测试金融防守切片是否可独立替代现金槽。",
+                "sector_groups": {"金融地产"},
+                "min_rps_fast": 55.0,
+                "min_rps_slow": 65.0,
+                "min_lowvol_rank": 0.55,
+                "max_lowvol_rank": 0.9,
+                "min_drawdown_60": -0.16,
+                "max_price_position_60": 0.72,
+                "stop_loss_pct": -8.0,
+                "take_profit_pct": 12.0,
+                "horizon_days": 10,
+            },
+            {
+                "name": "defensive_medical_lowvol_rs",
+                "description": "医药健康低波 RS 对照：测试医药防守切片是否可独立替代现金槽。",
+                "sector_groups": {"医药健康"},
+                "min_rps_fast": 55.0,
+                "min_rps_slow": 65.0,
+                "min_lowvol_rank": 0.55,
+                "max_lowvol_rank": 0.9,
+                "min_drawdown_60": -0.16,
+                "max_price_position_60": 0.72,
+                "stop_loss_pct": -8.0,
+                "take_profit_pct": 12.0,
+                "horizon_days": 10,
+            },
+            {
+                "name": "defensive_lowvol_rs",
+                "description": "防守行业优先：较强慢速 RPS、较低波动、低回撤、不过度高位。",
+                "sector_groups": {"金融地产", "公用运输", "医药健康", "消费服务", "农业基础"},
+                "min_rps_fast": 55.0,
+                "min_rps_slow": 65.0,
+                "min_lowvol_rank": 0.55,
+                "max_lowvol_rank": 0.9,
+                "min_drawdown_60": -0.16,
+                "max_price_position_60": 0.72,
+                "stop_loss_pct": -8.0,
+                "take_profit_pct": 12.0,
+                "horizon_days": 10,
+            },
+            {
+                "name": "strong_rs_lowvol_all_sector",
+                "description": "全行业强 RS 低波：优先证明信号质量，暂不做行业白名单。",
+                "sector_groups": set(),
+                "min_rps_fast": 60.0,
+                "min_rps_slow": 80.0,
+                "min_lowvol_rank": 0.45,
+                "max_lowvol_rank": 0.85,
+                "min_drawdown_60": -0.18,
+                "max_price_position_60": 0.75,
+                "stop_loss_pct": -8.0,
+                "take_profit_pct": 12.0,
+                "horizon_days": 10,
+            },
+            {
+                "name": "finance_utility_lowvol",
+                "description": "金融地产/公用运输防守：测试弱市稳定行业是否能替代 WEAK_REPAIR。",
+                "sector_groups": {"金融地产", "公用运输"},
+                "min_rps_fast": 50.0,
+                "min_rps_slow": 65.0,
+                "min_lowvol_rank": 0.55,
+                "max_lowvol_rank": 0.9,
+                "min_drawdown_60": -0.16,
+                "max_price_position_60": 0.72,
+                "stop_loss_pct": -8.0,
+                "take_profit_pct": 12.0,
+                "horizon_days": 10,
+            },
+            {
+                "name": "public_utility_lowvol",
+                "description": "只保留公用运输低波防守：验证上一轮唯一正向切片是否能形成替代腿。",
+                "sector_groups": {"公用运输"},
+                "min_rps_fast": 50.0,
+                "min_rps_slow": 65.0,
+                "min_lowvol_rank": 0.55,
+                "max_lowvol_rank": 0.9,
+                "min_drawdown_60": -0.16,
+                "max_price_position_60": 0.72,
+                "stop_loss_pct": -8.0,
+                "take_profit_pct": 12.0,
+                "horizon_days": 10,
+            },
+            {
+                "name": "health_consumer_lowvol",
+                "description": "医药/消费/农业防守：测试非周期防守候选的弱市替代价值。",
+                "sector_groups": {"医药健康", "消费服务", "农业基础"},
+                "min_rps_fast": 50.0,
+                "min_rps_slow": 60.0,
+                "min_lowvol_rank": 0.55,
+                "max_lowvol_rank": 0.9,
+                "min_drawdown_60": -0.18,
+                "max_price_position_60": 0.72,
+                "stop_loss_pct": -8.0,
+                "take_profit_pct": 12.0,
+                "horizon_days": 10,
+            },
+        ]
+
+    def _defensive_replacement_candidates(
+        self,
+        *,
+        signal_date: date,
+        rule: dict[str, Any],
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        cross_section = self.contexts.cross_section(signal_date)
+        if not cross_section:
+            return []
+        prefiltered = []
+        for symbol, factors in cross_section.items():
+            rps_fast = float(factors.get("rps_fast") or 0.0)
+            rps_slow = float(factors.get("rps_slow") or 0.0)
+            lowvol_rank = float(factors.get("lowvol_rank") or 0.0)
+            if rps_fast < float(rule["min_rps_fast"]):
+                continue
+            if rps_slow < float(rule["min_rps_slow"]):
+                continue
+            if not float(rule["min_lowvol_rank"]) <= lowvol_rank <= float(rule["max_lowvol_rank"]):
+                continue
+            pre_score = rps_slow * 0.50 + rps_fast * 0.30 + lowvol_rank * 100.0 * 0.20
+            prefiltered.append((symbol, pre_score, factors))
+        prefiltered = sorted(prefiltered, key=lambda item: (-item[1], item[0]))[:450]
+        if not prefiltered:
+            return []
+        symbols = [item[0] for item in prefiltered]
+        universe_by_symbol = {
+            row.symbol: row
+            for row in self.db.scalars(
+                select(SymbolUniverseRecord).where(
+                    SymbolUniverseRecord.symbol.in_(symbols),
+                    SymbolUniverseRecord.listed_status.in_(("ACTIVE", "LISTED", "上市")),
+                    SymbolUniverseRecord.market.in_(load_research_data_config().universe.strategy_markets),
+                )
+            ).all()
+        }
+        if not universe_by_symbol:
+            return []
+        rows = self.db.execute(
+            select(
+                DailyBarRecord.symbol,
+                DailyBarRecord.trade_date,
+                func.coalesce(DailyBarRecord.qfq_open, DailyBarRecord.open).label("open"),
+                func.coalesce(DailyBarRecord.qfq_high, DailyBarRecord.high).label("high"),
+                func.coalesce(DailyBarRecord.qfq_low, DailyBarRecord.low).label("low"),
+                func.coalesce(DailyBarRecord.qfq_close, DailyBarRecord.close).label("close"),
+                DailyBarRecord.trade_status,
+                DailyBarRecord.is_st,
+            )
+            .where(
+                DailyBarRecord.symbol.in_(list(universe_by_symbol)),
+                DailyBarRecord.trade_date >= signal_date - timedelta(days=260),
+                DailyBarRecord.trade_date <= signal_date + timedelta(days=45),
+                DailyBarRecord.quality_status == "VALID",
+            )
+            .order_by(DailyBarRecord.symbol, DailyBarRecord.trade_date)
+        ).all()
+        bars_by_symbol: dict[str, list[Any]] = {}
+        for row in rows:
+            bars_by_symbol.setdefault(row.symbol, []).append(row)
+        candidates = []
+        factor_by_symbol = {item[0]: item[2] for item in prefiltered}
+        production = load_research_data_config().production
+        allowed_groups = set(rule.get("sector_groups") or set())
+        for symbol, universe in universe_by_symbol.items():
+            bars = bars_by_symbol.get(symbol) or []
+            history = [bar for bar in bars if bar.trade_date <= signal_date]
+            future = [bar for bar in bars if bar.trade_date > signal_date]
+            if len(history) < self.engine.minimum_bars or not future:
+                continue
+            latest = history[-1]
+            if str(latest.trade_status or "UNKNOWN") != production.required_trade_status:
+                continue
+            if production.exclude_st and bool(latest.is_st):
+                continue
+            structure = history[-60:]
+            if len(structure) < 60:
+                continue
+            close = float(latest.close)
+            high60 = max(float(bar.high) for bar in structure)
+            low60 = min(float(bar.low) for bar in structure)
+            if high60 <= 0 or high60 <= low60:
+                continue
+            drawdown_60 = close / high60 - 1.0
+            price_position_60 = (close - low60) / (high60 - low60)
+            if drawdown_60 < float(rule["min_drawdown_60"]):
+                continue
+            if price_position_60 > float(rule["max_price_position_60"]):
+                continue
+            sector_group = AnalysisContextService._sector_group(universe.industry_board or "")
+            if allowed_groups and sector_group not in allowed_groups:
+                continue
+            outcome = self._defensive_replacement_outcome(
+                symbol=symbol,
+                signal_date=signal_date,
+                future=future,
+                horizon_days=int(rule["horizon_days"]),
+                stop_loss_pct=float(rule["stop_loss_pct"]),
+                take_profit_pct=float(rule["take_profit_pct"]),
+            )
+            if outcome is None:
+                continue
+            factors = factor_by_symbol.get(symbol) or {}
+            score = self._defensive_replacement_score(
+                rps_fast=float(factors.get("rps_fast") or 0.0),
+                rps_slow=float(factors.get("rps_slow") or 0.0),
+                lowvol_rank=float(factors.get("lowvol_rank") or 0.0),
+                drawdown_60=drawdown_60,
+                price_position_60=price_position_60,
+                defensive_group=sector_group in {"金融地产", "公用运输", "医药健康", "消费服务", "农业基础"},
+            )
+            candidates.append(
+                {
+                    "thesis_id": f"DEFENSIVE_REPLACEMENT:{rule['name']}:{signal_date.isoformat()}:{symbol}",
+                    "symbol": symbol,
+                    "name": universe.name,
+                    "signal_date": signal_date.isoformat(),
+                    "strategy_key": "DEFENSIVE_REPLACEMENT",
+                    "research_sleeve": "DEFENSIVE_REPLACEMENT",
+                    "status": "WAITING",
+                    "actionability": "ACTIONABLE",
+                    "score": score,
+                    "managed_return": outcome["managed_return"],
+                    "exit_reason": outcome["exit_reason"],
+                    "holding_days": outcome["holding_days"],
+                    "mae_pct": outcome["mae_pct"],
+                    "mfe_pct": outcome["mfe_pct"],
+                    "_future_path": future,
+                    "forward_validation_source": "OFFLINE_DEFENSIVE_REPLACEMENT_EXPERIMENT",
+                    "forward_validation_eligible": False,
+                    "sector": universe.industry_board,
+                    "sector_group": sector_group,
+                    "rps_fast": float(factors.get("rps_fast") or 0.0),
+                    "rps_slow": float(factors.get("rps_slow") or 0.0),
+                    "lowvol_rank": float(factors.get("lowvol_rank") or 0.0),
+                    "drawdown_60": drawdown_60,
+                    "price_position_60": price_position_60,
+                    "rule_name": rule["name"],
+                }
+            )
+        ranked = sorted(candidates, key=lambda row: (-float(row["score"] or 0.0), row["symbol"]))
+        selected: list[dict[str, Any]] = []
+        used_groups: set[str] = set()
+        for row in ranked:
+            if len(selected) >= limit:
+                break
+            group = str(row.get("sector_group") or "UNKNOWN")
+            if group in used_groups and len(ranked) > limit:
+                continue
+            selected.append(row)
+            used_groups.add(group)
+        if len(selected) < limit:
+            used_symbols = {row["symbol"] for row in selected}
+            for row in ranked:
+                if len(selected) >= limit:
+                    break
+                if row["symbol"] in used_symbols:
+                    continue
+                selected.append(row)
+                used_symbols.add(row["symbol"])
+        return selected
+
+    @staticmethod
+    def _defensive_replacement_score(
+        *,
+        rps_fast: float,
+        rps_slow: float,
+        lowvol_rank: float,
+        drawdown_60: float,
+        price_position_60: float,
+        defensive_group: bool,
+    ) -> float:
+        drawdown_score = max(0.0, 1.0 + drawdown_60) * 10.0
+        position_score = max(0.0, 1.0 - price_position_60) * 8.0
+        sector_bonus = 4.0 if defensive_group else 0.0
+        return round(
+            42.0
+            + rps_slow * 0.26
+            + rps_fast * 0.16
+            + lowvol_rank * 100.0 * 0.12
+            + drawdown_score
+            + position_score
+            + sector_bonus,
+            4,
+        )
+
+    @staticmethod
+    def _defensive_replacement_outcome(
+        *,
+        symbol: str,
+        signal_date: date,
+        future: list[Any],
+        horizon_days: int,
+        stop_loss_pct: float,
+        take_profit_pct: float,
+        trailing_stop_pct: float | None = None,
+    ) -> dict[str, Any] | None:
+        path = future[:horizon_days]
+        if not path:
+            return None
+        entry_price = float(path[0].open or 0.0)
+        if entry_price <= 0:
+            return None
+        stop_price = entry_price * (1.0 + stop_loss_pct / 100.0)
+        take_price = entry_price * (1.0 + take_profit_pct / 100.0)
+        mae_pct = 0.0
+        mfe_pct = 0.0
+        exit_reason = "TIME_EXIT"
+        exit_price = float(path[-1].close)
+        holding_days = len(path)
+        peak_price = entry_price
+        for index, bar in enumerate(path, start=1):
+            low = float(bar.low or 0.0)
+            high = float(bar.high or 0.0)
+            close = float(bar.close or 0.0)
+            if low <= 0 or high <= 0 or close <= 0:
+                continue
+            mae_pct = min(mae_pct, (low / entry_price - 1.0) * 100.0)
+            mfe_pct = max(mfe_pct, (high / entry_price - 1.0) * 100.0)
+            peak_price = max(peak_price, high)
+            if low <= stop_price:
+                exit_reason = "STOP_LOSS"
+                exit_price = stop_price
+                holding_days = index
+                break
+            if trailing_stop_pct is not None and peak_price > entry_price:
+                trail_price = peak_price * (1.0 + trailing_stop_pct / 100.0)
+                if low <= trail_price:
+                    exit_reason = "TRAILING_STOP"
+                    exit_price = max(trail_price, stop_price)
+                    holding_days = index
+                    break
+            if high >= take_price:
+                exit_reason = "TAKE_PROFIT_1"
+                exit_price = take_price
+                holding_days = index
+                break
+            exit_price = close
+        return {
+            "symbol": symbol,
+            "signal_date": signal_date.isoformat(),
+            "managed_return": (exit_price / entry_price - 1.0) * 100.0,
+            "exit_reason": exit_reason,
+            "holding_days": holding_days,
+            "mae_pct": mae_pct,
+            "mfe_pct": mfe_pct,
+        }
+
+    def _defensive_replacement_variant_summary(
+        self,
+        *,
+        name: str,
+        description: str,
+        rows: list[dict[str, Any]],
+        daily_counts: dict[str, int],
+        rule: dict[str, Any],
+    ) -> dict[str, Any]:
+        metrics = self._historical_research_replay_metrics(rows)
+        sample_count = int(metrics.get("managed_sample_count") or 0)
+        win_rate = metrics.get("managed_win_rate")
+        average_return = metrics.get("managed_average_return")
+        blockers = []
+        if sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES:
+            blockers.append("SAMPLE_THIN")
+        if sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_TARGET_MATURE_SLEEVE_SAMPLES:
+            blockers.append("SAMPLE_BELOW_TARGET")
+        if win_rate is None or float(win_rate) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_WIN_RATE:
+            blockers.append("WIN_RATE_TOO_LOW")
+        if average_return is None or float(average_return) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_RETURN:
+            blockers.append("RETURN_TOO_LOW")
+        gate = (
+            "DEFENSIVE_REPLACEMENT_CANDIDATE"
+            if not {"SAMPLE_THIN", "WIN_RATE_TOO_LOW", "RETURN_TOO_LOW"} & set(blockers)
+            else "QUALITY_FAILED"
+        )
+        if "SAMPLE_THIN" in blockers:
+            gate = "SAMPLE_THIN"
+        sector_metrics = []
+        for group in sorted({str(row.get("sector_group") or "UNKNOWN") for row in rows}):
+            group_rows = [row for row in rows if str(row.get("sector_group") or "UNKNOWN") == group]
+            sector_metrics.append({"sector_group": group, **self._historical_research_replay_metrics(group_rows)})
+        return {
+            "name": name,
+            "description": description,
+            "gate": gate,
+            "blockers": blockers,
+            "metrics": metrics,
+            "daily_counts": daily_counts,
+            "sector_metrics": sector_metrics,
+            "rule": {
+                key: sorted(value) if isinstance(value, set) else value
+                for key, value in rule.items()
+                if key not in {"description"}
+            },
+            "sample_symbols": [
+                {
+                    "signal_date": row["signal_date"],
+                    "symbol": row["symbol"],
+                    "name": row["name"],
+                    "sector_group": row.get("sector_group"),
+                    "score": row["score"],
+                    "managed_return": row["managed_return"],
+                    "exit_reason": row["exit_reason"],
+                    "rps_fast": row.get("rps_fast"),
+                    "rps_slow": row.get("rps_slow"),
+                    "lowvol_rank": row.get("lowvol_rank"),
+                    "drawdown_60": row.get("drawdown_60"),
+                    "price_position_60": row.get("price_position_60"),
+                }
+                for row in rows[:16]
+            ],
+        }
+
+    def _defensive_replacement_exit_grid(
+        self,
+        *,
+        historical_rows: list[dict[str, Any]],
+        source_rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        source_rows = [row for row in source_rows if row.get("_future_path")]
+        if not source_rows:
+            return {
+                "status": "SKIPPED",
+                "reason": "NO_PUBLIC_UTILITY_ROWS",
+                "variants": [],
+                "top_candidates": [],
+            }
+        exit_rules = [
+            {"name": "utility_10d_stop8_take12", "horizon_days": 10, "stop_loss_pct": -8.0, "take_profit_pct": 12.0},
+            {"name": "utility_10d_stop6_take10", "horizon_days": 10, "stop_loss_pct": -6.0, "take_profit_pct": 10.0},
+            {"name": "utility_15d_stop8_take12", "horizon_days": 15, "stop_loss_pct": -8.0, "take_profit_pct": 12.0},
+            {"name": "utility_15d_stop6_take10", "horizon_days": 15, "stop_loss_pct": -6.0, "take_profit_pct": 10.0},
+            {
+                "name": "utility_15d_stop8_take15_trail6",
+                "horizon_days": 15,
+                "stop_loss_pct": -8.0,
+                "take_profit_pct": 15.0,
+                "trailing_stop_pct": -6.0,
+            },
+            {
+                "name": "utility_20d_stop8_take15_trail6",
+                "horizon_days": 20,
+                "stop_loss_pct": -8.0,
+                "take_profit_pct": 15.0,
+                "trailing_stop_pct": -6.0,
+            },
+            {
+                "name": "utility_20d_stop6_take12_trail5",
+                "horizon_days": 20,
+                "stop_loss_pct": -6.0,
+                "take_profit_pct": 12.0,
+                "trailing_stop_pct": -5.0,
+            },
+        ]
+        grid_variants = []
+        combo_variants = []
+        for rule in exit_rules:
+            rows = []
+            daily_counts: dict[str, int] = {}
+            for row in source_rows:
+                outcome = self._defensive_replacement_outcome(
+                    symbol=str(row["symbol"]),
+                    signal_date=date.fromisoformat(str(row["signal_date"])),
+                    future=row["_future_path"],
+                    horizon_days=int(rule["horizon_days"]),
+                    stop_loss_pct=float(rule["stop_loss_pct"]),
+                    take_profit_pct=float(rule["take_profit_pct"]),
+                    trailing_stop_pct=(
+                        float(rule["trailing_stop_pct"])
+                        if rule.get("trailing_stop_pct") is not None
+                        else None
+                    ),
+                )
+                if outcome is None:
+                    continue
+                rewritten = {
+                    key: value
+                    for key, value in row.items()
+                    if key != "_future_path"
+                }
+                rewritten.update(
+                    {
+                        "managed_return": outcome["managed_return"],
+                        "exit_reason": outcome["exit_reason"],
+                        "holding_days": outcome["holding_days"],
+                        "mae_pct": outcome["mae_pct"],
+                        "mfe_pct": outcome["mfe_pct"],
+                        "rule_name": rule["name"],
+                        "thesis_id": f"DEFENSIVE_REPLACEMENT:{rule['name']}:{row['signal_date']}:{row['symbol']}",
+                    }
+                )
+                rows.append(rewritten)
+                daily_counts[str(row["signal_date"])] = daily_counts.get(str(row["signal_date"]), 0) + 1
+            summary = self._defensive_replacement_variant_summary(
+                name=str(rule["name"]),
+                description=(
+                    f"公用运输低波退出优化：{rule['horizon_days']}日，"
+                    f"止损{rule['stop_loss_pct']}%，止盈{rule['take_profit_pct']}%"
+                    + (f"，移动止损{rule['trailing_stop_pct']}%" if rule.get("trailing_stop_pct") is not None else "")
+                ),
+                rows=rows,
+                daily_counts=daily_counts,
+                rule=rule,
+            )
+            grid_variants.append(summary)
+            combo_variants.append(
+                self._research_combo_allocation_variant(
+                    name=f"combo_{rule['name']}_2_0_2",
+                    rows=[*historical_rows, *rows],
+                    total_limit=self.RESEARCH_TRIAL_RECOMMENDATION_LIMIT,
+                    sleeve_limits={"SECTOR_ROUTE": 2, "WEAK_REPAIR": 0, "DEFENSIVE_REPLACEMENT": 2},
+                    description=f"组合形态：SECTOR_ROUTE=2 / WEAK_REPAIR=0 / DEFENSIVE_REPLACEMENT=2，退出规则 {rule['name']}。",
+                )
+            )
+        ranked = sorted(
+            grid_variants,
+            key=lambda item: (
+                item["gate"] == "DEFENSIVE_REPLACEMENT_CANDIDATE",
+                float(item["metrics"].get("managed_average_return") or -999.0),
+                float(item["metrics"].get("managed_win_rate") or -999.0),
+                int(item["metrics"].get("managed_sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        combo_ranked = sorted(
+            combo_variants,
+            key=lambda item: (
+                item["gate"] == "ALLOCATION_CANDIDATE",
+                float(item["metrics"].get("managed_average_return") or -999.0),
+                float(item["metrics"].get("managed_win_rate") or -999.0),
+                int(item["metrics"].get("managed_sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        return {
+            "status": "COMPLETED",
+            "source_variant": "public_utility_lowvol",
+            "variants": grid_variants,
+            "top_candidates": ranked[:3],
+            "combo_variants": combo_variants,
+            "top_combo_candidates": combo_ranked[:3],
+            "recommended_action": self._defensive_replacement_action(ranked, combo_ranked),
+            "note": "退出优化复用同一批公用运输低波候选，只比较路径管理，不扩大样本或改变正式 forward 来源。",
+        }
+
+    @staticmethod
+    def _defensive_replacement_action(
+        ranked: list[dict[str, Any]],
+        combo_ranked: list[dict[str, Any]],
+    ) -> str:
+        if ranked and ranked[0]["gate"] == "DEFENSIVE_REPLACEMENT_CANDIDATE":
+            if combo_ranked and combo_ranked[0]["gate"] == "ALLOCATION_CANDIDATE":
+                return "PILOT_DEFENSIVE_REPLACEMENT_IN_DAILY_PLAN_RESEARCH_SELECTION"
+            return "DEFENSIVE_SLEEVE_PROMISING_BUT_COMBO_ALLOCATION_STILL_WEAK"
+        return "DO_NOT_ADOPT_DEFENSIVE_REPLACEMENT_YET_TRY_NEW_WEAK_MARKET_ALPHA"
+
+    def _historical_research_combo_rows(
+        self,
+        *,
+        start: date,
+        end: date,
+    ) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            select(TradeThesisRecord, RecommendationOutcomeRecord)
+            .outerjoin(
+                RecommendationOutcomeRecord,
+                RecommendationOutcomeRecord.thesis_id == TradeThesisRecord.thesis_id,
+            )
+            .where(
+                TradeThesisRecord.origin == "DAILY_PLAN",
+                TradeThesisRecord.signal_date >= start,
+                TradeThesisRecord.signal_date <= end,
+            )
+        ).all()
+        output: list[dict[str, Any]] = []
+        for thesis, outcome in rows:
+            features = thesis.features_json or {}
+            if features.get("recommendation_tier") != "RESEARCH_TRIAL":
+                continue
+            if features.get("forward_validation_source") != "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY":
+                continue
+            if outcome is None or outcome.maturity_status != "MATURE":
+                managed_return = None
+                exit_reason = "PENDING"
+                holding_days = None
+            else:
+                details = outcome.details_json or {}
+                managed_return = details.get("managed_return")
+                if managed_return is None:
+                    managed_return = details.get("managed_return_pct")
+                exit_reason = str(details.get("managed_exit_reason") or details.get("exit_reason") or "UNKNOWN")
+                holding_days = details.get("managed_holding_days")
+            sleeve = self._research_sleeve_key(features.get("research_sleeve"), thesis.strategy_key)
+            actionability = "MISSED" if thesis.status == "MISSED" else "ACTIONABLE"
+            output.append(
+                {
+                    "thesis_id": thesis.thesis_id,
+                    "symbol": thesis.symbol,
+                    "name": thesis.name,
+                    "signal_date": thesis.signal_date.isoformat(),
+                    "strategy_key": thesis.strategy_key,
+                    "research_sleeve": sleeve,
+                    "status": thesis.status,
+                    "actionability": actionability,
+                    "score": float(thesis.score or 0.0),
+                    "managed_return": float(managed_return) if managed_return is not None else None,
+                    "exit_reason": exit_reason,
+                    "holding_days": int(holding_days) if holding_days is not None else None,
+                    "mae_pct": float(outcome.mae_pct) if outcome and outcome.mae_pct is not None else None,
+                    "mfe_pct": float(outcome.mfe_pct) if outcome and outcome.mfe_pct is not None else None,
+                    "forward_validation_source": features.get("forward_validation_source"),
+                    "forward_validation_eligible": bool(features.get("forward_validation_eligible")),
+                }
+            )
+        return sorted(output, key=lambda row: (row["signal_date"], row["research_sleeve"], -row["score"], row["symbol"]))
+
+    def _research_combo_allocation_variant(
+        self,
+        *,
+        name: str,
+        rows: list[dict[str, Any]],
+        total_limit: int,
+        sleeve_limits: dict[str, int],
+        description: str,
+        use_observed: bool = False,
+        reserved_replacement_slots: dict[str, int] | None = None,
+        fill_open_slots_with_cash: bool = False,
+    ) -> dict[str, Any]:
+        by_date: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            by_date.setdefault(str(row["signal_date"]), []).append(row)
+        selected: list[dict[str, Any]] = []
+        capacity_by_date: dict[str, dict[str, Any]] = {}
+        for signal_date, date_rows in sorted(by_date.items()):
+            if use_observed:
+                chosen = sorted(
+                    date_rows,
+                    key=lambda row: (row["actionability"] == "MISSED", -float(row["score"] or 0.0), row["symbol"]),
+                )[:total_limit]
+            else:
+                chosen = self._research_combo_select_date_rows(
+                    date_rows,
+                    total_limit=total_limit,
+                    sleeve_limits=sleeve_limits,
+                )
+            selected.extend(chosen)
+            sleeve_counts = Counter(str(row["research_sleeve"]) for row in chosen)
+            filled = len(chosen)
+            reserved = dict(reserved_replacement_slots or {})
+            reserved_count = sum(max(0, int(value or 0)) for value in reserved.values())
+            open_slots = max(0, total_limit - filled - reserved_count)
+            cash_rows = []
+            if fill_open_slots_with_cash and open_slots > 0:
+                cash_rows = [
+                    self._research_combo_cash_row(signal_date=signal_date, slot_index=index + 1)
+                    for index in range(open_slots)
+                ]
+                selected.extend(cash_rows)
+                sleeve_counts["CASH_RESERVE"] += len(cash_rows)
+                open_slots = 0
+            capacity_by_date[signal_date] = {
+                "selected": filled,
+                "cash_reserve_slots": len(cash_rows),
+                "sleeve_counts": dict(sleeve_counts),
+                "reserved_replacement_slots": reserved,
+                "open_slots": open_slots,
+            }
+        metrics = self._historical_research_replay_metrics(selected)
+        active_rows = [row for row in selected if row.get("research_sleeve") != "CASH_RESERVE"]
+        active_trade_metrics = self._historical_research_replay_metrics(active_rows)
+        sleeve_metrics = []
+        for sleeve in sorted({row["research_sleeve"] for row in selected}):
+            sleeve_rows = [row for row in selected if row["research_sleeve"] == sleeve]
+            sleeve_metrics.append({"research_sleeve": sleeve, **self._historical_research_replay_metrics(sleeve_rows)})
+        blockers = []
+        sample_count = int(metrics.get("managed_sample_count") or 0)
+        win_rate = metrics.get("managed_win_rate")
+        average_return = metrics.get("managed_average_return")
+        if sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES:
+            blockers.append("SAMPLE_THIN")
+        if sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_TARGET_MATURE_SLEEVE_SAMPLES:
+            blockers.append("SAMPLE_BELOW_TARGET")
+        if win_rate is None or float(win_rate) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_WIN_RATE:
+            blockers.append("WIN_RATE_TOO_LOW")
+        if average_return is None or float(average_return) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_RETURN:
+            blockers.append("RETURN_TOO_LOW")
+        replacement_slot_count = sum(
+            sum(max(0, int(value or 0)) for value in item["reserved_replacement_slots"].values())
+            + int(item["open_slots"] or 0)
+            for item in capacity_by_date.values()
+        )
+        if replacement_slot_count:
+            blockers.append("REPLACEMENT_SLEEVE_REQUIRED")
+        if fill_open_slots_with_cash:
+            blockers = [item for item in blockers if item != "REPLACEMENT_SLEEVE_REQUIRED"]
+        gate = "ALLOCATION_CANDIDATE" if not {"SAMPLE_THIN", "WIN_RATE_TOO_LOW", "RETURN_TOO_LOW"} & set(blockers) else "QUALITY_FAILED"
+        if "SAMPLE_THIN" in blockers:
+            gate = "SAMPLE_THIN"
+        return {
+            "name": name,
+            "description": description,
+            "gate": gate,
+            "blockers": blockers,
+            "total_limit": total_limit,
+            "sleeve_limits": sleeve_limits,
+            "replacement_slot_count": replacement_slot_count,
+            "cash_reserve_slot_count": sum(int(item.get("cash_reserve_slots") or 0) for item in capacity_by_date.values()),
+            "signal_date_count": len(capacity_by_date),
+            "metrics": metrics,
+            "active_trade_metrics": active_trade_metrics,
+            "sleeves": sleeve_metrics,
+            "capacity_by_date": capacity_by_date,
+            "sample_symbols": [
+                {
+                    "signal_date": row["signal_date"],
+                    "symbol": row["symbol"],
+                    "name": row["name"],
+                    "research_sleeve": row["research_sleeve"],
+                    "score": row["score"],
+                    "managed_return": row["managed_return"],
+                    "exit_reason": row["exit_reason"],
+                }
+                for row in selected[:12]
+            ],
+        }
+
+    @staticmethod
+    def _research_combo_cash_row(*, signal_date: str, slot_index: int) -> dict[str, Any]:
+        return {
+            "thesis_id": f"CASH_RESERVE:{signal_date}:{slot_index}",
+            "symbol": "CASH",
+            "name": "现金/观望",
+            "signal_date": signal_date,
+            "strategy_key": "CASH_RESERVE",
+            "research_sleeve": "CASH_RESERVE",
+            "status": "WAITING",
+            "actionability": "ACTIONABLE",
+            "score": 0.0,
+            "managed_return": 0.0,
+            "exit_reason": "CASH_RESERVE",
+            "holding_days": 0,
+            "mae_pct": 0.0,
+            "mfe_pct": 0.0,
+            "forward_validation_source": "HYPOTHETICAL_CASH_RESERVE",
+            "forward_validation_eligible": False,
+        }
+
+    @staticmethod
+    def _research_combo_select_date_rows(
+        rows: list[dict[str, Any]],
+        *,
+        total_limit: int,
+        sleeve_limits: dict[str, int],
+    ) -> list[dict[str, Any]]:
+        ranked = sorted(
+            rows,
+            key=lambda row: (row["actionability"] == "MISSED", -float(row["score"] or 0.0), row["symbol"]),
+        )
+        selected: list[dict[str, Any]] = []
+        used_symbols: set[str] = set()
+        selected_by_sleeve: dict[str, int] = {}
+        for row in ranked:
+            if len(selected) >= total_limit:
+                break
+            sleeve = str(row["research_sleeve"])
+            sleeve_limit = sleeve_limits.get(sleeve)
+            if sleeve_limit is not None and selected_by_sleeve.get(sleeve, 0) >= int(sleeve_limit):
+                continue
+            if row["symbol"] in used_symbols:
+                continue
+            selected.append(row)
+            used_symbols.add(str(row["symbol"]))
+            selected_by_sleeve[sleeve] = selected_by_sleeve.get(sleeve, 0) + 1
+        return selected
+
+    @staticmethod
+    def _research_combo_allocation_action(ranked: list[dict[str, Any]]) -> str:
+        if ranked and ranked[0]["gate"] == "ALLOCATION_CANDIDATE":
+            if ranked[0].get("replacement_slot_count"):
+                return "TEST_ALLOCATION_WITH_REPLACEMENT_SLEEVE"
+            return "TEST_ALLOCATION_IN_DAILY_PLAN_RESEARCH_SELECTION"
+        return "NO_EXISTING_ALLOCATION_PASSES_START_REPLACEMENT_SLEEVE_RESEARCH"
+
+    def _historical_research_replay_slice_rows(
+        self,
+        *,
+        start: date,
+        end: date,
+        sleeve: str,
+    ) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            select(TradeThesisRecord, RecommendationOutcomeRecord)
+            .outerjoin(
+                RecommendationOutcomeRecord,
+                RecommendationOutcomeRecord.thesis_id == TradeThesisRecord.thesis_id,
+            )
+            .where(
+                TradeThesisRecord.origin == "DAILY_PLAN",
+                TradeThesisRecord.signal_date >= start,
+                TradeThesisRecord.signal_date <= end,
+            )
+        ).all()
+        output: list[dict[str, Any]] = []
+        for thesis, outcome in rows:
+            features = thesis.features_json or {}
+            if features.get("recommendation_tier") != "RESEARCH_TRIAL":
+                continue
+            if features.get("forward_validation_source") != "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY":
+                continue
+            row_sleeve = self._research_sleeve_key(features.get("research_sleeve"), thesis.strategy_key)
+            if row_sleeve != sleeve:
+                continue
+            if outcome is None or outcome.maturity_status != "MATURE":
+                managed_return = None
+                exit_reason = "PENDING"
+                holding_days = None
+            else:
+                details = outcome.details_json or {}
+                managed_return = details.get("managed_return")
+                if managed_return is None:
+                    managed_return = details.get("managed_return_pct")
+                exit_reason = str(details.get("managed_exit_reason") or details.get("exit_reason") or "UNKNOWN")
+                holding_days = details.get("managed_holding_days")
+            context = features.get("strategy_context") or {}
+            sector_group = (
+                context.get("sector_group")
+                or features.get("sector_group")
+                or AnalysisContextService._sector_group(thesis.sector or "")
+                or "UNKNOWN"
+            )
+            output.append(
+                {
+                    "symbol": thesis.symbol,
+                    "name": thesis.name,
+                    "signal_date": thesis.signal_date.isoformat(),
+                    "strategy_key": thesis.strategy_key,
+                    "sector": thesis.sector,
+                    "sector_group": str(sector_group),
+                    "score": float(thesis.score or 0.0),
+                    "fallback_research_signal": bool(features.get("fallback_research_signal")),
+                    "managed_return": float(managed_return) if managed_return is not None else None,
+                    "exit_reason": exit_reason,
+                    "holding_days": int(holding_days) if holding_days is not None else None,
+                    "mae_pct": float(outcome.mae_pct) if outcome and outcome.mae_pct is not None else None,
+                    "mfe_pct": float(outcome.mfe_pct) if outcome and outcome.mfe_pct is not None else None,
+                    "forward_validation_source": features.get("forward_validation_source"),
+                    "forward_validation_eligible": bool(features.get("forward_validation_eligible")),
+                }
+            )
+        return sorted(output, key=lambda row: (row["signal_date"], row["symbol"]))
+
+    @staticmethod
+    def _historical_research_replay_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        returns = [float(row["managed_return"]) for row in rows if row.get("managed_return") is not None]
+        holding_days = [int(row["holding_days"]) for row in rows if row.get("holding_days") is not None]
+        mae_values = [float(row["mae_pct"]) for row in rows if row.get("mae_pct") is not None]
+        mfe_values = [float(row["mfe_pct"]) for row in rows if row.get("mfe_pct") is not None]
+        exit_reasons = Counter(str(row.get("exit_reason") or "UNKNOWN") for row in rows)
+        return {
+            "sample_count": len(rows),
+            "managed_sample_count": len(returns),
+            "managed_win_rate": (
+                sum(value > 0 for value in returns) / len(returns) * 100
+                if returns
+                else None
+            ),
+            "managed_average_return": sum(returns) / len(returns) if returns else None,
+            "managed_worst_return": min(returns) if returns else None,
+            "managed_best_return": max(returns) if returns else None,
+            "average_holding_days": sum(holding_days) / len(holding_days) if holding_days else None,
+            "average_mae": sum(mae_values) / len(mae_values) if mae_values else None,
+            "average_mfe": sum(mfe_values) / len(mfe_values) if mfe_values else None,
+            "exit_reasons": dict(exit_reasons.most_common()),
+        }
+
+    def _historical_research_replay_dimension(self, rows: list[dict[str, Any]], key_fn) -> dict[str, Any]:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            key = str(key_fn(row) or "UNKNOWN")
+            grouped.setdefault(key, []).append(row)
+        slices = [
+            {
+                "key": key,
+                **self._historical_research_replay_metrics(group_rows),
+            }
+            for key, group_rows in sorted(grouped.items())
+        ]
+        for item in slices:
+            sample_count = int(item.get("managed_sample_count") or 0)
+            if sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES:
+                item["gate"] = "SAMPLE_THIN"
+            elif (
+                (item.get("managed_win_rate") or 0.0) >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_WIN_RATE
+                and (item.get("managed_average_return") or 0.0)
+                >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_RETURN
+            ):
+                item["gate"] = "PASSED"
+            else:
+                item["gate"] = "QUALITY_FAILED"
+        positive = sorted(
+            [item for item in slices if item["gate"] == "PASSED"],
+            key=lambda item: (
+                float(item.get("managed_average_return") or -999.0),
+                float(item.get("managed_win_rate") or -999.0),
+                int(item.get("managed_sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        risks = sorted(
+            [item for item in slices if item["gate"] == "QUALITY_FAILED"],
+            key=lambda item: (
+                float(item.get("managed_average_return") or 999.0),
+                float(item.get("managed_win_rate") or 999.0),
+                -int(item.get("managed_sample_count") or 0),
+            ),
+        )
+        return {
+            "slice_count": len(slices),
+            "top_positive": positive[:3],
+            "top_risk": risks[:3],
+            "slices": slices,
+        }
+
+    def _historical_research_replay_filter_experiments(
+        self,
+        *,
+        rows: list[dict[str, Any]],
+        sector_slices: dict[str, Any],
+    ) -> dict[str, Any]:
+        baseline = self._historical_research_replay_metrics(rows)
+        variants: list[dict[str, Any]] = [
+            self._historical_research_replay_filter_variant(
+                name="baseline",
+                rows=rows,
+                baseline=baseline,
+                description="不过滤，作为 Daily Plan historical replay 原始口径。",
+            )
+        ]
+        risk_groups = [
+            str(item["key"])
+            for item in (sector_slices.get("top_risk") or [])
+            if int(item.get("managed_sample_count") or 0) >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES
+        ]
+        positive_groups = [
+            str(item["key"])
+            for item in (sector_slices.get("top_positive") or [])
+            if int(item.get("managed_sample_count") or 0) >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES
+        ]
+        all_quality_failed_groups = [
+            str(item["key"])
+            for item in (sector_slices.get("slices") or [])
+            if item.get("gate") == "QUALITY_FAILED"
+            and int(item.get("managed_sample_count") or 0) >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES
+        ]
+        for group in risk_groups[:4]:
+            filtered = [row for row in rows if row.get("sector_group") != group]
+            variants.append(
+                self._historical_research_replay_filter_variant(
+                    name=f"exclude_sector_group:{group}",
+                    rows=filtered,
+                    baseline=baseline,
+                    description=f"排除历史回放中失败且样本足够的行业组：{group}。",
+                    excluded_sector_groups=[group],
+                )
+            )
+        if len(risk_groups) >= 2:
+            top2 = risk_groups[:2]
+            filtered = [row for row in rows if row.get("sector_group") not in set(top2)]
+            variants.append(
+                self._historical_research_replay_filter_variant(
+                    name="exclude_top2_risk_sector_groups",
+                    rows=filtered,
+                    baseline=baseline,
+                    description=f"同时排除前两大风险行业组：{'、'.join(top2)}。",
+                    excluded_sector_groups=top2,
+                )
+            )
+        if all_quality_failed_groups:
+            blocked = sorted(set(all_quality_failed_groups))
+            filtered = [row for row in rows if row.get("sector_group") not in set(blocked)]
+            variants.append(
+                self._historical_research_replay_filter_variant(
+                    name="exclude_all_quality_failed_sector_groups",
+                    rows=filtered,
+                    baseline=baseline,
+                    description=f"排除所有样本达标但质量失败的行业组：{'、'.join(blocked)}。",
+                    excluded_sector_groups=blocked,
+                )
+            )
+        for group in positive_groups[:3]:
+            kept = [row for row in rows if row.get("sector_group") == group]
+            variants.append(
+                self._historical_research_replay_filter_variant(
+                    name=f"keep_sector_group:{group}",
+                    rows=kept,
+                    baseline=baseline,
+                    description=f"只保留已通过质量门槛的行业组：{group}。",
+                    included_sector_groups=[group],
+                )
+            )
+        ranked = sorted(
+            variants[1:],
+            key=lambda item: (
+                item["gate"] == "FILTER_CANDIDATE",
+                float(item["delta_vs_baseline"].get("managed_average_return") or -999.0),
+                float(item["delta_vs_baseline"].get("managed_win_rate") or -999.0),
+                int(item["metrics"].get("managed_sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        return {
+            "baseline": variants[0],
+            "variants": variants[1:],
+            "top_candidates": ranked[:3],
+            "recommended_action": (
+                "TEST_TOP_FILTER_IN_DAILY_PLAN_RESEARCH_SELECTION"
+                if ranked and ranked[0]["gate"] == "FILTER_CANDIDATE"
+                else "DO_NOT_ADOPT_FILTER_YET_EXPAND_OR_REPAIR_SIGNAL"
+            ),
+            "note": "过滤实验只模拟候选生成后的行业风险约束，不改变正式前向来源。参考模块化组合构建/风险管理：先评估目标组合，再接入执行入口。",
+        }
+
+    def _historical_research_replay_filter_variant(
+        self,
+        *,
+        name: str,
+        rows: list[dict[str, Any]],
+        baseline: dict[str, Any],
+        description: str,
+        included_sector_groups: list[str] | None = None,
+        excluded_sector_groups: list[str] | None = None,
+    ) -> dict[str, Any]:
+        metrics = self._historical_research_replay_metrics(rows)
+        sample_count = int(metrics.get("managed_sample_count") or 0)
+        win_rate = metrics.get("managed_win_rate")
+        average_return = metrics.get("managed_average_return")
+        blockers = []
+        if sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES:
+            blockers.append("SAMPLE_THIN")
+        if sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_TARGET_MATURE_SLEEVE_SAMPLES:
+            blockers.append("SAMPLE_BELOW_TARGET")
+        if win_rate is None or float(win_rate) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_WIN_RATE:
+            blockers.append("WIN_RATE_TOO_LOW")
+        if average_return is None or float(average_return) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_RETURN:
+            blockers.append("RETURN_TOO_LOW")
+        gate = "FILTER_CANDIDATE" if not {"SAMPLE_THIN", "WIN_RATE_TOO_LOW", "RETURN_TOO_LOW"} & set(blockers) else "QUALITY_FAILED"
+        if "SAMPLE_THIN" in blockers:
+            gate = "SAMPLE_THIN"
+        return {
+            "name": name,
+            "description": description,
+            "gate": gate,
+            "blockers": blockers,
+            "included_sector_groups": included_sector_groups or [],
+            "excluded_sector_groups": excluded_sector_groups or [],
+            "metrics": metrics,
+            "delta_vs_baseline": {
+                "managed_sample_count": sample_count - int(baseline.get("managed_sample_count") or 0),
+                "managed_win_rate": (
+                    float(win_rate) - float(baseline["managed_win_rate"])
+                    if win_rate is not None and baseline.get("managed_win_rate") is not None
+                    else None
+                ),
+                "managed_average_return": (
+                    float(average_return) - float(baseline["managed_average_return"])
+                    if average_return is not None and baseline.get("managed_average_return") is not None
+                    else None
+                ),
+            },
+            "sample_symbols": [
+                {"symbol": row["symbol"], "name": row["name"], "sector_group": row["sector_group"]}
+                for row in rows[:8]
+            ],
+        }
+
+    def _historical_research_replay_signal_experiments(
+        self,
+        *,
+        rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        baseline = self._historical_research_replay_metrics(rows)
+        variants = [
+            self._historical_research_replay_signal_variant(
+                name="baseline",
+                rows=rows,
+                baseline=baseline,
+                description="不过滤，作为 Daily Plan historical replay 原始口径。",
+            ),
+            self._historical_research_replay_signal_variant(
+                name="keep_strict_signal",
+                rows=[row for row in rows if not row.get("fallback_research_signal")],
+                baseline=baseline,
+                description="只保留原始 strict signal，用于验证 strict 是否真的优于 fallback。",
+            ),
+            self._historical_research_replay_signal_variant(
+                name="keep_fallback_signal",
+                rows=[row for row in rows if row.get("fallback_research_signal")],
+                baseline=baseline,
+                description="只保留 fallback research signal，用于验证 fallback 是否被误伤。",
+            ),
+            self._historical_research_replay_signal_variant(
+                name="exclude_score_ge85",
+                rows=[row for row in rows if float(row.get("score") or 0.0) < 85.0],
+                baseline=baseline,
+                description="排除 score>=85 的候选，检验高分是否反向失效。",
+                excluded_score_buckets=["score_ge85"],
+            ),
+            self._historical_research_replay_signal_variant(
+                name="exclude_strict_score_ge85",
+                rows=[
+                    row
+                    for row in rows
+                    if row.get("fallback_research_signal") or float(row.get("score") or 0.0) < 85.0
+                ],
+                baseline=baseline,
+                description="排除 strict signal 中 score>=85 的候选，检验 strict 高分拖累。",
+                excluded_signal_groups=["strict_signal:score_ge85"],
+            ),
+            self._historical_research_replay_signal_variant(
+                name="keep_score_80_85_or_lt80",
+                rows=[row for row in rows if float(row.get("score") or 0.0) < 85.0],
+                baseline=baseline,
+                description="只保留中低分候选，作为 score 反向失效的替代口径。",
+                included_score_buckets=["score_80_85", "score_lt80"],
+            ),
+            self._historical_research_replay_signal_variant(
+                name="keep_score_80_85",
+                rows=[
+                    row
+                    for row in rows
+                    if 80.0 <= float(row.get("score") or 0.0) < 85.0
+                ],
+                baseline=baseline,
+                description="只保留 80<=score<85 的候选，检验中分桶是否优于高分桶。",
+                included_score_buckets=["score_80_85"],
+            ),
+            self._historical_research_replay_signal_variant(
+                name="keep_score_lt80",
+                rows=[row for row in rows if float(row.get("score") or 0.0) < 80.0],
+                baseline=baseline,
+                description="只保留 score<80 的候选，检验低分 fallback 是否有防守价值。",
+                included_score_buckets=["score_lt80"],
+            ),
+        ]
+        ranked = sorted(
+            variants[1:],
+            key=lambda item: (
+                item["gate"] == "SIGNAL_CANDIDATE",
+                float(item["delta_vs_baseline"].get("managed_average_return") or -999.0),
+                float(item["delta_vs_baseline"].get("managed_win_rate") or -999.0),
+                int(item["metrics"].get("managed_sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        return {
+            "baseline": variants[0],
+            "variants": variants[1:],
+            "top_candidates": ranked[:3],
+            "recommended_action": (
+                "TEST_TOP_SIGNAL_REPAIR_IN_DAILY_PLAN_RESEARCH_SELECTION"
+                if ranked and ranked[0]["gate"] == "SIGNAL_CANDIDATE"
+                else "DO_NOT_ADOPT_SIGNAL_REPAIR_YET_REWORK_EXIT_OR_REPLACE"
+            ),
+            "note": "信号实验只模拟研究级 Daily Plan replay 后验切片，不改变真实 forward 来源；exit_reason 不能作为入场过滤条件。",
+        }
+
+    def _historical_research_replay_signal_variant(
+        self,
+        *,
+        name: str,
+        rows: list[dict[str, Any]],
+        baseline: dict[str, Any],
+        description: str,
+        included_score_buckets: list[str] | None = None,
+        excluded_score_buckets: list[str] | None = None,
+        excluded_signal_groups: list[str] | None = None,
+    ) -> dict[str, Any]:
+        metrics = self._historical_research_replay_metrics(rows)
+        sample_count = int(metrics.get("managed_sample_count") or 0)
+        win_rate = metrics.get("managed_win_rate")
+        average_return = metrics.get("managed_average_return")
+        blockers = []
+        if sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES:
+            blockers.append("SAMPLE_THIN")
+        if sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_TARGET_MATURE_SLEEVE_SAMPLES:
+            blockers.append("SAMPLE_BELOW_TARGET")
+        if win_rate is None or float(win_rate) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_WIN_RATE:
+            blockers.append("WIN_RATE_TOO_LOW")
+        if average_return is None or float(average_return) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_RETURN:
+            blockers.append("RETURN_TOO_LOW")
+        gate = "SIGNAL_CANDIDATE" if not {"SAMPLE_THIN", "WIN_RATE_TOO_LOW", "RETURN_TOO_LOW"} & set(blockers) else "QUALITY_FAILED"
+        if "SAMPLE_THIN" in blockers:
+            gate = "SAMPLE_THIN"
+        return {
+            "name": name,
+            "description": description,
+            "gate": gate,
+            "blockers": blockers,
+            "included_score_buckets": included_score_buckets or [],
+            "excluded_score_buckets": excluded_score_buckets or [],
+            "excluded_signal_groups": excluded_signal_groups or [],
+            "metrics": metrics,
+            "delta_vs_baseline": {
+                "managed_sample_count": sample_count - int(baseline.get("managed_sample_count") or 0),
+                "managed_win_rate": (
+                    float(win_rate) - float(baseline["managed_win_rate"])
+                    if win_rate is not None and baseline.get("managed_win_rate") is not None
+                    else None
+                ),
+                "managed_average_return": (
+                    float(average_return) - float(baseline["managed_average_return"])
+                    if average_return is not None and baseline.get("managed_average_return") is not None
+                    else None
+                ),
+            },
+            "sample_symbols": [
+                {
+                    "symbol": row["symbol"],
+                    "name": row["name"],
+                    "score": row["score"],
+                    "fallback_research_signal": row["fallback_research_signal"],
+                    "managed_return": row["managed_return"],
+                }
+                for row in rows[:8]
+            ],
+        }
+
+    def _historical_research_replay_stop_loss_experiments(
+        self,
+        *,
+        rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        baseline = self._historical_research_replay_metrics(rows)
+        density_slices = self._historical_research_replay_stop_loss_density_slices(rows)
+        variants = [
+            self._historical_research_replay_stop_loss_variant(
+                name="baseline",
+                rows=rows,
+                baseline=baseline,
+                description="不过滤，作为 Daily Plan historical replay 原始口径。",
+            )
+        ]
+        for item in density_slices.get("top_stop_loss_density") or []:
+            dimension = str(item.get("dimension") or "")
+            key = str(item.get("key") or "")
+            if not dimension or not key:
+                continue
+            filtered = [
+                row
+                for row in rows
+                if self._historical_research_replay_entry_slice_value(row, dimension) != key
+            ]
+            variants.append(
+                self._historical_research_replay_stop_loss_variant(
+                    name=f"exclude_entry_slice:{dimension}:{key}",
+                    rows=filtered,
+                    baseline=baseline,
+                    description=f"排除入场前可见高止损密度切片：{dimension}={key}。",
+                    excluded_entry_slices=[{"dimension": dimension, "key": key}],
+                )
+            )
+        ranked = sorted(
+            variants[1:],
+            key=lambda item: (
+                item["gate"] == "STOP_LOSS_FILTER_CANDIDATE",
+                float(item["delta_vs_baseline"].get("managed_average_return") or -999.0),
+                float(item["delta_vs_baseline"].get("managed_win_rate") or -999.0),
+                -float(item.get("removed_stop_loss_rate") or -999.0),
+                int(item["metrics"].get("managed_sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        return {
+            "baseline": variants[0],
+            "density_slices": density_slices,
+            "variants": variants[1:],
+            "top_candidates": ranked[:3],
+            "recommended_action": (
+                "TEST_TOP_STOP_LOSS_FILTER_IN_DAILY_PLAN_RESEARCH_SELECTION"
+                if ranked and ranked[0]["gate"] == "STOP_LOSS_FILTER_CANDIDATE"
+                else "DO_NOT_ADOPT_STOP_LOSS_FILTER_YET_REWORK_EXIT_OR_REPLACE"
+            ),
+            "note": "止损密度只把 exit_reason 当研究标签；候选过滤只能使用入场前可见的 sector_group、score_bucket、fallback_signal 及其组合，不能按未来是否 STOP_LOSS 直接过滤。",
+        }
+
+    def _historical_research_replay_stop_loss_density_slices(
+        self,
+        rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        dimensions = {
+            "sector_group": lambda row: str(row.get("sector_group") or "UNKNOWN"),
+            "score_bucket": lambda row: self._score_bucket(row.get("score")),
+            "fallback_signal": lambda row: "fallback" if row.get("fallback_research_signal") else "strict_signal",
+            "sector_score_bucket": lambda row: (
+                f"{row.get('sector_group') or 'UNKNOWN'}|{self._score_bucket(row.get('score'))}"
+            ),
+            "fallback_score_bucket": lambda row: (
+                f"{'fallback' if row.get('fallback_research_signal') else 'strict_signal'}|"
+                f"{self._score_bucket(row.get('score'))}"
+            ),
+        }
+        all_slices: list[dict[str, Any]] = []
+        by_dimension: dict[str, list[dict[str, Any]]] = {}
+        for dimension, key_fn in dimensions.items():
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for row in rows:
+                if row.get("managed_return") is None:
+                    continue
+                grouped.setdefault(str(key_fn(row) or "UNKNOWN"), []).append(row)
+            dimension_slices = [
+                self._historical_research_replay_stop_loss_density_item(dimension, key, group_rows)
+                for key, group_rows in sorted(grouped.items())
+            ]
+            by_dimension[dimension] = dimension_slices
+            all_slices.extend(dimension_slices)
+        top_density = sorted(
+            [
+                item
+                for item in all_slices
+                if int(item.get("managed_sample_count") or 0)
+                >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES
+                and float(item.get("stop_loss_rate") or 0.0) >= 50.0
+            ],
+            key=lambda item: (
+                float(item.get("stop_loss_rate") or 0.0),
+                -float(item.get("managed_average_return") or 0.0),
+                int(item.get("managed_sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        return {
+            "dimensions": by_dimension,
+            "top_stop_loss_density": top_density[:6],
+            "minimum_slice_samples": ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES,
+            "stop_loss_density_threshold": 50.0,
+        }
+
+    def _historical_research_replay_stop_loss_density_item(
+        self,
+        dimension: str,
+        key: str,
+        rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        metrics = self._historical_research_replay_metrics(rows)
+        sample_count = int(metrics.get("managed_sample_count") or 0)
+        stop_loss_count = sum(str(row.get("exit_reason") or "") == "STOP_LOSS" for row in rows)
+        stop_loss_rate = stop_loss_count / sample_count * 100 if sample_count else None
+        if sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES:
+            gate = "SAMPLE_THIN"
+        elif stop_loss_rate is not None and stop_loss_rate >= 50.0:
+            gate = "HIGH_STOP_LOSS_DENSITY"
+        else:
+            gate = "STOP_LOSS_DENSITY_ACCEPTABLE"
+        return {
+            "dimension": dimension,
+            "key": key,
+            "stop_loss_count": stop_loss_count,
+            "stop_loss_rate": stop_loss_rate,
+            "gate": gate,
+            **metrics,
+        }
+
+    def _historical_research_replay_stop_loss_variant(
+        self,
+        *,
+        name: str,
+        rows: list[dict[str, Any]],
+        baseline: dict[str, Any],
+        description: str,
+        excluded_entry_slices: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        metrics = self._historical_research_replay_metrics(rows)
+        sample_count = int(metrics.get("managed_sample_count") or 0)
+        win_rate = metrics.get("managed_win_rate")
+        average_return = metrics.get("managed_average_return")
+        blockers = []
+        if sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES:
+            blockers.append("SAMPLE_THIN")
+        if sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_TARGET_MATURE_SLEEVE_SAMPLES:
+            blockers.append("SAMPLE_BELOW_TARGET")
+        if win_rate is None or float(win_rate) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_WIN_RATE:
+            blockers.append("WIN_RATE_TOO_LOW")
+        if average_return is None or float(average_return) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_RETURN:
+            blockers.append("RETURN_TOO_LOW")
+        gate = (
+            "STOP_LOSS_FILTER_CANDIDATE"
+            if not {"SAMPLE_THIN", "WIN_RATE_TOO_LOW", "RETURN_TOO_LOW"} & set(blockers)
+            else "QUALITY_FAILED"
+        )
+        if "SAMPLE_THIN" in blockers:
+            gate = "SAMPLE_THIN"
+        removed_count = int(baseline.get("managed_sample_count") or 0) - sample_count
+        baseline_stop_loss = int((baseline.get("exit_reasons") or {}).get("STOP_LOSS") or 0)
+        remaining_stop_loss = int((metrics.get("exit_reasons") or {}).get("STOP_LOSS") or 0)
+        removed_stop_loss = baseline_stop_loss - remaining_stop_loss
+        return {
+            "name": name,
+            "description": description,
+            "gate": gate,
+            "blockers": blockers,
+            "excluded_entry_slices": excluded_entry_slices or [],
+            "removed_sample_count": removed_count,
+            "removed_stop_loss_count": removed_stop_loss,
+            "removed_stop_loss_rate": (
+                removed_stop_loss / removed_count * 100
+                if removed_count > 0
+                else None
+            ),
+            "metrics": metrics,
+            "delta_vs_baseline": {
+                "managed_sample_count": sample_count - int(baseline.get("managed_sample_count") or 0),
+                "managed_win_rate": (
+                    float(win_rate) - float(baseline["managed_win_rate"])
+                    if win_rate is not None and baseline.get("managed_win_rate") is not None
+                    else None
+                ),
+                "managed_average_return": (
+                    float(average_return) - float(baseline["managed_average_return"])
+                    if average_return is not None and baseline.get("managed_average_return") is not None
+                    else None
+                ),
+            },
+            "sample_symbols": [
+                {
+                    "symbol": row["symbol"],
+                    "name": row["name"],
+                    "sector_group": row["sector_group"],
+                    "score": row["score"],
+                    "fallback_research_signal": row["fallback_research_signal"],
+                    "exit_reason": row["exit_reason"],
+                    "managed_return": row["managed_return"],
+                }
+                for row in rows[:8]
+            ],
+        }
+
+    def _historical_research_replay_entry_slice_value(self, row: dict[str, Any], dimension: str) -> str:
+        if dimension == "sector_group":
+            return str(row.get("sector_group") or "UNKNOWN")
+        if dimension == "score_bucket":
+            return self._score_bucket(row.get("score"))
+        if dimension == "fallback_signal":
+            return "fallback" if row.get("fallback_research_signal") else "strict_signal"
+        if dimension == "sector_score_bucket":
+            return f"{row.get('sector_group') or 'UNKNOWN'}|{self._score_bucket(row.get('score'))}"
+        if dimension == "fallback_score_bucket":
+            return (
+                f"{'fallback' if row.get('fallback_research_signal') else 'strict_signal'}|"
+                f"{self._score_bucket(row.get('score'))}"
+            )
+        return "UNKNOWN"
+
+    @staticmethod
+    def _score_bucket(score: float | None) -> str:
+        value = float(score or 0.0)
+        if value >= 85.0:
+            return "score_ge85"
+        if value >= 80.0:
+            return "score_80_85"
+        return "score_lt80"
+
+    def _historical_research_replay_slice_decision(
+        self,
+        *,
+        sleeve: str,
+        summary: dict[str, Any],
+        slices: dict[str, Any],
+    ) -> dict[str, Any]:
+        blockers: list[str] = []
+        sample_count = int(summary.get("managed_sample_count") or 0)
+        win_rate = summary.get("managed_win_rate")
+        average_return = summary.get("managed_average_return")
+        if sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_TARGET_MATURE_SLEEVE_SAMPLES:
+            blockers.append("SAMPLE_EXPANSION_PENDING")
+        if win_rate is None or float(win_rate) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_WIN_RATE:
+            blockers.append("WIN_RATE_TOO_LOW")
+        if average_return is None or float(average_return) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_RETURN:
+            blockers.append("RETURN_TOO_LOW")
+        fallback_slices = {
+            item["key"]: item for item in (slices.get("fallback_signal") or {}).get("slices") or []
+        }
+        fallback = fallback_slices.get("fallback")
+        strict = fallback_slices.get("strict_signal")
+        if fallback and strict and (fallback.get("managed_average_return") or 0.0) >= (
+            strict.get("managed_average_return") or 0.0
+        ):
+            blocker = "STRICT_SIGNAL_NOT_BETTER_THAN_FALLBACK"
+            if blocker not in blockers:
+                blockers.append(blocker)
+        sector_positive = (slices.get("sector_group") or {}).get("top_positive") or []
+        sector_risk = (slices.get("sector_group") or {}).get("top_risk") or []
+        return {
+            "status": "REWORK_REQUIRED" if blockers else "KEEP_AND_ACCUMULATE",
+            "sleeve": sleeve,
+            "blockers": blockers,
+            "recommended_action": (
+                "TEST_SECTOR_GROUP_FILTER_AND_REPAIR_STRICT_SIGNAL"
+                if sector_positive or sector_risk
+                else "EXPAND_AND_RETEST_REPLAY_SAMPLES"
+            ),
+            "candidate_positive_slices": sector_positive[:2],
+            "risk_slices": sector_risk[:3],
+            "note": "该诊断只重做研究级组合腿，不改变正式生产门禁或自动交易。"
+        }
 
     def _event_refresh_result(self, trade_date: date) -> dict:
         if trade_date != beijing_today():
@@ -337,18 +3619,2488 @@ class DailyPlanService:
             .order_by(TradeThesisRecord.score.desc())
         ).all()
         active_statuses = {"WAITING", "TRIGGERABLE", "RECOMMENDED"}
+        visible_recommendations = [
+            item
+            for item in theses
+            if item.status in active_statuses or (item.features_json or {}).get("recommendation_tier") == "RESEARCH_TRIAL"
+        ]
+        recommendation_rows = [self._thesis_row(item) for item in visible_recommendations]
         return {
             "run_id": run.run_id,
             "trade_date": run.trade_date,
             "status": run.status,
             "completed_steps": run.completed_steps_json,
             "summary": run.summary_json,
-            "recommendations": [self._thesis_row(item) for item in theses if item.status in active_statuses],
+            "recommendations": recommendation_rows,
+            "research_combo_summary": self._research_combo_summary(
+                visible_recommendations,
+                run_summary=run.summary_json,
+            ),
             "inactive_recommendations": [
-                self._thesis_row(item) for item in theses if item.status not in active_statuses
+                self._thesis_row(item) for item in theses if item not in visible_recommendations
             ],
             "positions": self.portfolio.list(),
             "error_message": run.error_message,
+        }
+
+    def backfill_trial_monitoring_daily_bars(self, trade_date: date | None = None) -> dict[str, Any]:
+        before = self.get(trade_date)
+        combo = before.get("research_combo_summary") or {}
+        rows = combo.get("pending_monitoring") or []
+        target_reasons = {"SYMBOL_DATA_NOT_AFTER_SIGNAL", "SYMBOL_DAILY_BAR_MISSING"}
+        target_rows = [
+            row for row in rows
+            if row.get("status") == "NO_FUTURE_BAR_YET" and row.get("reason") in target_reasons
+        ]
+        symbols = sorted({str(row.get("symbol")) for row in target_rows if row.get("symbol")})
+        target_dates = sorted({
+            date.fromisoformat(str(row["latest_market_date"]))
+            for row in target_rows
+            if row.get("latest_market_date")
+            and row.get("signal_date")
+            and date.fromisoformat(str(row["latest_market_date"])) > date.fromisoformat(str(row["signal_date"]))
+        })
+        if not symbols or not target_dates:
+            return self._json_safe({
+                "status": "NO_TARGET",
+                "message": "当前没有需要定向补齐的 research trial 标的日线。",
+                "symbols": symbols,
+                "target_dates": target_dates,
+                "before_monitoring_summary": combo.get("monitoring_summary") or {},
+                "after_monitoring_summary": combo.get("monitoring_summary") or {},
+                "backfill": None,
+            })
+        backfill = self.data.backfill_recent_daily(
+            days=max(1, len(target_dates)),
+            limit=len(symbols),
+            dates=target_dates,
+            symbols=symbols,
+        )
+        after = self.get(trade_date)
+        return self._json_safe({
+            "status": "COMPLETED",
+            "message": "已完成 research trial 标的日线定向补齐；不会提前成熟 outcome。",
+            "symbols": symbols,
+            "target_dates": target_dates,
+            "before_monitoring_summary": combo.get("monitoring_summary") or {},
+            "after_monitoring_summary": (after.get("research_combo_summary") or {}).get("monitoring_summary") or {},
+            "before_pending_monitoring": target_rows,
+            "after_pending_monitoring": (after.get("research_combo_summary") or {}).get("pending_monitoring") or [],
+            "backfill": backfill,
+        })
+
+    def _research_combo_summary(
+        self,
+        theses: list[TradeThesisRecord],
+        *,
+        run_summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        research_rows = [
+            thesis
+            for thesis in theses
+            if (thesis.features_json or {}).get("recommendation_tier") == "RESEARCH_TRIAL"
+        ]
+        if not research_rows:
+            target_slots = self.RESEARCH_TRIAL_RECOMMENDATION_LIMIT
+            review_schedule = self._research_combo_review_schedule([], today=beijing_today())
+            monitoring_summary = self._research_combo_monitoring_summary([])
+            forward_progress = self._research_combo_forward_progress(
+                [],
+                total=0,
+                mature=0,
+                pending=0,
+                target_slots=target_slots,
+            )
+            sample_acquisition_plan = self._research_combo_sample_acquisition_plan(
+                forward_progress,
+                [],
+                review_schedule,
+                target_slots=target_slots,
+                stock_slots=0,
+                cash_reserve_slots=target_slots,
+            )
+            mature_preview = self._research_combo_mature_preview(
+                review_schedule,
+                forward_progress,
+                today=beijing_today(),
+            )
+            portfolio_status = self._research_combo_portfolio_status(
+                total=0,
+                target_slots=target_slots,
+                stock_slots=0,
+                cash_reserve_slots=target_slots,
+                stock_sleeve_count=0,
+                review_schedule=review_schedule,
+                monitoring_summary=monitoring_summary,
+                iteration_queue=[],
+            )
+            market_gate_context = self._research_combo_market_gate_context(run_summary or {})
+            if market_gate_context:
+                forward_progress = {
+                    **forward_progress,
+                    "status": "MARKET_RISK_CASH_RESERVE",
+                    "next_action": "WAIT_FOR_MARKET_RISK_TO_EASE",
+                    "forward_validation_eligible": False,
+                }
+                sample_acquisition_plan = {
+                    **sample_acquisition_plan,
+                    "status": "MARKET_RISK_PAUSED",
+                    "primary_action": "WAIT_FOR_MARKET_RISK_TO_EASE",
+                    "can_run_now": False,
+                    "target_endpoint": None,
+                    "target_method": None,
+                    "blocked_reason": market_gate_context["reason_code"],
+                    "message": market_gate_context["message"],
+                    "forward_validation_eligible": False,
+                }
+                portfolio_status = {
+                    **portfolio_status,
+                    "status": "MARKET_RISK_CASH_RESERVE",
+                    "readiness": "RISK_OFF_OBSERVE_ONLY",
+                    "recommended_action": "WAIT_FOR_MARKET_RISK_TO_EASE",
+                    "reason_codes": [market_gate_context["reason_code"]],
+                    "priority_sleeve": "CASH_RESERVE",
+                    "priority_score": 0,
+                    "forward_validation_eligible": False,
+                    "note": market_gate_context["message"],
+                }
+            regime_allocation = self._research_combo_regime_allocation(
+                [],
+                target_slots=target_slots,
+                cash_reserve_slots=target_slots,
+                run_summary=run_summary or {},
+                market_gate_context=market_gate_context,
+            )
+            return {
+                "status": portfolio_status.get("status"),
+                "readiness": portfolio_status.get("readiness"),
+                "recommended_action": portfolio_status.get("recommended_action"),
+                "reason_codes": portfolio_status.get("reason_codes") or [],
+                "priority_sleeve": portfolio_status.get("priority_sleeve"),
+                "priority_score": portfolio_status.get("priority_score"),
+                "total": 0,
+                "mature": 0,
+                "pending": 0,
+                "actionable": 0,
+                "missed": 0,
+                "target_slots": target_slots,
+                "stock_slots": 0,
+                "cash_reserve_slots": target_slots,
+                "stock_sleeve_count": 0,
+                "regime_allocation": regime_allocation,
+                "sleeve_count": 0,
+                "sleeves": [],
+                "slot_plan": [
+                    self._research_combo_cash_summary_slot(index + 1)
+                    for index in range(target_slots)
+                ],
+                "maturity_queue": [],
+                "monitoring_summary": monitoring_summary,
+                "review_schedule": review_schedule,
+                "iteration_queue": [],
+                "iteration_backlog": self._research_combo_iteration_backlog(
+                    [],
+                    review_schedule,
+                    target_slots=target_slots,
+                    stock_slots=0,
+                    cash_reserve_slots=target_slots,
+                ),
+                "forward_progress": forward_progress,
+                "sample_acquisition_plan": sample_acquisition_plan,
+                "mature_preview": mature_preview,
+                "next_iteration_action": None,
+                "portfolio_status": portfolio_status,
+                "message": (
+                    market_gate_context["message"]
+                    if market_gate_context
+                    else "今日计划暂无研究级股票候选，研究组合槽位全部保持观望。"
+                ),
+            }
+        current_signal_date = max((item.signal_date for item in research_rows), default=None)
+        historical_context = self._recent_historical_research_replay_context(max_signal_date=current_signal_date)
+        thesis_ids = [item.thesis_id for item in research_rows]
+        outcomes = {
+            row.thesis_id: row
+            for row in self.db.scalars(
+                select(RecommendationOutcomeRecord).where(RecommendationOutcomeRecord.thesis_id.in_(thesis_ids))
+            ).all()
+        }
+        monitoring_by_thesis = self._research_combo_pending_monitoring(research_rows, today=beijing_today())
+        grouped: dict[str, dict[str, Any]] = {}
+        today = beijing_today()
+        for thesis in research_rows:
+            features = thesis.features_json or {}
+            sleeve = self._research_sleeve_key(features.get("research_sleeve"), thesis.strategy_key)
+            item = grouped.setdefault(
+                sleeve,
+                {
+                    "research_sleeve": sleeve,
+                    "total": 0,
+                    "mature": 0,
+                    "pending": 0,
+                    "actionable": 0,
+                    "missed": 0,
+                    "managed_returns": [],
+                    "strategy_families": set(),
+                    "candidate_symbols": [],
+                    "maturity_queue": [],
+                    "monitoring_status_counts": {},
+                    "pending_monitoring": [],
+                    "forward_validation_source_breakdown": {},
+                    "forward_validation_eligible": False,
+                    "evidence": {},
+                },
+            )
+            item["total"] += 1
+            if thesis.status == "MISSED":
+                item["missed"] += 1
+            elif thesis.status in {"WAITING", "TRIGGERABLE", "RECOMMENDED"}:
+                item["actionable"] += 1
+            item["strategy_families"].add(thesis.strategy_family or thesis.strategy_key)
+            item["candidate_symbols"].append(
+                {
+                    "symbol": thesis.symbol,
+                    "name": thesis.name,
+                    "strategy_key": thesis.strategy_key,
+                    "status": thesis.status,
+                    "max_holding_days": thesis.max_holding_days,
+                }
+            )
+            outcome = outcomes.get(thesis.thesis_id)
+            monitoring = monitoring_by_thesis.get(thesis.thesis_id)
+            maturity_item = self._research_combo_maturity_item(thesis, outcome, today=today, monitoring=monitoring)
+            item["maturity_queue"].append(maturity_item)
+            if monitoring:
+                item["pending_monitoring"].append(monitoring)
+                status = str(monitoring.get("status") or "UNKNOWN")
+                item["monitoring_status_counts"][status] = int(item["monitoring_status_counts"].get(status) or 0) + 1
+            source = str(features.get("forward_validation_source") or "UNKNOWN")
+            item["forward_validation_source_breakdown"][source] = (
+                int(item["forward_validation_source_breakdown"].get(source) or 0) + 1
+            )
+            item["forward_validation_eligible"] = item["forward_validation_eligible"] or (
+                features.get("forward_validation_eligible") is not False
+            )
+            gate = features.get("research_gate") or {}
+            if gate:
+                evidence = item["evidence"]
+                for key in (
+                    "shadow_gate",
+                    "managed_sample_count",
+                    "managed_win_rate",
+                    "managed_average_return",
+                    "worst_mae_pct",
+                    "capacity_exceeded_days",
+                    "recommended_research_action",
+                ):
+                    if evidence.get(key) is None and gate.get(key) is not None:
+                        evidence[key] = gate.get(key)
+            if outcome and outcome.maturity_status == "MATURE":
+                item["mature"] += 1
+                managed_return = (outcome.details_json or {}).get("managed_return_pct")
+                if managed_return is not None:
+                    item["managed_returns"].append(float(managed_return))
+            else:
+                item["pending"] += 1
+        sleeve_rows = []
+        for item in grouped.values():
+            managed_returns = item.pop("managed_returns")
+            maturity_queue = sorted(
+                item["maturity_queue"],
+                key=lambda row: (row["maturity_status"] == "MATURE", row["expected_maturity_date"], row["symbol"]),
+            )
+            next_pending = next((row for row in maturity_queue if row["maturity_status"] != "MATURE"), None)
+            row = {
+                **item,
+                "strategy_families": sorted(item["strategy_families"]),
+                "maturity_queue": maturity_queue,
+                "pending_monitoring": sorted(
+                    item["pending_monitoring"],
+                    key=lambda value: (value.get("status") == "NO_FUTURE_BAR_YET", value.get("symbol") or ""),
+                ),
+                "next_maturity_date": next_pending.get("expected_maturity_date") if next_pending else None,
+                "days_to_next_maturity": next_pending.get("days_to_maturity") if next_pending else None,
+                "mature_sample_gap_minimum": max(
+                    0,
+                    ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES - int(item["mature"] or 0),
+                ),
+                "mature_sample_gap_target": max(
+                    0,
+                    ResearchWorkspaceService.RESEARCH_TRIAL_TARGET_MATURE_SLEEVE_SAMPLES - int(item["mature"] or 0),
+                ),
+                "managed_sample_count": len(managed_returns),
+                "managed_win_rate": (
+                    sum(value > 0 for value in managed_returns) / len(managed_returns) * 100
+                    if managed_returns
+                    else None
+                ),
+                "managed_average_return": (
+                    sum(managed_returns) / len(managed_returns)
+                    if managed_returns
+                    else None
+                ),
+            }
+            row["monitoring_summary"] = self._research_combo_monitoring_summary(row["pending_monitoring"])
+            historical = historical_context.get(item["research_sleeve"])
+            if historical:
+                row["historical_replay_context"] = historical
+                row["monitoring_summary"]["historical_first_day_context"] = historical.get("first_day_context") or {}
+            else:
+                row["monitoring_summary"]["historical_first_day_context"] = {
+                    "status": "NO_FIRST_DAY_CONTEXT",
+                    "sample_count": 0,
+                    "forward_validation_eligible": False,
+                }
+            row["iteration_decision"] = ResearchWorkspaceService._research_trial_sleeve_decision(row)
+            row["rework_experiment_plan"] = self._research_combo_rework_experiment_plan(row)
+            sleeve_rows.append(row)
+        total = sum(int(item["total"] or 0) for item in sleeve_rows)
+        mature = sum(int(item["mature"] or 0) for item in sleeve_rows)
+        pending = sum(int(item["pending"] or 0) for item in sleeve_rows)
+        actionable = sum(int(item["actionable"] or 0) for item in sleeve_rows)
+        missed = sum(int(item["missed"] or 0) for item in sleeve_rows)
+        target_slots = self.RESEARCH_TRIAL_RECOMMENDATION_LIMIT
+        cash_reserve_slots = max(0, target_slots - total)
+        stock_sleeve_count = len(sleeve_rows)
+        if cash_reserve_slots:
+            sleeve_rows.append(self._research_combo_cash_summary_sleeve(cash_reserve_slots))
+        regime_allocation = self._research_combo_regime_allocation(
+            sleeve_rows,
+            target_slots=target_slots,
+            cash_reserve_slots=cash_reserve_slots,
+            run_summary=run_summary or {},
+        )
+        maturity_queue = self._research_combo_summary_maturity_queue(sleeve_rows)
+        pending_monitoring = self._research_combo_summary_pending_monitoring(sleeve_rows)
+        sleeve_monitoring = self._research_combo_sleeve_monitoring(sleeve_rows)
+        review_schedule = self._research_combo_review_schedule(maturity_queue, today=today)
+        iteration_queue = self._research_combo_iteration_queue(sleeve_rows, review_schedule)
+        iteration_backlog = self._research_combo_iteration_backlog(
+            iteration_queue,
+            review_schedule,
+            target_slots=target_slots,
+            stock_slots=total,
+            cash_reserve_slots=cash_reserve_slots,
+        )
+        monitoring_summary = self._research_combo_monitoring_summary(pending_monitoring)
+        forward_progress = self._research_combo_forward_progress(
+            sleeve_rows,
+            total=total,
+            mature=mature,
+            pending=pending,
+            target_slots=target_slots,
+        )
+        sample_acquisition_plan = self._research_combo_sample_acquisition_plan(
+            forward_progress,
+            iteration_queue,
+            review_schedule,
+            target_slots=target_slots,
+            stock_slots=total,
+            cash_reserve_slots=cash_reserve_slots,
+        )
+        mature_preview = self._research_combo_mature_preview(
+            review_schedule,
+            forward_progress,
+            today=today,
+        )
+        portfolio_status = self._research_combo_portfolio_status(
+            total=total,
+            target_slots=target_slots,
+            stock_slots=total,
+            cash_reserve_slots=cash_reserve_slots,
+            stock_sleeve_count=stock_sleeve_count,
+            review_schedule=review_schedule,
+            monitoring_summary=monitoring_summary,
+            iteration_queue=iteration_queue,
+        )
+        mature_outcome_feedback = self._research_combo_mature_outcome_feedback(
+            sleeve_rows,
+            portfolio_status=portfolio_status,
+            review_schedule=review_schedule,
+        )
+        return {
+            "status": portfolio_status.get("status"),
+            "readiness": portfolio_status.get("readiness"),
+            "recommended_action": portfolio_status.get("recommended_action"),
+            "reason_codes": portfolio_status.get("reason_codes") or [],
+            "priority_sleeve": portfolio_status.get("priority_sleeve"),
+            "priority_score": portfolio_status.get("priority_score"),
+            "total": total,
+            "mature": mature,
+            "pending": pending,
+            "actionable": actionable,
+            "missed": missed,
+            "target_slots": target_slots,
+            "stock_slots": total,
+            "cash_reserve_slots": cash_reserve_slots,
+            "stock_sleeve_count": stock_sleeve_count,
+            "regime_allocation": regime_allocation,
+            "sleeve_count": len(sleeve_rows),
+            "sleeves": sorted(sleeve_rows, key=lambda item: (-int(item["total"] or 0), item["research_sleeve"])),
+            "slot_plan": self._research_combo_slot_plan(sleeve_rows),
+            "maturity_queue": maturity_queue,
+            "pending_monitoring": pending_monitoring,
+            "monitoring_summary": monitoring_summary,
+            "sleeve_monitoring": sleeve_monitoring,
+            "review_schedule": review_schedule,
+            "iteration_queue": iteration_queue,
+            "iteration_backlog": iteration_backlog,
+            "forward_progress": forward_progress,
+            "sample_acquisition_plan": sample_acquisition_plan,
+            "mature_preview": mature_preview,
+            "mature_outcome_feedback": mature_outcome_feedback,
+            "next_iteration_action": (iteration_queue[0]["recommended_action"] if iteration_queue else None),
+            "portfolio_status": portfolio_status,
+            "message": (
+                f"今日计划研究级组合包含 {len(sleeve_rows)} 条策略腿，{actionable} 条仍可等待，"
+                f"{missed} 条已错过，{cash_reserve_slots} 个槽位保持观望。"
+            ),
+        }
+
+    @staticmethod
+    def _research_combo_mature_outcome_feedback(
+        sleeve_rows: list[dict[str, Any]],
+        *,
+        portfolio_status: dict[str, Any],
+        review_schedule: dict[str, Any],
+    ) -> dict[str, Any]:
+        stock_sleeves = [row for row in sleeve_rows if row.get("research_sleeve") != "CASH_RESERVE"]
+        feedback_rows: list[dict[str, Any]] = []
+        actions = Counter()
+        mature_total = 0
+        pending_total = 0
+        for row in stock_sleeves:
+            decision = row.get("iteration_decision") or {}
+            mature = int(row.get("mature") or 0)
+            pending = int(row.get("pending") or 0)
+            mature_total += mature
+            pending_total += pending
+            action = str(decision.get("next_action") or "WAIT_FOR_TRIAL_MATURITY")
+            actions[action] += 1
+            feedback_rows.append(
+                {
+                    "research_sleeve": row.get("research_sleeve"),
+                    "total": row.get("total") or 0,
+                    "mature": mature,
+                    "pending": pending,
+                    "managed_sample_count": row.get("managed_sample_count") or 0,
+                    "managed_win_rate": row.get("managed_win_rate"),
+                    "managed_average_return": row.get("managed_average_return"),
+                    "quality_status": decision.get("quality_status"),
+                    "recommended_action": action,
+                    "research_priority": decision.get("research_priority"),
+                    "minimum_mature_samples": decision.get("minimum_mature_samples"),
+                    "target_mature_samples": decision.get("target_mature_samples"),
+                    "rework_experiment_plan": row.get("rework_experiment_plan") or {},
+                    "reason": decision.get("reason"),
+                    "forward_validation_eligible": False,
+                }
+            )
+        if not feedback_rows:
+            status = "OUTCOME_FEEDBACK_NO_STOCK_TRIAL"
+            primary_action = "CREATE_RESEARCH_TRIALS"
+            message = "当前没有股票 research trial，先生成新的 Daily Plan 试样。"
+        elif mature_total == 0:
+            status = "OUTCOME_FEEDBACK_WAIT_FOR_MATURE"
+            primary_action = "WAIT_FOR_DAILY_PLAN_TRIAL_MATURITY"
+            message = "当前组合只有 pending trial，等待首批真实 mature outcome 后再调整配额。"
+        elif actions.get("REWORK_EXIT_OR_REPLACE_SLEEVE"):
+            status = "OUTCOME_FEEDBACK_REWORK_REQUIRED"
+            primary_action = "REWORK_DAILY_PLAN_ALLOCATION_OR_SLEEVE"
+            message = "已有 mature outcome 显示至少一条组合腿路径质量不足，应优先重做退出路径、替代腿或配额。"
+        elif actions.get("EXPAND_DAILY_PLAN_TRIAL_SAMPLES"):
+            status = "OUTCOME_FEEDBACK_EXPAND_SAMPLE"
+            primary_action = "EXPAND_DAILY_PLAN_TRIAL_SAMPLES"
+            message = "已有 mature outcome 但样本仍未达到最小观察口径，继续扩展真实 Daily Plan trial。"
+        elif actions.get("ACCUMULATE_OFFICIAL_FORWARD_OR_MORE_TRIAL"):
+            status = "OUTCOME_FEEDBACK_KEEP_AND_ACCUMULATE"
+            primary_action = "KEEP_ALLOCATION_AND_ACCUMULATE_MATURE_SAMPLES"
+            message = "成熟路径质量暂时达标但样本不足，继续保留当前配额并积累 mature 样本。"
+        elif actions.get("REVIEW_SHADOW_OR_PRODUCTION_PROMOTION"):
+            status = "OUTCOME_FEEDBACK_PROMOTION_REVIEW_READY"
+            primary_action = "REVIEW_SHADOW_OR_PRODUCTION_PROMOTION"
+            message = "研究级组合腿样本与路径质量达到复核条件，可评估影子或正式晋级。"
+        else:
+            status = "OUTCOME_FEEDBACK_MONITOR"
+            primary_action = portfolio_status.get("recommended_action") or "WAIT_FOR_TRIAL_MATURITY"
+            message = "继续观察 mature outcome 与 pending 试样，等待更明确的配额调整证据。"
+        return {
+            "status": status,
+            "primary_action": primary_action,
+            "mature": mature_total,
+            "pending": pending_total,
+            "next_review_date": review_schedule.get("next_review_date"),
+            "review_status": review_schedule.get("status"),
+            "sleeves": sorted(
+                feedback_rows,
+                key=lambda item: (
+                    str(item.get("research_priority") or "ZZZ"),
+                    -int(item.get("pending") or 0),
+                    str(item.get("research_sleeve") or ""),
+                ),
+            ),
+            "action_counts": dict(sorted(actions.items())),
+            "message": message,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "note": "该反馈只汇总真实 Daily Plan research trial outcome 对配额的影响；不自动调整配额、不生成交易、不解锁正式 forward。",
+        }
+
+    @staticmethod
+    def _research_combo_market_gate_context(run_summary: dict[str, Any]) -> dict[str, Any] | None:
+        scan = run_summary.get("scan") or {}
+        market_regime = run_summary.get("market_regime") or {}
+        reason = str(scan.get("reason") or market_regime.get("regime") or "").upper()
+        block_stage = str(scan.get("block_stage") or "").upper()
+        blocked = bool(scan.get("blocked")) or block_stage == "MARKET_GATE"
+        risk_reasons = {"CRASH", "RISK_OFF", "DATA_INSUFFICIENT"}
+        if not blocked or reason not in risk_reasons:
+            return None
+        reason_code = f"MARKET_GATE_{reason}"
+        return {
+            "reason": reason,
+            "reason_code": reason_code,
+            "message": "市场总闸触发，研究组合保持现金/观望槽；等待风险缓和后再生成新的股票试样。",
+        }
+
+    def _research_combo_pending_monitoring(
+        self,
+        theses: list[TradeThesisRecord],
+        *,
+        today: date,
+    ) -> dict[str, dict[str, Any]]:
+        pending = [thesis for thesis in theses if thesis.status in {"WAITING", "TRIGGERABLE", "RECOMMENDED"}]
+        if not pending:
+            return {}
+        symbols = sorted({thesis.symbol for thesis in pending})
+        min_signal_date = min(thesis.signal_date for thesis in pending)
+        rows = self.db.execute(
+            select(
+                DailyBarRecord.symbol,
+                DailyBarRecord.trade_date,
+                func.coalesce(DailyBarRecord.qfq_high, DailyBarRecord.high).label("high"),
+                func.coalesce(DailyBarRecord.qfq_low, DailyBarRecord.low).label("low"),
+                func.coalesce(DailyBarRecord.qfq_close, DailyBarRecord.close).label("close"),
+            ).where(
+                DailyBarRecord.symbol.in_(symbols),
+                DailyBarRecord.trade_date > min_signal_date,
+                DailyBarRecord.trade_date <= today,
+                DailyBarRecord.quality_status == "VALID",
+            ).order_by(DailyBarRecord.symbol, DailyBarRecord.trade_date)
+        ).all()
+        bars_by_symbol: dict[str, list[Any]] = defaultdict(list)
+        for row in rows:
+            bars_by_symbol[row.symbol].append(row)
+        latest_market_date = self.db.scalar(
+            select(func.max(DailyBarRecord.trade_date)).where(DailyBarRecord.quality_status == "VALID")
+        )
+        latest_by_symbol = {
+            row.symbol: row.latest_trade_date
+            for row in self.db.execute(
+                select(DailyBarRecord.symbol, func.max(DailyBarRecord.trade_date).label("latest_trade_date"))
+                .where(
+                    DailyBarRecord.symbol.in_(symbols),
+                    DailyBarRecord.quality_status == "VALID",
+                )
+                .group_by(DailyBarRecord.symbol)
+            ).all()
+        }
+        output: dict[str, dict[str, Any]] = {}
+        for thesis in pending:
+            thesis_bars = [row for row in bars_by_symbol.get(thesis.symbol, []) if row.trade_date > thesis.signal_date]
+            output[thesis.thesis_id] = self._research_combo_pending_monitoring_item(
+                thesis,
+                thesis_bars,
+                latest_market_date=latest_market_date,
+                latest_symbol_date=latest_by_symbol.get(thesis.symbol),
+            )
+        return output
+
+    @staticmethod
+    def _research_combo_pending_monitoring_item(
+        thesis: TradeThesisRecord,
+        bars: list[Any],
+        *,
+        latest_market_date: date | None = None,
+        latest_symbol_date: date | None = None,
+    ) -> dict[str, Any]:
+        reference = float(thesis.reference_price or 0)
+        stop_loss = float(thesis.stop_loss or 0)
+        take_profit = float(thesis.take_profit_1 or 0)
+        base = {
+            "thesis_id": thesis.thesis_id,
+            "symbol": thesis.symbol,
+            "name": thesis.name,
+            "research_sleeve": (thesis.features_json or {}).get("research_sleeve"),
+            "signal_date": thesis.signal_date.isoformat(),
+            "reference_price": reference or None,
+            "stop_loss": stop_loss or None,
+            "take_profit_1": take_profit or None,
+            "latest_market_date": latest_market_date.isoformat() if latest_market_date else None,
+            "latest_symbol_date": latest_symbol_date.isoformat() if latest_symbol_date else None,
+            "forward_validation_eligible": False,
+        }
+        if not bars or reference <= 0:
+            if latest_market_date and latest_market_date <= thesis.signal_date:
+                reason = "MARKET_DATA_NOT_AFTER_SIGNAL"
+                note = "全市场最新有效日线尚未超过信号日，等待下一交易日数据。"
+            elif latest_symbol_date and latest_symbol_date <= thesis.signal_date:
+                reason = "SYMBOL_DATA_NOT_AFTER_SIGNAL"
+                note = "全市场已有信号日后的日线，但该标的尚未更新到信号日之后。"
+            elif latest_market_date and not latest_symbol_date:
+                reason = "SYMBOL_DAILY_BAR_MISSING"
+                note = "全市场已有有效日线，但该标的暂无可用日线。"
+            else:
+                reason = "FUTURE_BAR_PENDING"
+                note = "信号日之后暂无有效日线，等待行情更新。"
+            return {
+                **base,
+                "status": "NO_FUTURE_BAR_YET",
+                "reason": reason,
+                "latest_trade_date": None,
+                "latest_close": None,
+                "floating_return_pct": None,
+                "mfe_pct": None,
+                "mae_pct": None,
+                "stop_distance_pct": None,
+                "take_profit_distance_pct": None,
+                "observation_count": 0,
+                "reference_reclaim_status": "REFERENCE_RECLAIM_NOT_APPLICABLE",
+                "reference_reclaimed_within_3d": False,
+                "reference_reclaim_day": None,
+                "note": note,
+            }
+        latest = bars[-1]
+        latest_close = float(latest.close)
+        high = max(float(row.high) for row in bars)
+        low = min(float(row.low) for row in bars)
+        first_three_bars = bars[:3]
+        reclaim_day = next(
+            (
+                index
+                for index, row in enumerate(first_three_bars, start=1)
+                if float(row.close) >= reference
+            ),
+            None,
+        )
+        if reclaim_day:
+            reference_reclaim_status = "REFERENCE_RECLAIMED"
+        elif len(first_three_bars) >= 3:
+            reference_reclaim_status = "REFERENCE_NOT_RECLAIMED_3D"
+        else:
+            reference_reclaim_status = "REFERENCE_RECLAIM_PENDING"
+        floating_return = (latest_close / reference - 1) * 100
+        mfe = (high / reference - 1) * 100
+        mae = (low / reference - 1) * 100
+        stop_touched = stop_loss > 0 and low <= stop_loss
+        take_profit_touched = take_profit > 0 and high >= take_profit
+        if stop_touched and take_profit_touched:
+            status = "BOTH_BANDS_TOUCHED_NEEDS_REVIEW"
+        elif stop_touched:
+            status = "STOP_LOSS_TOUCHED"
+        elif take_profit_touched:
+            status = "TAKE_PROFIT_TOUCHED"
+        elif floating_return >= 0:
+            status = "FLOATING_GAIN"
+        else:
+            status = "FLOATING_LOSS"
+        return {
+            **base,
+            "status": status,
+            "reason": "OBSERVED_FUTURE_BAR",
+            "latest_trade_date": latest.trade_date.isoformat(),
+            "latest_close": round(latest_close, 4),
+            "floating_return_pct": round(floating_return, 4),
+            "mfe_pct": round(mfe, 4),
+            "mae_pct": round(mae, 4),
+            "stop_distance_pct": round((latest_close / stop_loss - 1) * 100, 4) if stop_loss > 0 else None,
+            "take_profit_distance_pct": round((take_profit / latest_close - 1) * 100, 4) if take_profit > 0 else None,
+            "observation_count": len(bars),
+            "reference_reclaim_status": reference_reclaim_status,
+            "reference_reclaimed_within_3d": reclaim_day is not None,
+            "reference_reclaim_day": reclaim_day,
+            "note": "进行中监控只用于 research trial 观察，不提前生成成熟 outcome。",
+        }
+
+    def _research_combo_maturity_item(
+        self,
+        thesis: TradeThesisRecord,
+        outcome: RecommendationOutcomeRecord | None,
+        *,
+        today: date,
+        monitoring: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        max_days = int(thesis.max_holding_days or 20)
+        expected_maturity_date = thesis.signal_date + timedelta(days=max_days)
+        review_available_date, review_date_source = self._review_available_date(expected_maturity_date)
+        maturity_status = outcome.maturity_status if outcome else "PENDING"
+        details = outcome.details_json if outcome else {}
+        return {
+            "thesis_id": thesis.thesis_id,
+            "symbol": thesis.symbol,
+            "name": thesis.name,
+            "signal_date": thesis.signal_date.isoformat(),
+            "max_holding_days": max_days,
+            "expected_maturity_date": expected_maturity_date.isoformat(),
+            "review_available_date": review_available_date.isoformat(),
+            "review_date_source": review_date_source,
+            "days_to_maturity": max(0, (review_available_date - today).days),
+            "maturity_status": maturity_status,
+            "review_ready": today >= review_available_date,
+            "managed_return": details.get("managed_return") or details.get("managed_return_pct"),
+            "managed_exit_reason": details.get("managed_exit_reason") or details.get("exit_reason"),
+            "monitoring": monitoring or {},
+            "forward_validation_eligible": False,
+        }
+
+    def _review_available_date(self, expected_maturity_date: date) -> tuple[date, str]:
+        market_date = self.db.scalar(
+            select(func.min(DailyBarRecord.trade_date)).where(
+                DailyBarRecord.trade_date >= expected_maturity_date,
+                DailyBarRecord.quality_status == "VALID",
+            )
+        )
+        if market_date:
+            return market_date, "LOCAL_MARKET_DATA"
+        return self._next_weekday(expected_maturity_date), "WEEKDAY_FALLBACK"
+
+    @staticmethod
+    def _next_weekday(value: date) -> date:
+        output = value
+        while output.weekday() >= 5:
+            output += timedelta(days=1)
+        return output
+
+    @staticmethod
+    def _research_combo_summary_maturity_queue(sleeves: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        output: list[dict[str, Any]] = []
+        for sleeve in sleeves:
+            if sleeve.get("research_sleeve") == "CASH_RESERVE":
+                continue
+            for row in sleeve.get("maturity_queue") or []:
+                output.append({**row, "research_sleeve": sleeve.get("research_sleeve")})
+        return sorted(
+            output,
+            key=lambda row: (row["maturity_status"] == "MATURE", row["expected_maturity_date"], row["symbol"]),
+        )
+
+    @staticmethod
+    def _research_combo_summary_pending_monitoring(sleeves: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        output: list[dict[str, Any]] = []
+        for sleeve in sleeves:
+            if sleeve.get("research_sleeve") == "CASH_RESERVE":
+                continue
+            for row in sleeve.get("pending_monitoring") or []:
+                output.append({**row, "research_sleeve": sleeve.get("research_sleeve")})
+        return sorted(
+            output,
+            key=lambda row: (row.get("status") == "NO_FUTURE_BAR_YET", row.get("research_sleeve") or "", row.get("symbol") or ""),
+        )
+
+    @staticmethod
+    def _research_combo_sleeve_monitoring(sleeves: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        rows = [
+            {
+                "research_sleeve": sleeve.get("research_sleeve"),
+                **(sleeve.get("monitoring_summary") or {}),
+            }
+            for sleeve in sleeves
+            if sleeve.get("research_sleeve") != "CASH_RESERVE"
+            and (sleeve.get("monitoring_summary") or {}).get("total_pending")
+        ]
+        return sorted(
+            rows,
+            key=lambda row: (
+                -int(row.get("risk_count") or 0),
+                float(row.get("average_floating_return_pct") or 0.0),
+                row.get("research_sleeve") or "",
+            ),
+        )
+
+    @staticmethod
+    def _research_combo_iteration_queue(
+        sleeves: list[dict[str, Any]],
+        review_schedule: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        due_sleeves = {
+            str(row.get("research_sleeve"))
+            for row in review_schedule.get("due_symbols") or []
+            if row.get("research_sleeve")
+        }
+        next_review_by_sleeve: dict[str, dict[str, Any]] = {}
+        for row in review_schedule.get("next_symbols") or []:
+            sleeve = str(row.get("research_sleeve") or "")
+            if sleeve and sleeve not in next_review_by_sleeve:
+                next_review_by_sleeve[sleeve] = row
+        queue: list[dict[str, Any]] = []
+        for sleeve in sleeves:
+            research_sleeve = str(sleeve.get("research_sleeve") or "")
+            if research_sleeve == "CASH_RESERVE":
+                continue
+            monitoring = sleeve.get("monitoring_summary") or {}
+            historical = sleeve.get("historical_replay_context") or {}
+            first_day = monitoring.get("historical_first_day_context") or {}
+            exit_experiment = first_day.get("first_day_loss_exit_experiment") or {}
+            reclaim_experiment = first_day.get("first_day_reclaim_wait_experiment") or {}
+            iteration = sleeve.get("iteration_decision") or {}
+            reasons: list[str] = []
+            score = 0
+            recommended_action = iteration.get("next_action") or "WAIT_FOR_TRIAL_MATURITY"
+            if research_sleeve in due_sleeves:
+                score += 100
+                recommended_action = "RUN_REVIEW_MATURE_FOR_DUE_RESEARCH_TRIALS"
+                reasons.append("REVIEW_DUE")
+            if monitoring.get("risk_count"):
+                score += 80
+                recommended_action = "REVIEW_RISK_FLAGS_WHILE_WAITING"
+                reasons.append("RISK_FLAG")
+            if monitoring.get("early_warning") == "DATA_GAP":
+                score += 60
+                recommended_action = "REFRESH_SYMBOL_DAILY_BARS_FOR_TRIAL_MONITORING"
+                reasons.append("DATA_GAP")
+            if (
+                first_day.get("status") == "FIRST_DAY_LOSS_HISTORICAL_WEAKNESS"
+                and float(monitoring.get("average_floating_return_pct") or 0.0) < 0
+            ):
+                score += 55
+                if recommended_action not in {
+                    "RUN_REVIEW_MATURE_FOR_DUE_RESEARCH_TRIALS",
+                    "REVIEW_RISK_FLAGS_WHILE_WAITING",
+                    "REFRESH_SYMBOL_DAILY_BARS_FOR_TRIAL_MONITORING",
+                }:
+                    recommended_action = "REVIEW_ENTRY_WAIT_OR_EXIT_FOR_EARLY_LOSS"
+                reasons.append("FIRST_DAY_LOSS_HISTORICAL_WEAKNESS")
+            if monitoring.get("early_warning") in {"ALL_FLOATING_LOSS", "MIXED_FLOATING_WEAKNESS"}:
+                score += 35
+                reasons.append(str(monitoring.get("early_warning")))
+            if historical.get("status") == "HISTORICAL_REPLAY_REWORK_WARNING":
+                score += 25
+                reasons.append("HISTORICAL_REPLAY_REWORK_WARNING")
+            if not reasons:
+                reasons.append("WAIT_FOR_TRIAL_MATURITY")
+            next_row = next_review_by_sleeve.get(research_sleeve)
+            queue.append(
+                {
+                    "research_sleeve": research_sleeve,
+                    "priority_score": score,
+                    "research_priority": "HIGH" if score >= 70 else "MEDIUM" if score >= 35 else "LOW",
+                    "recommended_action": recommended_action,
+                    "reason_codes": reasons,
+                    "next_review_date": (next_row or {}).get("review_available_date")
+                    or (next_row or {}).get("expected_maturity_date")
+                    or sleeve.get("next_maturity_date"),
+                    "days_to_next_review": sleeve.get("days_to_next_maturity"),
+                    "average_floating_return_pct": monitoring.get("average_floating_return_pct"),
+                    "worst_floating_return_pct": monitoring.get("worst_floating_return_pct"),
+                    "early_warning": monitoring.get("early_warning"),
+                    "reference_reclaim_status": monitoring.get("reference_reclaim_status"),
+                    "reference_reclaim_counts": monitoring.get("reference_reclaim_counts"),
+                    "reference_reclaimed_count": monitoring.get("reference_reclaimed_count"),
+                    "reference_reclaim_pending_count": monitoring.get("reference_reclaim_pending_count"),
+                    "reference_not_reclaimed_3d_count": monitoring.get("reference_not_reclaimed_3d_count"),
+                    "historical_first_day_status": first_day.get("status"),
+                    "first_day_loss_exit_gate": exit_experiment.get("gate"),
+                    "first_day_loss_exit_action": exit_experiment.get("recommended_action"),
+                    "first_day_exit_average_return": exit_experiment.get("first_day_exit_average_return"),
+                    "first_day_exit_delta_vs_managed_loss": exit_experiment.get("average_return_delta_vs_managed_loss"),
+                    "first_day_reclaim_gate": reclaim_experiment.get("gate"),
+                    "first_day_reclaim_action": reclaim_experiment.get("recommended_action"),
+                    "first_day_reclaim_rate": reclaim_experiment.get("reclaim_rate"),
+                    "first_day_reclaim_managed_average_return": reclaim_experiment.get("reclaim_managed_average_return"),
+                    "rework_experiment_plan": sleeve.get("rework_experiment_plan") or {},
+                    "historical_replay_status": historical.get("status"),
+                    "iteration_quality_status": iteration.get("quality_status"),
+                    "total": sleeve.get("total"),
+                    "mature": sleeve.get("mature"),
+                    "pending": sleeve.get("pending"),
+                    "actionable": sleeve.get("actionable"),
+                    "managed_sample_count": sleeve.get("managed_sample_count"),
+                    "managed_win_rate": sleeve.get("managed_win_rate"),
+                    "managed_average_return": sleeve.get("managed_average_return"),
+                    "mature_sample_gap_minimum": sleeve.get("mature_sample_gap_minimum"),
+                    "mature_sample_gap_target": sleeve.get("mature_sample_gap_target"),
+                    "forward_validation_eligible": False,
+                }
+            )
+        return sorted(
+            queue,
+            key=lambda row: (
+                -int(row.get("priority_score") or 0),
+                row.get("next_review_date") or "9999-12-31",
+                row.get("research_sleeve") or "",
+            ),
+        )
+
+    @staticmethod
+    def _research_combo_rework_experiment_plan(sleeve: dict[str, Any]) -> dict[str, Any]:
+        research_sleeve = str(sleeve.get("research_sleeve") or "")
+        historical = sleeve.get("historical_replay_context") or {}
+        monitoring = sleeve.get("monitoring_summary") or {}
+        first_day = monitoring.get("historical_first_day_context") or historical.get("first_day_context") or {}
+        exit_experiment = first_day.get("first_day_loss_exit_experiment") or {}
+        reclaim_experiment = first_day.get("first_day_reclaim_wait_experiment") or {}
+        tasks: list[dict[str, Any]] = []
+        if historical.get("status") == "HISTORICAL_REPLAY_REWORK_WARNING":
+            tasks.append(
+                {
+                    "code": "COMPARE_LIVE_OUTCOME_WITH_HISTORICAL_WARNING",
+                    "label": "对照真实 mature 与历史弱点",
+                    "trigger": "AFTER_DAILY_PLAN_TRIAL_MATURE",
+                    "metric_focus": ["managed_win_rate", "managed_average_return", "exit_reasons"],
+                    "historical_managed_sample_count": historical.get("managed_sample_count"),
+                    "historical_managed_win_rate": historical.get("managed_win_rate"),
+                    "historical_managed_average_return": historical.get("managed_average_return"),
+                    "recommended_action": "RUN_MATURE_AND_COMPARE_OUTCOME",
+                    "forward_validation_eligible": False,
+                }
+            )
+        if first_day.get("status") == "FIRST_DAY_LOSS_HISTORICAL_WEAKNESS":
+            tasks.append(
+                {
+                    "code": "TEST_FIRST_DAY_LOSS_EXIT_RULE",
+                    "label": "测试首日亏损早退",
+                    "trigger": "AFTER_DAILY_PLAN_TRIAL_MATURE",
+                    "gate": exit_experiment.get("gate"),
+                    "historical_recommended_action": exit_experiment.get("recommended_action"),
+                    "sample_count": exit_experiment.get("sample_count"),
+                    "first_day_exit_average_return": exit_experiment.get("first_day_exit_average_return"),
+                    "average_return_delta_vs_managed_loss": exit_experiment.get("average_return_delta_vs_managed_loss"),
+                    "recommended_action": "WAIT_FOR_LIVE_MATURITY_BEFORE_EXIT_RULE",
+                    "forward_validation_eligible": False,
+                }
+            )
+            tasks.append(
+                {
+                    "code": "TEST_REFERENCE_RECLAIM_WAIT_RULE",
+                    "label": "测试参考价收回等待",
+                    "trigger": "AFTER_DAILY_PLAN_TRIAL_MATURE",
+                    "gate": reclaim_experiment.get("gate"),
+                    "historical_recommended_action": reclaim_experiment.get("recommended_action"),
+                    "sample_count": reclaim_experiment.get("sample_count"),
+                    "reclaim_rate": reclaim_experiment.get("reclaim_rate"),
+                    "reclaim_managed_average_return": reclaim_experiment.get("reclaim_managed_average_return"),
+                    "failed_reclaim_managed_average_return": reclaim_experiment.get("failed_reclaim_managed_average_return"),
+                    "recommended_action": "KEEP_OBSERVING_FIRST_DAY_PATH",
+                    "forward_validation_eligible": False,
+                }
+            )
+        if research_sleeve == "SECTOR_ROUTE" and historical.get("status") == "HISTORICAL_REPLAY_REWORK_WARNING":
+            tasks.append(
+                {
+                    "code": "COMPARE_DEFENSIVE_REPLACEMENT_ALLOCATION",
+                    "label": "对照防守替代配额",
+                    "trigger": "AFTER_DAILY_PLAN_TRIAL_MATURE",
+                    "recommended_action": "TEST_ALLOCATION_WITH_REPLACEMENT_SLEEVE",
+                    "target_endpoint": "/api/strategy-research/combo-allocation-evidence",
+                    "target_method": "GET",
+                    "forward_validation_eligible": False,
+                }
+            )
+        if not tasks:
+            return {
+                "status": "NO_REWORK_EXPERIMENT_REQUIRED",
+                "primary_action": "WAIT_FOR_TRIAL_MATURITY",
+                "tasks": [],
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+            }
+        priority = "HIGH" if any(task["code"] == "TEST_FIRST_DAY_LOSS_EXIT_RULE" for task in tasks) else "MEDIUM"
+        return {
+            "status": "REWORK_EXPERIMENT_READY_AFTER_MATURE",
+            "primary_action": "PREPARE_REWORK_WHILE_WAITING_FOR_LIVE_TRIAL",
+            "research_sleeve": research_sleeve,
+            "priority": priority,
+            "tasks": tasks,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "note": "复核实验只定义 mature 后的研究动作，不在 pending 阶段改变今日推荐或正式 forward 状态。",
+        }
+
+    @staticmethod
+    def _research_combo_iteration_backlog(
+        iteration_queue: list[dict[str, Any]],
+        review_schedule: dict[str, Any],
+        *,
+        target_slots: int,
+        stock_slots: int,
+        cash_reserve_slots: int,
+    ) -> list[dict[str, Any]]:
+        backlog: list[dict[str, Any]] = []
+        for index, item in enumerate(iteration_queue, start=1):
+            sleeve = str(item.get("research_sleeve") or "UNKNOWN")
+            action = str(item.get("recommended_action") or "WAIT_FOR_TRIAL_MATURITY")
+            reason_codes = list(item.get("reason_codes") or [])
+            execution_gate = {
+                "status": "WAITING_FOR_MATURITY",
+                "can_execute_now": False,
+                "target_endpoint": None,
+                "blocked_reason": "TRIAL_NOT_MATURE_YET",
+                "next_review_date": item.get("next_review_date"),
+            }
+            task: dict[str, Any] = {
+                "task_id": f"{sleeve}:{action}",
+                "rank": index,
+                "research_sleeve": sleeve,
+                "trigger_action": action,
+                "priority": item.get("research_priority") or "LOW",
+                "priority_score": item.get("priority_score") or 0,
+                "next_review_date": item.get("next_review_date"),
+                "hypothesis": "等待真实 research trial 成熟后，用 outcome 校验该 sleeve 是否继续保留当前组合角色。",
+                "sample_scope": "当前 Daily Plan research trial + 最近 historical Daily Plan research replay 上下文。",
+                "target_metric": "managed win rate >= 55% 且 managed average return >= 3%，并改善组合互补性或降低现金槽。",
+                "failure_condition": "真实成熟样本继续低胜率、低均收或未改善组合槽位质量。",
+                "next_step": action,
+                "reason_codes": reason_codes,
+                "reference_reclaim_status": item.get("reference_reclaim_status"),
+                "evidence_snapshot": {
+                    "average_floating_return_pct": item.get("average_floating_return_pct"),
+                    "worst_floating_return_pct": item.get("worst_floating_return_pct"),
+                    "early_warning": item.get("early_warning"),
+                    "historical_first_day_status": item.get("historical_first_day_status"),
+                    "historical_replay_status": item.get("historical_replay_status"),
+                    "first_day_reclaim_gate": item.get("first_day_reclaim_gate"),
+                    "first_day_reclaim_rate": item.get("first_day_reclaim_rate"),
+                    "reference_reclaim_status": item.get("reference_reclaim_status"),
+                    "reference_reclaimed_count": item.get("reference_reclaimed_count"),
+                    "reference_reclaim_pending_count": item.get("reference_reclaim_pending_count"),
+                    "reference_not_reclaimed_3d_count": item.get("reference_not_reclaimed_3d_count"),
+                    "total": item.get("total"),
+                    "mature": item.get("mature"),
+                    "pending": item.get("pending"),
+                    "actionable": item.get("actionable"),
+                    "managed_sample_count": item.get("managed_sample_count"),
+                    "managed_win_rate": item.get("managed_win_rate"),
+                    "managed_average_return": item.get("managed_average_return"),
+                    "mature_sample_gap_minimum": item.get("mature_sample_gap_minimum"),
+                    "mature_sample_gap_target": item.get("mature_sample_gap_target"),
+                },
+                "execution_gate": execution_gate,
+                "forward_validation_eligible": False,
+            }
+            if action == "RUN_REVIEW_MATURE_FOR_DUE_RESEARCH_TRIALS":
+                task["execution_gate"] = {
+                    "status": "READY",
+                    "can_execute_now": True,
+                    "target_endpoint": "/api/reviews/mature",
+                    "target_method": "POST",
+                    "blocked_reason": None,
+                    "next_review_date": item.get("next_review_date"),
+                }
+                task.update(
+                    {
+                        "hypothesis": "到期 research trial 的真实 outcome 可以验证当前组合腿是否应保留、降配或进入路径实验。",
+                        "sample_scope": "review_schedule.due_symbols 中到期的 Daily Plan research trial。",
+                        "target_metric": "生成 mature outcome，并按 sleeve 回流 managed return、exit reason、收回参考价路径。",
+                        "failure_condition": "复盘无法生成 outcome，或 outcome 来源不能证明是真实 Daily Plan research trial。",
+                        "next_step": "RUN_REVIEW_MATURE_FOR_DUE_RESEARCH_TRIALS",
+                    }
+                )
+            elif action == "REFRESH_SYMBOL_DAILY_BARS_FOR_TRIAL_MONITORING":
+                task["execution_gate"] = {
+                    "status": "READY",
+                    "can_execute_now": True,
+                    "target_endpoint": "/api/daily-plan/trial-monitoring/backfill-bars",
+                    "target_method": "POST",
+                    "blocked_reason": None,
+                    "next_review_date": item.get("next_review_date"),
+                }
+                task.update(
+                    {
+                        "hypothesis": "补齐标的后续日线后，pending monitoring 可以恢复对浮动盈亏和收回参考价路径的判断。",
+                        "sample_scope": "当前 pending research trial 标的。",
+                        "target_metric": "observed_ratio 恢复到 1.0，reference_reclaim_status 不再因数据缺口缺失。",
+                        "failure_condition": "补数后仍存在 SYMBOL_DAILY_BAR_MISSING 或 DATA_GAP。",
+                        "next_step": "BACKFILL_TRIAL_MONITORING_BARS",
+                    }
+                )
+            elif action == "REVIEW_ENTRY_WAIT_OR_EXIT_FOR_EARLY_LOSS":
+                task.update(
+                    {
+                        "hypothesis": "优先 sleeve 的首日弱势更可能来自入场触发/买入带问题，而不是单纯持有窗口问题。",
+                        "sample_scope": "当前未成熟 Daily Plan research trial + historical first-day loss/reclaim replay。",
+                        "target_metric": "成熟后验证收回参考价、买入带或等待触发能否把该 sleeve managed win rate 提升到 55% 且均收 >= 3%。",
+                        "failure_condition": "成熟 outcome 与收回路径无关，或等待触发实验样本薄且收益不改善。",
+                        "next_step": "WAIT_FOR_LIVE_MATURITY_THEN_TEST_ENTRY_WAIT",
+                    }
+                )
+            elif action in {"WAIT_FOR_TRIAL_MATURITY", "KEEP_OBSERVING_FIRST_DAY_PATH"}:
+                task.update(
+                    {
+                        "hypothesis": "当前 sleeve 尚无足够成熟证据，继续观察比提前修改规则更可靠。",
+                        "target_metric": "累积真实 mature sample，并保持 pending monitoring 数据完整。",
+                        "failure_condition": "等待期间出现风险旗标、数据缺口或组合现金槽长期无法填补。",
+                        "next_step": "WAIT_FOR_TRIAL_MATURITY",
+                    }
+                )
+            backlog.append(task)
+        if cash_reserve_slots > 0 or not backlog:
+            backlog.append(
+                {
+                    "task_id": "COMBO_CAPACITY:FILL_OR_KEEP_CASH_RESERVE",
+                    "rank": len(backlog) + 1,
+                    "research_sleeve": "CASH_RESERVE",
+                    "trigger_action": "EXPAND_DAILY_PLAN_TRIAL_SAMPLES",
+                    "priority": "MEDIUM" if cash_reserve_slots > 0 else "LOW",
+                    "priority_score": 30 if cash_reserve_slots > 0 else 5,
+                    "next_review_date": review_schedule.get("next_review_date"),
+                    "hypothesis": "组合空槽应由合格 sleeve 或显式现金观望承担，不能用低质量候选硬填满。",
+                    "sample_scope": f"当前 {stock_slots}/{target_slots} 股票槽，现金/观望槽 {cash_reserve_slots}。",
+                    "target_metric": "新增或扩展 sleeve 后，组合 active trade 与 slot 级 managed return 同时改善。",
+                    "failure_condition": "新增候选不能提高胜率、均收或互补性时继续保留现金观望位。",
+                    "next_step": "RUN_DAILY_PLAN_TO_CREATE_OR_EXPAND_TRIAL",
+                    "reason_codes": ["CASH_RESERVE_SLOTS_OPEN"] if cash_reserve_slots > 0 else ["NO_STOCK_TRIALS"],
+                    "evidence_snapshot": {
+                        "target_slots": target_slots,
+                        "stock_slots": stock_slots,
+                        "cash_reserve_slots": cash_reserve_slots,
+                    },
+                    "execution_gate": {
+                        "status": "READY",
+                        "can_execute_now": True,
+                        "target_endpoint": "/api/daily-plan/run",
+                        "target_method": "POST",
+                        "blocked_reason": None,
+                        "next_review_date": review_schedule.get("next_review_date"),
+                    },
+                    "forward_validation_eligible": False,
+                }
+            )
+        return sorted(
+            backlog,
+            key=lambda row: (
+                int(row.get("rank") or 999),
+                row.get("research_sleeve") or "",
+            ),
+        )
+
+    @staticmethod
+    def _research_combo_forward_progress(
+        sleeves: list[dict[str, Any]],
+        *,
+        total: int,
+        mature: int,
+        pending: int,
+        target_slots: int,
+    ) -> dict[str, Any]:
+        stock_sleeves = [row for row in sleeves if row.get("research_sleeve") != "CASH_RESERVE"]
+        minimum_required = sum(
+            ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES
+            for row in stock_sleeves
+        )
+        target_required = sum(
+            ResearchWorkspaceService.RESEARCH_TRIAL_TARGET_MATURE_SLEEVE_SAMPLES
+            for row in stock_sleeves
+        )
+        min_gap = sum(int(row.get("mature_sample_gap_minimum") or 0) for row in stock_sleeves)
+        target_gap = sum(int(row.get("mature_sample_gap_target") or 0) for row in stock_sleeves)
+        sleeve_progress = [
+            {
+                "research_sleeve": row.get("research_sleeve"),
+                "total": row.get("total") or 0,
+                "mature": row.get("mature") or 0,
+                "pending": row.get("pending") or 0,
+                "mature_sample_gap_minimum": row.get("mature_sample_gap_minimum") or 0,
+                "mature_sample_gap_target": row.get("mature_sample_gap_target") or 0,
+                "managed_sample_count": row.get("managed_sample_count") or 0,
+                "managed_win_rate": row.get("managed_win_rate"),
+                "managed_average_return": row.get("managed_average_return"),
+                "forward_validation_eligible": False,
+            }
+            for row in stock_sleeves
+        ]
+        min_progress_ratio = (
+            (minimum_required - min_gap) / minimum_required
+            if minimum_required
+            else 0.0
+        )
+        target_progress_ratio = (
+            (target_required - target_gap) / target_required
+            if target_required
+            else 0.0
+        )
+        if not stock_sleeves:
+            status = "NO_ACTIVE_STOCK_TRIAL"
+            next_action = "CREATE_DAILY_PLAN_TRIAL_SAMPLES"
+        elif min_gap > 0:
+            status = "FORWARD_SAMPLE_INSUFFICIENT"
+            next_action = "ACCUMULATE_AND_MATURE_RESEARCH_TRIALS"
+        elif target_gap > 0:
+            status = "MINIMUM_FORWARD_SAMPLE_READY"
+            next_action = "CONTINUE_TO_TARGET_FORWARD_SAMPLE"
+        else:
+            status = "TARGET_FORWARD_SAMPLE_READY"
+            next_action = "REVIEW_SHADOW_OR_PRODUCTION_PROMOTION"
+        return {
+            "status": status,
+            "next_action": next_action,
+            "total": total,
+            "mature": mature,
+            "pending": pending,
+            "target_slots": target_slots,
+            "stock_sleeve_count": len(stock_sleeves),
+            "minimum_required_mature_samples": minimum_required,
+            "target_required_mature_samples": target_required,
+            "mature_sample_gap_minimum": min_gap,
+            "mature_sample_gap_target": target_gap,
+            "minimum_progress_ratio": round(max(0.0, min(1.0, min_progress_ratio)), 4),
+            "target_progress_ratio": round(max(0.0, min(1.0, target_progress_ratio)), 4),
+            "sleeves": sleeve_progress,
+            "forward_validation_eligible": False,
+            "note": "只统计真实 Daily Plan research trial 的 mature 状态；pending 和 historical replay 不计入正式 forward。",
+        }
+
+    @staticmethod
+    def _research_combo_sample_acquisition_plan(
+        forward_progress: dict[str, Any],
+        iteration_queue: list[dict[str, Any]],
+        review_schedule: dict[str, Any],
+        *,
+        target_slots: int,
+        stock_slots: int,
+        cash_reserve_slots: int,
+    ) -> dict[str, Any]:
+        sleeves = list(forward_progress.get("sleeves") or [])
+        queue_by_sleeve = {
+            str(item.get("research_sleeve")): item
+            for item in iteration_queue
+            if item.get("research_sleeve")
+        }
+        leader = iteration_queue[0] if iteration_queue else {}
+        mature = int(forward_progress.get("mature") or 0)
+        pending = int(forward_progress.get("pending") or 0)
+        min_gap = int(forward_progress.get("mature_sample_gap_minimum") or 0)
+        target_gap = int(forward_progress.get("mature_sample_gap_target") or 0)
+
+        status = "SAMPLE_ACCUMULATION_RUNNING"
+        primary_action = "WAIT_FOR_PENDING_TRIAL_MATURITY"
+        can_run_now = False
+        target_endpoint = None
+        target_method = None
+        blocked_reason = "TRIAL_NOT_MATURE_YET"
+        next_review_date = review_schedule.get("next_review_date") or leader.get("next_review_date")
+        message = "已有 research trial 正在运行，继续等待真实成熟样本进入复盘。"
+
+        if not sleeves:
+            status = "NEED_DAILY_PLAN_TRIALS"
+            primary_action = "RUN_DAILY_PLAN_TO_CREATE_TRIALS"
+            can_run_now = True
+            target_endpoint = "/api/daily-plan/run"
+            target_method = "POST"
+            blocked_reason = None
+            message = "暂无股票 research trial，先运行今日计划生成组合样本。"
+        elif review_schedule.get("status") == "REVIEW_DUE":
+            status = "REVIEW_DUE_CAN_MATURE"
+            primary_action = "RUN_REVIEW_MATURE_FOR_DUE_RESEARCH_TRIALS"
+            can_run_now = True
+            target_endpoint = "/api/reviews/mature"
+            target_method = "POST"
+            blocked_reason = None
+            message = "已有到期 trial，可运行复盘把 pending 转成真实 mature outcome。"
+        elif leader.get("recommended_action") == "REFRESH_SYMBOL_DAILY_BARS_FOR_TRIAL_MONITORING":
+            status = "DATA_REFRESH_REQUIRED"
+            primary_action = "BACKFILL_TRIAL_MONITORING_BARS"
+            can_run_now = True
+            target_endpoint = "/api/daily-plan/trial-monitoring/backfill-bars"
+            target_method = "POST"
+            blocked_reason = None
+            message = "样本监控缺日线，先补齐 trial 标的后续行情。"
+        elif cash_reserve_slots > 0:
+            status = "NEED_MORE_TRIAL_SLOTS"
+            primary_action = "RUN_DAILY_PLAN_TO_EXPAND_TRIALS"
+            can_run_now = True
+            target_endpoint = "/api/daily-plan/run"
+            target_method = "POST"
+            blocked_reason = None
+            message = "组合仍有现金/观望槽，可显式运行今日计划尝试扩展合格 research trial。"
+        elif min_gap > 0 and pending <= 0:
+            status = "NEED_MORE_TRIAL_SAMPLES"
+            primary_action = "RUN_DAILY_PLAN_TO_CREATE_MORE_TRIALS"
+            can_run_now = True
+            target_endpoint = "/api/daily-plan/run"
+            target_method = "POST"
+            blocked_reason = None
+            message = "最小成熟样本仍不足，且当前没有 pending trial，需要生成更多真实样本。"
+        elif min_gap <= 0 and target_gap > 0:
+            status = "MINIMUM_SAMPLE_READY_TARGET_ACCUMULATION"
+            primary_action = "CONTINUE_TO_TARGET_FORWARD_SAMPLE"
+            blocked_reason = "TARGET_SAMPLE_NOT_READY"
+            message = "组合已达到最小复核样本，但距离目标样本仍需继续积累。"
+        elif min_gap <= 0 and target_gap <= 0:
+            status = "TARGET_SAMPLE_READY"
+            primary_action = "REVIEW_SHADOW_OR_PRODUCTION_PROMOTION"
+            blocked_reason = "MANUAL_RESEARCH_REVIEW_REQUIRED"
+            message = "组合目标成熟样本已达标，下一步进入人工审核和发布边界检查。"
+
+        sleeve_targets = []
+        for sleeve in sleeves:
+            name = str(sleeve.get("research_sleeve") or "UNKNOWN")
+            queue = queue_by_sleeve.get(name) or {}
+            sleeve_min_gap = int(sleeve.get("mature_sample_gap_minimum") or 0)
+            sleeve_target_gap = int(sleeve.get("mature_sample_gap_target") or 0)
+            sleeve_pending = int(sleeve.get("pending") or 0)
+            if sleeve_min_gap <= 0 and sleeve_target_gap <= 0:
+                acquisition_action = "SAMPLE_TARGET_MET"
+            elif sleeve_pending > 0:
+                acquisition_action = "WAIT_FOR_PENDING_TRIAL_MATURITY"
+            else:
+                acquisition_action = "GENERATE_MORE_DAILY_PLAN_TRIALS"
+            sleeve_targets.append(
+                {
+                    "research_sleeve": name,
+                    "priority": queue.get("research_priority") or ("HIGH" if sleeve_min_gap > 0 else "LOW"),
+                    "priority_score": queue.get("priority_score") or 0,
+                    "current_mature": sleeve.get("mature") or 0,
+                    "current_pending": sleeve_pending,
+                    "minimum_gap": sleeve_min_gap,
+                    "target_gap": sleeve_target_gap,
+                    "next_review_date": queue.get("next_review_date"),
+                    "acquisition_action": acquisition_action,
+                    "forward_validation_eligible": False,
+                }
+            )
+        sleeve_targets = sorted(
+            sleeve_targets,
+            key=lambda row: (
+                -int(row.get("minimum_gap") or 0),
+                -int(row.get("target_gap") or 0),
+                -int(row.get("priority_score") or 0),
+                row.get("research_sleeve") or "",
+            ),
+        )
+
+        return {
+            "status": status,
+            "primary_action": primary_action,
+            "can_run_now": can_run_now,
+            "target_endpoint": target_endpoint,
+            "target_method": target_method,
+            "blocked_reason": blocked_reason,
+            "priority_sleeve": (sleeve_targets[0]["research_sleeve"] if sleeve_targets else None),
+            "next_review_date": next_review_date,
+            "target_slots": target_slots,
+            "stock_slots": stock_slots,
+            "cash_reserve_slots": cash_reserve_slots,
+            "mature_samples": mature,
+            "pending_samples": pending,
+            "minimum_required_mature_samples": forward_progress.get("minimum_required_mature_samples") or 0,
+            "target_required_mature_samples": forward_progress.get("target_required_mature_samples") or 0,
+            "mature_sample_gap_minimum": min_gap,
+            "mature_sample_gap_target": target_gap,
+            "sleeve_targets": sleeve_targets,
+            "message": message,
+            "forward_validation_eligible": False,
+            "note": "样本获取计划只调度 Daily Plan research trial、日线补齐和 mature 复盘，不生成正式 forward 结论、不触发交易。",
+        }
+
+    @staticmethod
+    def _research_combo_mature_preview(
+        review_schedule: dict[str, Any],
+        forward_progress: dict[str, Any],
+        *,
+        today: date,
+    ) -> dict[str, Any]:
+        due_symbols = list(review_schedule.get("due_symbols") or [])
+        next_symbols = list(review_schedule.get("next_symbols") or [])
+        preview_symbols = due_symbols if due_symbols else next_symbols
+        preview_count = len(preview_symbols)
+        current_mature = int(forward_progress.get("mature") or 0)
+        current_pending = int(forward_progress.get("pending") or 0)
+        current_min_gap = int(forward_progress.get("mature_sample_gap_minimum") or 0)
+        current_target_gap = int(forward_progress.get("mature_sample_gap_target") or 0)
+        projected_mature = current_mature + preview_count
+        projected_pending = max(0, current_pending - preview_count)
+        projected_min_gap = max(0, current_min_gap - preview_count)
+        projected_target_gap = max(0, current_target_gap - preview_count)
+        minimum_required = int(forward_progress.get("minimum_required_mature_samples") or 0)
+        target_required = int(forward_progress.get("target_required_mature_samples") or 0)
+        review_date = None
+        if preview_symbols:
+            review_date = str(
+                preview_symbols[0].get("review_available_date")
+                or preview_symbols[0].get("expected_maturity_date")
+                or review_schedule.get("next_review_date")
+            )
+        preview_symbol_codes = [str(row.get("symbol")) for row in preview_symbols if row.get("symbol")]
+        preview_thesis_ids = [str(row.get("thesis_id")) for row in preview_symbols if row.get("thesis_id")]
+        expected_sleeves = sorted({str(row.get("research_sleeve")) for row in preview_symbols if row.get("research_sleeve")})
+
+        mature_request = {
+            "method": "POST",
+            "endpoint": "/api/reviews/mature",
+            "params": {
+                "through_date": review_date,
+                "backfill_missing": False,
+            },
+            "body": None,
+            "expected_symbols": preview_symbol_codes,
+            "expected_thesis_ids": preview_thesis_ids,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+        } if review_date else None
+        backfill_request = {
+            "method": "POST",
+            "endpoint": "/api/daily-plan/trial-monitoring/backfill-bars",
+            "params": {},
+            "body": None,
+            "expected_symbols": preview_symbol_codes,
+            "expected_coverage_date": review_date,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+        } if preview_symbols else None
+        daily_plan_request = {
+            "method": "POST",
+            "endpoint": "/api/daily-plan/run",
+            "params": {},
+            "body": {"trade_date": today.isoformat(), "refresh_history": True},
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+        }
+        mature_post_run_checks = [
+            {
+                "code": "MATURE_OUTCOME_CREATED",
+                "label": "复查真实 MATURE outcome",
+                "expected_mature_delta": preview_count,
+                "expected_symbols": preview_symbol_codes,
+                "expected_thesis_ids": preview_thesis_ids,
+            },
+            {
+                "code": "FORWARD_PROGRESS_UPDATED",
+                "label": "复查组合成熟样本进度",
+                "expected_mature_after_success": projected_mature,
+                "expected_pending_after_success": projected_pending,
+                "expected_minimum_gap_after_success": projected_min_gap,
+                "expected_target_gap_after_success": projected_target_gap,
+            },
+            {
+                "code": "KEEP_RESEARCH_TRIAL_BOUNDARY",
+                "label": "确认仍是研究试样边界",
+                "expected_source": "DAILY_PLAN_RESEARCH_TRIAL",
+                "forward_validation_eligible": False,
+                "safe_to_trade": False,
+            },
+            {
+                "code": "COMPARE_OUTCOME_WITH_ITERATION_QUEUE",
+                "label": "对照 sleeve 迭代队列",
+                "expected_sleeves": expected_sleeves,
+            },
+        ]
+        backfill_post_run_checks = [
+            {
+                "code": "REVIEW_DAILY_BARS_READY",
+                "label": "复查复盘日线覆盖",
+                "expected_symbols": preview_symbol_codes,
+                "expected_coverage_date": review_date,
+            },
+            {
+                "code": "RECHECK_MATURE_EXECUTION_PLAN",
+                "label": "重新读取 mature_preview",
+                "expected_next_status": "READY_TO_RUN_MATURE",
+                "next_request": mature_request,
+            },
+            {
+                "code": "KEEP_RESEARCH_TRIAL_BOUNDARY",
+                "label": "确认补数不提前成熟 outcome",
+                "forward_validation_eligible": False,
+                "safe_to_trade": False,
+            },
+        ]
+        daily_plan_post_run_checks = [
+            {
+                "code": "RESEARCH_TRIALS_CREATED",
+                "label": "复查今日计划研究试样",
+                "expected_tier": "RESEARCH_TRIAL",
+            },
+            {
+                "code": "RECHECK_WORKBENCH_COMBO",
+                "label": "重新读取策略研究室工作台",
+                "expected_combo_status": "RESEARCH_COMBO_RUNNING",
+            },
+            {
+                "code": "KEEP_RESEARCH_TRIAL_BOUNDARY",
+                "label": "确认不计入正式前向",
+                "forward_validation_eligible": False,
+                "safe_to_trade": False,
+            },
+        ]
+        if due_symbols:
+            status = "MATURE_REVIEW_READY"
+            primary_action = "RUN_REVIEW_MATURE_FOR_DUE_RESEARCH_TRIALS"
+            can_run_now = True
+            blocked_reason = None
+            target_endpoint = "/api/reviews/mature"
+            target_method = "POST"
+            message = "已有到期 research trial，运行复盘后可把该批 pending 转成真实 mature outcome。"
+        elif preview_symbols:
+            status = "MATURE_REVIEW_UPCOMING"
+            primary_action = "WAIT_UNTIL_NEXT_REVIEW_DATE"
+            can_run_now = False
+            blocked_reason = "TRIAL_NOT_MATURE_YET"
+            target_endpoint = None
+            target_method = None
+            message = "下一批 research trial 尚未到复盘日，先保留 pending 观察。"
+        else:
+            status = "NO_MATURE_REVIEW_CANDIDATE"
+            primary_action = "CREATE_DAILY_PLAN_TRIAL_SAMPLES"
+            can_run_now = True
+            blocked_reason = None
+            target_endpoint = "/api/daily-plan/run"
+            target_method = "POST"
+            message = "当前没有可复盘或即将复盘的 research trial，先生成新的 Daily Plan 试样。"
+        sleeve_counts: dict[str, int] = {}
+        for row in preview_symbols:
+            sleeve = str(row.get("research_sleeve") or "UNKNOWN")
+            sleeve_counts[sleeve] = sleeve_counts.get(sleeve, 0) + 1
+        readiness_items: list[dict[str, Any]] = []
+        ready_count = 0
+        waiting_count = 0
+        missing_count = 0
+        for row in preview_symbols:
+            review_date = date.fromisoformat(str(row.get("review_available_date") or row.get("expected_maturity_date")))
+            latest_text = row.get("latest_symbol_date")
+            latest_date = date.fromisoformat(str(latest_text)) if latest_text else None
+            observation_count = int(row.get("observation_count") or 0)
+            if today < review_date:
+                readiness_status = "WAITING_FOR_REVIEW_DATE"
+                waiting_count += 1
+            elif latest_date and latest_date >= review_date:
+                readiness_status = "REVIEW_DATA_READY"
+                ready_count += 1
+            else:
+                readiness_status = "REVIEW_DAILY_BARS_MISSING"
+                missing_count += 1
+            readiness_items.append(
+                {
+                    "symbol": row.get("symbol"),
+                    "name": row.get("name"),
+                    "research_sleeve": row.get("research_sleeve"),
+                    "review_available_date": row.get("review_available_date"),
+                    "latest_symbol_date": latest_text,
+                    "observation_count": observation_count,
+                    "readiness_status": readiness_status,
+                    "missing_until_date": row.get("review_available_date") if readiness_status == "REVIEW_DAILY_BARS_MISSING" else None,
+                    "forward_validation_eligible": False,
+                }
+            )
+        if not preview_symbols:
+            data_status = "NO_REVIEW_DATA_REQUIRED"
+        elif ready_count == preview_count:
+            data_status = "REVIEW_DATA_READY"
+        elif missing_count > 0:
+            data_status = "REVIEW_DAILY_BARS_MISSING"
+        else:
+            data_status = "WAITING_FOR_REVIEW_DATE"
+        if status == "MATURE_REVIEW_READY" and data_status == "REVIEW_DATA_READY":
+            execution_plan = {
+                "status": "READY_TO_RUN_MATURE",
+                "primary_action": "RUN_REVIEW_MATURE_FOR_DUE_RESEARCH_TRIALS",
+                "can_execute_now": True,
+                "target_endpoint": "/api/reviews/mature",
+                "target_method": "POST",
+                "blocked_reason": None,
+                "next_step": "RUN_MATURE_AND_COMPARE_OUTCOME",
+                "request": mature_request,
+                "planned_request": mature_request,
+                "post_run_checks": mature_post_run_checks,
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+            }
+        elif status == "MATURE_REVIEW_READY" and data_status == "REVIEW_DAILY_BARS_MISSING":
+            execution_plan = {
+                "status": "READY_TO_BACKFILL_REVIEW_BARS",
+                "primary_action": "BACKFILL_TRIAL_MONITORING_BARS",
+                "can_execute_now": True,
+                "target_endpoint": "/api/daily-plan/trial-monitoring/backfill-bars",
+                "target_method": "POST",
+                "blocked_reason": None,
+                "next_step": "BACKFILL_REVIEW_BARS_THEN_RUN_MATURE",
+                "request": backfill_request,
+                "planned_request": mature_request,
+                "post_run_checks": backfill_post_run_checks,
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+            }
+        elif status == "NO_MATURE_REVIEW_CANDIDATE":
+            execution_plan = {
+                "status": "READY_TO_CREATE_MORE_TRIALS",
+                "primary_action": "RUN_DAILY_PLAN_TO_CREATE_TRIALS",
+                "can_execute_now": True,
+                "target_endpoint": "/api/daily-plan/run",
+                "target_method": "POST",
+                "blocked_reason": None,
+                "next_step": "CREATE_RESEARCH_TRIALS",
+                "request": daily_plan_request,
+                "planned_request": daily_plan_request,
+                "post_run_checks": daily_plan_post_run_checks,
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+            }
+        else:
+            execution_plan = {
+                "status": "WAITING_FOR_REVIEW_DATE",
+                "primary_action": "WAIT_UNTIL_NEXT_REVIEW_DATE",
+                "can_execute_now": False,
+                "target_endpoint": None,
+                "target_method": None,
+                "blocked_reason": "TRIAL_NOT_MATURE_YET",
+                "next_step": "WAIT_FOR_REVIEW_DATE_AND_DAILY_BARS",
+                "request": None,
+                "planned_request": mature_request,
+                "post_run_checks": [
+                    {
+                        "code": "WAIT_UNTIL_NEXT_REVIEW_DATE",
+                        "label": "等到复盘日后重新读取 mature_preview",
+                        "next_review_date": review_date or review_schedule.get("next_review_date"),
+                    },
+                    {
+                        "code": "RECHECK_REVIEW_DAILY_BARS_READY",
+                        "label": "复查复盘日线 readiness",
+                        "expected_symbols": preview_symbol_codes,
+                        "expected_coverage_date": review_date,
+                    },
+                    {
+                        "code": "KEEP_RESEARCH_TRIAL_BOUNDARY",
+                        "label": "等待期不提前计入正式前向",
+                        "forward_validation_eligible": False,
+                        "safe_to_trade": False,
+                    },
+                ],
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+            }
+        return {
+            "status": status,
+            "primary_action": primary_action,
+            "can_run_now": can_run_now,
+            "target_endpoint": target_endpoint,
+            "target_method": target_method,
+            "blocked_reason": blocked_reason,
+            "next_review_date": review_schedule.get("next_review_date"),
+            "days_to_next_review": review_schedule.get("days_to_next_review"),
+            "preview_count": preview_count,
+            "due_count": len(due_symbols),
+            "pending_count": int(review_schedule.get("pending_count") or 0),
+            "preview_symbols": preview_symbols,
+            "sleeve_counts": dict(sorted(sleeve_counts.items())),
+            "data_readiness": {
+                "status": data_status,
+                "ready_count": ready_count,
+                "waiting_count": waiting_count,
+                "missing_count": missing_count,
+                "items": readiness_items,
+                "forward_validation_eligible": False,
+            },
+            "execution_plan": execution_plan,
+            "post_mature_decision_plan": DailyPlanService._research_combo_post_mature_decision_plan(
+                preview_symbols=preview_symbols,
+                sleeve_counts=sleeve_counts,
+                projected_mature=projected_mature,
+                projected_pending=projected_pending,
+                projected_min_gap=projected_min_gap,
+                execution_plan=execution_plan,
+            ),
+            "current_mature": current_mature,
+            "projected_mature_after_review": projected_mature,
+            "current_pending": current_pending,
+            "projected_pending_after_review": projected_pending,
+            "current_mature_sample_gap_minimum": current_min_gap,
+            "projected_mature_sample_gap_minimum": projected_min_gap,
+            "current_mature_sample_gap_target": current_target_gap,
+            "projected_mature_sample_gap_target": projected_target_gap,
+            "projected_minimum_progress_ratio": round(
+                max(0.0, min(1.0, projected_mature / minimum_required)),
+                4,
+            ) if minimum_required else 0.0,
+            "projected_target_progress_ratio": round(
+                max(0.0, min(1.0, projected_mature / target_required)),
+                4,
+            ) if target_required else 0.0,
+            "as_of_date": today.isoformat(),
+            "message": message,
+            "forward_validation_eligible": False,
+            "note": "这是到期复盘预案，不写入 outcome；只有 ReviewService.mature 生成的真实 MATURE 结果才会提高正式前向成熟度。",
+        }
+
+    @staticmethod
+    def _research_combo_post_mature_decision_plan(
+        *,
+        preview_symbols: list[dict[str, Any]],
+        sleeve_counts: dict[str, int],
+        projected_mature: int,
+        projected_pending: int,
+        projected_min_gap: int,
+        execution_plan: dict[str, Any],
+    ) -> dict[str, Any]:
+        min_samples = ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES
+        target_samples = ResearchWorkspaceService.RESEARCH_TRIAL_TARGET_MATURE_SLEEVE_SAMPLES
+        min_win_rate = ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_WIN_RATE
+        min_return = ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_RETURN
+        can_compare_now = bool(execution_plan.get("can_execute_now"))
+        if not preview_symbols:
+            status = "POST_MATURE_NO_BATCH"
+            primary_action = "CREATE_RESEARCH_TRIALS"
+            message = "当前没有即将 mature 的 research trial，先继续生成真实 Daily Plan 试样。"
+        elif can_compare_now:
+            status = "POST_MATURE_COMPARE_READY"
+            primary_action = "RUN_MATURE_AND_COMPARE_OUTCOME"
+            message = "复盘执行条件已满足；运行 mature 后按 sleeve 路径胜率、路径收益和样本数决定保留或重做配额。"
+        else:
+            status = "POST_MATURE_COMPARE_PENDING"
+            primary_action = "WAIT_FOR_DAILY_PLAN_TRIAL_MATURITY"
+            message = "已有 pending research trial，但尚未到可复盘条件；先等待真实样本成熟。"
+        sleeve_rules = [
+            {
+                "research_sleeve": sleeve,
+                "incoming_samples": count,
+                "minimum_mature_samples": min_samples,
+                "target_mature_samples": target_samples,
+                "minimum_managed_win_rate": min_win_rate,
+                "minimum_managed_return": min_return,
+                "pass_action": "KEEP_OR_EXPAND_SLEEVE_IF_ALIGNED",
+                "fail_action": "REWORK_EXIT_OR_REPLACE_SLEEVE",
+            }
+            for sleeve, count in sorted(sleeve_counts.items())
+        ]
+        return {
+            "status": status,
+            "primary_action": primary_action,
+            "can_compare_now": can_compare_now,
+            "projected_mature_after_review": projected_mature,
+            "projected_pending_after_review": projected_pending,
+            "projected_mature_sample_gap_minimum": projected_min_gap,
+            "sleeve_rules": sleeve_rules,
+            "required_outcome_fields": [
+                "maturity_status",
+                "managed_return",
+                "managed_holding_days",
+                "mae_pct",
+                "mfe_pct",
+                "research_sleeve",
+            ],
+            "decision_order": [
+                "RUN_OR_WAIT_FOR_MATURE_OUTCOME",
+                "COMPARE_SLEEVE_MANAGED_WIN_RATE_AND_RETURN",
+                "KEEP_EXPAND_OR_REWORK_DAILY_PLAN_ALLOCATION",
+                "KEEP_RESEARCH_TRIAL_BOUNDARY_UNTIL_FORMAL_FORWARD_ELIGIBLE",
+            ],
+            "message": message,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+        }
+
+    @staticmethod
+    def _research_combo_portfolio_status(
+        *,
+        total: int,
+        target_slots: int,
+        stock_slots: int,
+        cash_reserve_slots: int,
+        stock_sleeve_count: int,
+        review_schedule: dict[str, Any],
+        monitoring_summary: dict[str, Any],
+        iteration_queue: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        leader = iteration_queue[0] if iteration_queue else {}
+        slot_fill_ratio = (stock_slots / target_slots) if target_slots else 0.0
+        observed_total = int(monitoring_summary.get("total_pending") or 0)
+        observed_count = int(monitoring_summary.get("observed") or 0)
+        observed_ratio = (observed_count / observed_total) if observed_total else None
+        reason_codes: list[str] = []
+        if review_schedule.get("status") == "REVIEW_DUE":
+            status = "REVIEW_DUE"
+            recommended_action = "RUN_REVIEW_MATURE_FOR_DUE_RESEARCH_TRIALS"
+            reason_codes.append("REVIEW_DUE")
+        elif monitoring_summary.get("early_warning") == "RISK_FLAG":
+            status = "RISK_REVIEW_REQUIRED"
+            recommended_action = "REVIEW_RISK_FLAGS_WHILE_WAITING"
+            reason_codes.append("RISK_FLAG")
+        elif monitoring_summary.get("early_warning") == "DATA_GAP":
+            status = "DATA_REFRESH_REQUIRED"
+            recommended_action = "REFRESH_SYMBOL_DAILY_BARS_FOR_TRIAL_MONITORING"
+            reason_codes.append("DATA_GAP")
+        elif leader.get("recommended_action") == "REVIEW_ENTRY_WAIT_OR_EXIT_FOR_EARLY_LOSS":
+            status = "ITERATION_REVIEW_REQUIRED"
+            recommended_action = "REVIEW_ENTRY_WAIT_OR_EXIT_FOR_EARLY_LOSS"
+            reason_codes.extend(leader.get("reason_codes") or [])
+        elif total <= 0:
+            status = "CASH_RESERVE_ONLY"
+            recommended_action = "CREATE_DAILY_PLAN_TRIAL_SAMPLES"
+            reason_codes.append("NO_STOCK_TRIALS")
+        elif cash_reserve_slots > 0:
+            status = "PARTIAL_RESEARCH_COMBO"
+            recommended_action = "EXPAND_DAILY_PLAN_TRIAL_SAMPLES"
+            reason_codes.append("CASH_RESERVE_SLOTS_OPEN")
+        else:
+            status = "RESEARCH_COMBO_RUNNING"
+            recommended_action = "WAIT_FOR_TRIAL_MATURITY"
+            reason_codes.append("WAIT_FOR_TRIAL_MATURITY")
+        readiness = "TRIAL_RESEARCH_ONLY"
+        if status in {"RESEARCH_COMBO_RUNNING", "PARTIAL_RESEARCH_COMBO", "ITERATION_REVIEW_REQUIRED"}:
+            readiness = "RUNNING_RESEARCH_TRIAL"
+        if status in {"REVIEW_DUE", "RISK_REVIEW_REQUIRED", "DATA_REFRESH_REQUIRED"}:
+            readiness = "ACTION_REQUIRED"
+        if status == "CASH_RESERVE_ONLY":
+            readiness = "NO_ACTIVE_STOCK_TRIAL"
+        return {
+            "status": status,
+            "readiness": readiness,
+            "recommended_action": recommended_action,
+            "reason_codes": sorted(set(reason_codes)),
+            "target_slots": target_slots,
+            "stock_slots": stock_slots,
+            "cash_reserve_slots": cash_reserve_slots,
+            "stock_sleeve_count": stock_sleeve_count,
+            "slot_fill_ratio": round(slot_fill_ratio, 4),
+            "observed_ratio": round(observed_ratio, 4) if observed_ratio is not None else None,
+            "priority_sleeve": leader.get("research_sleeve"),
+            "priority_score": leader.get("priority_score"),
+            "next_review_date": review_schedule.get("next_review_date") or leader.get("next_review_date"),
+            "days_to_next_review": review_schedule.get("days_to_next_review") or leader.get("days_to_next_review"),
+            "monitoring_warning": monitoring_summary.get("early_warning"),
+            "average_floating_return_pct": monitoring_summary.get("average_floating_return_pct"),
+            "forward_validation_eligible": False,
+            "note": "组合状态只调度 research trial 观察和复盘，不改变推荐、不提前成熟、不计入正式 forward gate。",
+        }
+
+    @staticmethod
+    def _research_combo_monitoring_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        counts = Counter(str(row.get("status") or "UNKNOWN") for row in rows)
+        reason_counts = Counter(str(row.get("reason") or "UNKNOWN") for row in rows)
+        reclaim_counts = Counter(
+            str(row.get("reference_reclaim_status") or "REFERENCE_RECLAIM_NOT_APPLICABLE")
+            for row in rows
+        )
+        observed = [row for row in rows if row.get("floating_return_pct") is not None]
+        returns = [float(row["floating_return_pct"]) for row in observed]
+        avg_return = (
+            sum(returns) / len(returns)
+            if observed
+            else None
+        )
+        risk_count = sum(
+            counts.get(status, 0)
+            for status in ("STOP_LOSS_TOUCHED", "BOTH_BANDS_TOUCHED_NEEDS_REVIEW")
+        )
+        positive_count = sum(1 for value in returns if value > 0)
+        negative_count = sum(1 for value in returns if value < 0)
+        reclaim_applicable = [
+            row for row in rows
+            if row.get("reference_reclaim_status") not in {None, "REFERENCE_RECLAIM_NOT_APPLICABLE"}
+        ]
+        reclaimed_count = reclaim_counts.get("REFERENCE_RECLAIMED", 0)
+        reclaim_pending_count = reclaim_counts.get("REFERENCE_RECLAIM_PENDING", 0)
+        not_reclaimed_3d_count = reclaim_counts.get("REFERENCE_NOT_RECLAIMED_3D", 0)
+        if reclaim_applicable and reclaimed_count == len(reclaim_applicable):
+            reference_reclaim_status = "ALL_REFERENCE_RECLAIMED"
+        elif reclaim_applicable and not_reclaimed_3d_count == len(reclaim_applicable):
+            reference_reclaim_status = "ALL_REFERENCE_NOT_RECLAIMED_3D"
+        elif reclaim_applicable and reclaim_pending_count == len(reclaim_applicable):
+            reference_reclaim_status = "ALL_REFERENCE_RECLAIM_PENDING"
+        elif reclaim_applicable and not_reclaimed_3d_count:
+            reference_reclaim_status = "MIXED_REFERENCE_RECLAIM_WEAKNESS"
+        elif reclaim_applicable and reclaimed_count:
+            reference_reclaim_status = "MIXED_REFERENCE_RECLAIM"
+        else:
+            reference_reclaim_status = "REFERENCE_RECLAIM_NOT_APPLICABLE"
+        if risk_count:
+            recommended_action = "REVIEW_RISK_FLAGS_WHILE_WAITING"
+            early_warning = "RISK_FLAG"
+        elif reason_counts.get("SYMBOL_DATA_NOT_AFTER_SIGNAL") or reason_counts.get("SYMBOL_DAILY_BAR_MISSING"):
+            recommended_action = "REFRESH_SYMBOL_DAILY_BARS_FOR_TRIAL_MONITORING"
+            early_warning = "DATA_GAP"
+        elif reason_counts.get("MARKET_DATA_NOT_AFTER_SIGNAL"):
+            recommended_action = "WAIT_FOR_NEXT_MARKET_DAILY_BAR"
+            early_warning = "MARKET_DATA_PENDING"
+        elif observed and negative_count == len(observed):
+            recommended_action = "CONTINUE_OBSERVING_PENDING_TRIALS"
+            early_warning = "ALL_FLOATING_LOSS"
+        elif observed and negative_count and positive_count:
+            recommended_action = "CONTINUE_OBSERVING_PENDING_TRIALS"
+            early_warning = "MIXED_FLOATING_WEAKNESS"
+        elif observed and avg_return is not None and avg_return < 0:
+            recommended_action = "CONTINUE_OBSERVING_PENDING_TRIALS"
+            early_warning = "MIXED_FLOATING_WEAKNESS"
+        else:
+            recommended_action = "CONTINUE_OBSERVING_PENDING_TRIALS"
+            early_warning = "NORMAL_OBSERVATION"
+        return {
+            "total_pending": len(rows),
+            "observed": len(observed),
+            "unobserved": len(rows) - len(observed),
+            "positive_count": positive_count,
+            "negative_count": negative_count,
+            "risk_count": risk_count,
+            "status_counts": dict(sorted(counts.items())),
+            "reason_counts": dict(sorted(reason_counts.items())),
+            "reference_reclaim_status": reference_reclaim_status,
+            "reference_reclaim_counts": dict(sorted(reclaim_counts.items())),
+            "reference_reclaimed_count": reclaimed_count,
+            "reference_reclaim_pending_count": reclaim_pending_count,
+            "reference_not_reclaimed_3d_count": not_reclaimed_3d_count,
+            "average_floating_return_pct": round(avg_return, 4) if avg_return is not None else None,
+            "worst_floating_return_pct": round(min(returns), 4) if returns else None,
+            "best_floating_return_pct": round(max(returns), 4) if returns else None,
+            "early_warning": early_warning,
+            "recommended_action": recommended_action,
+            "forward_validation_eligible": False,
+        }
+
+    @staticmethod
+    def _research_combo_review_schedule(
+        maturity_queue: list[dict[str, Any]],
+        *,
+        today: date,
+    ) -> dict[str, Any]:
+        pending = [row for row in maturity_queue if row.get("maturity_status") != "MATURE"]
+        if not pending:
+            return {
+                "status": "NO_PENDING_TRIALS",
+                "next_review_date": None,
+                "days_to_next_review": None,
+                "due_count": 0,
+                "pending_count": 0,
+                "due_symbols": [],
+                "next_symbols": [],
+                "recommended_action": "NO_REVIEW_REQUIRED",
+            }
+        due = [row for row in pending if row.get("review_ready")]
+        next_date = min(
+            date.fromisoformat(str(row.get("review_available_date") or row["expected_maturity_date"]))
+            for row in pending
+        )
+        next_rows = [
+            row for row in pending
+            if (row.get("review_available_date") or row.get("expected_maturity_date")) == next_date.isoformat()
+        ]
+        return {
+            "status": "REVIEW_DUE" if due else "WAITING_FOR_MATURITY",
+            "next_review_date": next_date.isoformat(),
+            "days_to_next_review": max(0, (next_date - today).days),
+            "due_count": len(due),
+            "pending_count": len(pending),
+            "due_symbols": [
+                {
+                    "thesis_id": row.get("thesis_id"),
+                    "symbol": row.get("symbol"),
+                    "name": row.get("name"),
+                    "research_sleeve": row.get("research_sleeve"),
+                    "signal_date": row.get("signal_date"),
+                    "max_holding_days": row.get("max_holding_days"),
+                    "expected_maturity_date": row.get("expected_maturity_date"),
+                    "review_available_date": row.get("review_available_date") or row.get("expected_maturity_date"),
+                    "review_date_source": row.get("review_date_source"),
+                    "latest_symbol_date": (row.get("monitoring") or {}).get("latest_symbol_date"),
+                    "observation_count": (row.get("monitoring") or {}).get("observation_count"),
+                }
+                for row in sorted(
+                    due,
+                    key=lambda item: (
+                        item.get("review_available_date") or item["expected_maturity_date"],
+                        item["symbol"],
+                    ),
+                )
+            ],
+            "next_symbols": [
+                {
+                    "thesis_id": row.get("thesis_id"),
+                    "symbol": row.get("symbol"),
+                    "name": row.get("name"),
+                    "research_sleeve": row.get("research_sleeve"),
+                    "signal_date": row.get("signal_date"),
+                    "max_holding_days": row.get("max_holding_days"),
+                    "expected_maturity_date": row.get("expected_maturity_date"),
+                    "review_available_date": row.get("review_available_date") or row.get("expected_maturity_date"),
+                    "review_date_source": row.get("review_date_source"),
+                    "latest_symbol_date": (row.get("monitoring") or {}).get("latest_symbol_date"),
+                    "observation_count": (row.get("monitoring") or {}).get("observation_count"),
+                }
+                for row in sorted(next_rows, key=lambda item: item["symbol"])
+            ],
+            "recommended_action": (
+                "RUN_REVIEW_MATURE_FOR_DUE_RESEARCH_TRIALS"
+                if due
+                else "WAIT_UNTIL_NEXT_RESEARCH_TRIAL_MATURITY"
+            ),
+        }
+
+    @staticmethod
+    def _research_combo_cash_summary_slot(slot_index: int) -> dict[str, Any]:
+        return {
+            "slot": slot_index,
+            "research_sleeve": "CASH_RESERVE",
+            "label": "现金/观望",
+            "status": "OBSERVE",
+            "symbol": "CASH",
+            "name": "现金/观望",
+            "forward_validation_eligible": False,
+        }
+
+    @classmethod
+    def _research_combo_cash_summary_sleeve(cls, slots: int) -> dict[str, Any]:
+        return {
+            "research_sleeve": "CASH_RESERVE",
+            "total": slots,
+            "mature": 0,
+            "pending": slots,
+            "actionable": 0,
+            "missed": 0,
+            "strategy_families": ["CASH_RESERVE"],
+            "candidate_symbols": [
+                cls._research_combo_cash_summary_slot(index + 1)
+                for index in range(slots)
+            ],
+            "forward_validation_source_breakdown": {"CASH_RESERVE_OBSERVE_SLOT": slots},
+            "forward_validation_eligible": False,
+            "evidence": {
+                "strategy_status": "OBSERVE_ONLY",
+                "recommended_research_action": "KEEP_CASH_RESERVE_UNTIL_QUALIFIED_SLEEVE_AVAILABLE",
+            },
+            "managed_sample_count": 0,
+            "managed_win_rate": None,
+            "managed_average_return": 0.0,
+            "maturity_queue": [],
+            "next_maturity_date": None,
+            "days_to_next_maturity": None,
+            "mature_sample_gap_minimum": ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES,
+            "mature_sample_gap_target": ResearchWorkspaceService.RESEARCH_TRIAL_TARGET_MATURE_SLEEVE_SAMPLES,
+            "iteration_decision": {
+                "quality_status": "CASH_RESERVE_SLOT",
+                "next_action": "BUILD_OR_WAIT_FOR_QUALIFIED_REPLACEMENT_SLEEVE",
+                "research_priority": "MEDIUM",
+                "reason": "研究组合未被合格股票候选填满，保持现金/观望而不是用弱策略或已错过候选硬凑。",
+            },
+        }
+
+    @staticmethod
+    def _research_combo_slot_plan(sleeves: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        output: list[dict[str, Any]] = []
+        slot_index = 1
+        for sleeve in sorted(sleeves, key=lambda item: (-int(item["total"] or 0), item["research_sleeve"])):
+            for candidate in sleeve.get("candidate_symbols") or []:
+                output.append(
+                    {
+                        "slot": slot_index,
+                        "research_sleeve": sleeve.get("research_sleeve"),
+                        "label": sleeve.get("research_sleeve"),
+                        "status": candidate.get("status"),
+                        "symbol": candidate.get("symbol"),
+                        "name": candidate.get("name"),
+                        "strategy_key": candidate.get("strategy_key"),
+                        "max_holding_days": candidate.get("max_holding_days"),
+                        "forward_validation_eligible": bool(sleeve.get("forward_validation_eligible")),
+                    }
+                )
+                slot_index += 1
+        return output
+
+    @staticmethod
+    def _research_combo_regime_allocation(
+        sleeves: list[dict[str, Any]],
+        *,
+        target_slots: int,
+        cash_reserve_slots: int,
+        run_summary: dict[str, Any],
+        market_gate_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        scan = run_summary.get("scan") or {}
+        market_regime = run_summary.get("market_regime") or {}
+        route = str(
+            scan.get("selection_route")
+            or scan.get("route")
+            or market_regime.get("selection_route")
+            or market_regime.get("route")
+            or "UNKNOWN"
+        )
+        regime = str(market_regime.get("regime") or scan.get("market_regime") or scan.get("reason") or "UNKNOWN")
+        planned_limits = {
+            sleeve: int(limit)
+            for sleeve, limit in DailyPlanService.RESEARCH_TRIAL_SLEEVE_LIMITS.items()
+            if int(limit) > 0
+        }
+        actual_counts: dict[str, int] = {
+            str(row.get("research_sleeve")): int(row.get("total") or 0)
+            for row in sleeves
+            if row.get("research_sleeve") and row.get("research_sleeve") != "CASH_RESERVE"
+        }
+        sleeve_rows = []
+        for sleeve in sorted(set(planned_limits) | set(actual_counts)):
+            planned = planned_limits.get(sleeve, 0)
+            actual = actual_counts.get(sleeve, 0)
+            missing = max(0, planned - actual)
+            extra = max(0, actual - planned)
+            if actual > 0 and missing == 0 and extra == 0:
+                status = "FILLED"
+            elif actual > 0 and missing > 0:
+                status = "PARTIAL"
+            elif actual <= 0 and planned > 0:
+                status = "MISSING"
+            elif extra > 0:
+                status = "OVERFILLED"
+            else:
+                status = "DISABLED"
+            sleeve_rows.append(
+                {
+                    "research_sleeve": sleeve,
+                    "planned_slots": planned,
+                    "actual_slots": actual,
+                    "missing_slots": missing,
+                    "extra_slots": extra,
+                    "status": status,
+                    "forward_validation_eligible": False,
+                }
+            )
+        planned_stock_slots = min(target_slots, sum(planned_limits.values()))
+        actual_stock_slots = sum(actual_counts.values())
+        missing_stock_slots = max(0, planned_stock_slots - actual_stock_slots)
+        status = "FILLED" if actual_stock_slots >= planned_stock_slots and cash_reserve_slots <= 0 else "PARTIAL"
+        recommended_action = "WAIT_FOR_TRIAL_MATURITY" if status == "FILLED" else "BUILD_OR_WAIT_FOR_QUALIFIED_REPLACEMENT_SLEEVE"
+        reason_codes: list[str] = []
+        if market_gate_context:
+            status = "MARKET_RISK_CASH_RESERVE"
+            recommended_action = "WAIT_FOR_MARKET_RISK_TO_EASE"
+            reason_codes.append(market_gate_context["reason_code"])
+        elif cash_reserve_slots > 0:
+            reason_codes.append("CASH_RESERVE_SLOTS_OPEN")
+        else:
+            reason_codes.append("REGIME_ALLOCATION_FILLED")
+        return {
+            "status": status,
+            "recommended_action": recommended_action,
+            "regime": regime,
+            "selection_route": route,
+            "target_slots": target_slots,
+            "planned_stock_slots": planned_stock_slots,
+            "actual_stock_slots": actual_stock_slots,
+            "cash_reserve_slots": cash_reserve_slots,
+            "missing_stock_slots": missing_stock_slots,
+            "planned_sleeve_limits": planned_limits,
+            "actual_sleeve_counts": dict(sorted(actual_counts.items())),
+            "sleeves": sleeve_rows,
+            "reason_codes": sorted(set(reason_codes)),
+            "forward_validation_eligible": False,
+            "note": "regime allocation 只解释今日计划 research combo 的组合配额纪律，不解锁正式 forward、不触发交易。",
+        }
+
+    def _recent_historical_research_replay_context(
+        self,
+        *,
+        max_signal_date: date | None = None,
+        lookback_days: int = 31,
+    ) -> dict[str, dict[str, Any]]:
+        recent_rows = self.db.scalars(
+            select(TradeThesisRecord)
+            .where(
+                TradeThesisRecord.origin == "DAILY_PLAN",
+            )
+            .order_by(TradeThesisRecord.signal_date.desc())
+            .limit(800)
+        ).all()
+        replay_dates = [
+            row.signal_date
+            for row in recent_rows
+            if (row.features_json or {}).get("recommendation_tier") == "RESEARCH_TRIAL"
+            and (row.features_json or {}).get("forward_validation_source")
+            == "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY"
+            and (max_signal_date is None or row.signal_date <= max_signal_date)
+        ]
+        latest_replay_date = max(replay_dates) if replay_dates else None
+        if latest_replay_date is None:
+            return {}
+        end = latest_replay_date
+        start = end - timedelta(days=lookback_days - 1)
+        summary = self._historical_research_replay_outcome_summary(start=start, end=end)
+        first_day_context = self._historical_research_replay_first_day_context(start=start, end=end)
+        context: dict[str, dict[str, Any]] = {}
+        for sleeve in summary.get("sleeves") or []:
+            sample_count = int(sleeve.get("managed_sample_count") or 0)
+            win_rate = sleeve.get("managed_win_rate")
+            average_return = sleeve.get("managed_average_return")
+            if sample_count <= 0:
+                status = "NO_MATURE_HISTORICAL_REPLAY"
+            elif sample_count < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES:
+                status = "HISTORICAL_REPLAY_SAMPLE_THIN"
+            elif (
+                win_rate is not None
+                and average_return is not None
+                and (
+                    float(win_rate) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_WIN_RATE
+                    or float(average_return) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_RETURN
+                )
+            ):
+                status = "HISTORICAL_REPLAY_REWORK_WARNING"
+            else:
+                status = "HISTORICAL_REPLAY_HEALTHY_OR_INCONCLUSIVE"
+            context[str(sleeve.get("research_sleeve"))] = {
+                "status": status,
+                "source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+                "start": summary.get("start"),
+                "end": summary.get("end"),
+                "managed_sample_count": sample_count,
+                "managed_win_rate": win_rate,
+                "managed_average_return": average_return,
+                "managed_worst_return": sleeve.get("managed_worst_return"),
+                "managed_best_return": sleeve.get("managed_best_return"),
+                "exit_reasons": sleeve.get("exit_reasons") or {},
+                "first_day_context": first_day_context.get(str(sleeve.get("research_sleeve"))) or {
+                    "status": "NO_FIRST_DAY_CONTEXT",
+                    "sample_count": 0,
+                    "forward_validation_eligible": False,
+                },
+                "forward_validation_eligible": False,
+                "note": "历史 Daily Plan research replay 只作为今日组合迭代预警，不计入正式前向门禁。",
+            }
+        return context
+
+    def _historical_research_replay_first_day_context(
+        self,
+        *,
+        start: date,
+        end: date,
+    ) -> dict[str, dict[str, Any]]:
+        rows = self.db.execute(
+            select(TradeThesisRecord, RecommendationOutcomeRecord)
+            .join(
+                RecommendationOutcomeRecord,
+                RecommendationOutcomeRecord.thesis_id == TradeThesisRecord.thesis_id,
+            )
+            .where(
+                TradeThesisRecord.origin == "DAILY_PLAN",
+                TradeThesisRecord.signal_date >= start,
+                TradeThesisRecord.signal_date <= end,
+                RecommendationOutcomeRecord.maturity_status == "MATURE",
+            )
+        ).all()
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for thesis, outcome in rows:
+            features = thesis.features_json or {}
+            if features.get("recommendation_tier") != "RESEARCH_TRIAL":
+                continue
+            if features.get("forward_validation_source") != "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY":
+                continue
+            if not thesis.reference_price:
+                continue
+            future_bars = list(
+                self.db.scalars(
+                    select(DailyBarRecord)
+                    .where(
+                        DailyBarRecord.symbol == thesis.symbol,
+                        DailyBarRecord.trade_date > thesis.signal_date,
+                        DailyBarRecord.quality_status == "VALID",
+                    )
+                    .order_by(DailyBarRecord.trade_date)
+                    .limit(5)
+                ).all()
+            )
+            first_bar = future_bars[0] if future_bars else None
+            if first_bar is None:
+                continue
+            first_close = float(first_bar.qfq_close or first_bar.close or 0)
+            if first_close <= 0:
+                continue
+            details = outcome.details_json or {}
+            managed_return = details.get("managed_return")
+            if managed_return is None:
+                managed_return = details.get("managed_return_pct")
+            if managed_return is None:
+                continue
+            sleeve = self._research_sleeve_key(features.get("research_sleeve"), thesis.strategy_key)
+            first_day_return = (first_close / float(thesis.reference_price) - 1) * 100
+            grouped[sleeve].append(
+                {
+                    "symbol": thesis.symbol,
+                    "name": thesis.name,
+                    "signal_date": thesis.signal_date.isoformat(),
+                    "first_day_return_pct": first_day_return,
+                    "reclaim_reference_within_3d": any(
+                        float(bar.qfq_close or bar.close or 0) >= float(thesis.reference_price)
+                        for bar in future_bars[:3]
+                    ),
+                    "reclaim_day": next(
+                        (
+                            index + 1
+                            for index, bar in enumerate(future_bars[:3])
+                            if float(bar.qfq_close or bar.close or 0) >= float(thesis.reference_price)
+                        ),
+                        None,
+                    ),
+                    "managed_return": float(managed_return),
+                    "managed_exit_reason": details.get("managed_exit_reason") or details.get("exit_reason"),
+                }
+            )
+        output: dict[str, dict[str, Any]] = {}
+        for sleeve, items in grouped.items():
+            losses = [item for item in items if item["first_day_return_pct"] < 0]
+            gains = [item for item in items if item["first_day_return_pct"] >= 0]
+            output[sleeve] = self._historical_research_replay_first_day_bucket(sleeve, items, losses, gains)
+        return output
+
+    @staticmethod
+    def _historical_research_replay_first_day_bucket(
+        sleeve: str,
+        items: list[dict[str, Any]],
+        losses: list[dict[str, Any]],
+        gains: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        def metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+            returns = [float(row["managed_return"]) for row in rows]
+            first_day_returns = [float(row["first_day_return_pct"]) for row in rows]
+            return {
+                "sample_count": len(rows),
+                "managed_win_rate": (
+                    sum(value > 0 for value in returns) / len(returns) * 100
+                    if returns
+                    else None
+                ),
+                "managed_average_return": (sum(returns) / len(returns) if returns else None),
+                "first_day_average_return_pct": (
+                    sum(first_day_returns) / len(first_day_returns)
+                    if first_day_returns
+                    else None
+                ),
+            }
+
+        def exit_experiment(loss_rows: list[dict[str, Any]], gain_rows: list[dict[str, Any]]) -> dict[str, Any]:
+            managed_loss_returns = [float(row["managed_return"]) for row in loss_rows]
+            first_day_exit_returns = [float(row["first_day_return_pct"]) for row in loss_rows]
+            kept_rows = list(gain_rows)
+            kept_returns = [float(row["managed_return"]) for row in kept_rows]
+            baseline_returns = [float(row["managed_return"]) for row in loss_rows + gain_rows]
+            experiment = {
+                "sample_count": len(loss_rows),
+                "managed_loss_average_return": (
+                    sum(managed_loss_returns) / len(managed_loss_returns)
+                    if managed_loss_returns
+                    else None
+                ),
+                "first_day_exit_average_return": (
+                    sum(first_day_exit_returns) / len(first_day_exit_returns)
+                    if first_day_exit_returns
+                    else None
+                ),
+                "average_return_delta_vs_managed_loss": (
+                    (sum(first_day_exit_returns) / len(first_day_exit_returns))
+                    - (sum(managed_loss_returns) / len(managed_loss_returns))
+                    if first_day_exit_returns and managed_loss_returns
+                    else None
+                ),
+                "skip_first_day_loss_remaining_count": len(kept_rows),
+                "skip_first_day_loss_average_return": (
+                    sum(kept_returns) / len(kept_returns)
+                    if kept_returns
+                    else None
+                ),
+                "baseline_average_return": (
+                    sum(baseline_returns) / len(baseline_returns)
+                    if baseline_returns
+                    else None
+                ),
+                "recommended_action": "KEEP_OBSERVING_FIRST_DAY_PATH",
+                "gate": "SAMPLE_THIN",
+                "forward_validation_eligible": False,
+            }
+            min_samples = ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES
+            if len(loss_rows) < min_samples:
+                return experiment
+            delta = experiment["average_return_delta_vs_managed_loss"]
+            first_day_exit_average = experiment["first_day_exit_average_return"]
+            if delta is not None and first_day_exit_average is not None and delta >= 2.0 and first_day_exit_average > -3.0:
+                experiment["gate"] = "EXIT_EXPERIMENT_CANDIDATE"
+                experiment["recommended_action"] = "TEST_FIRST_DAY_LOSS_EXIT_RULE_AFTER_LIVE_MATURITY"
+            else:
+                experiment["gate"] = "DO_NOT_ADOPT_EXIT_RULE_YET"
+                experiment["recommended_action"] = "WAIT_FOR_LIVE_MATURITY_BEFORE_EXIT_RULE"
+            return experiment
+
+        def reclaim_experiment(loss_rows: list[dict[str, Any]], all_rows: list[dict[str, Any]]) -> dict[str, Any]:
+            reclaim_rows = [row for row in loss_rows if row.get("reclaim_reference_within_3d")]
+            failed_rows = [row for row in loss_rows if not row.get("reclaim_reference_within_3d")]
+            reclaim_returns = [float(row["managed_return"]) for row in reclaim_rows]
+            failed_returns = [float(row["managed_return"]) for row in failed_rows]
+            baseline_returns = [float(row["managed_return"]) for row in all_rows]
+            experiment = {
+                "sample_count": len(loss_rows),
+                "reclaim_sample_count": len(reclaim_rows),
+                "reclaim_rate": (len(reclaim_rows) / len(loss_rows) * 100 if loss_rows else None),
+                "reclaim_managed_win_rate": (
+                    sum(value > 0 for value in reclaim_returns) / len(reclaim_returns) * 100
+                    if reclaim_returns
+                    else None
+                ),
+                "reclaim_managed_average_return": (
+                    sum(reclaim_returns) / len(reclaim_returns)
+                    if reclaim_returns
+                    else None
+                ),
+                "failed_reclaim_sample_count": len(failed_rows),
+                "failed_reclaim_managed_average_return": (
+                    sum(failed_returns) / len(failed_returns)
+                    if failed_returns
+                    else None
+                ),
+                "baseline_average_return": (
+                    sum(baseline_returns) / len(baseline_returns)
+                    if baseline_returns
+                    else None
+                ),
+                "average_reclaim_day": (
+                    sum(int(row["reclaim_day"]) for row in reclaim_rows if row.get("reclaim_day")) / len(reclaim_rows)
+                    if reclaim_rows
+                    else None
+                ),
+                "gate": "SAMPLE_THIN",
+                "recommended_action": "KEEP_OBSERVING_FIRST_DAY_PATH",
+                "forward_validation_eligible": False,
+                "note": "等待收回参考价实验只使用历史路径解释入场触发，不是当前 trial 的入场前过滤规则。",
+            }
+            min_samples = ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES
+            if len(loss_rows) < min_samples or len(reclaim_rows) < min_samples:
+                return experiment
+            win_rate = experiment["reclaim_managed_win_rate"]
+            average_return = experiment["reclaim_managed_average_return"]
+            if (
+                win_rate is not None
+                and average_return is not None
+                and float(win_rate) >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_WIN_RATE
+                and float(average_return) >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_RETURN
+            ):
+                experiment["gate"] = "ENTRY_RECLAIM_EXPERIMENT_CANDIDATE"
+                experiment["recommended_action"] = "TEST_ENTRY_RECLAIM_TRIGGER_AFTER_LIVE_MATURITY"
+            else:
+                experiment["gate"] = "DO_NOT_ADOPT_ENTRY_RECLAIM_YET"
+                experiment["recommended_action"] = "WAIT_FOR_LIVE_MATURITY_BEFORE_ENTRY_RECLAIM"
+            return experiment
+
+        min_samples = ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES
+        loss_metrics = metrics(losses)
+        gain_metrics = metrics(gains)
+        loss_exit_experiment = exit_experiment(losses, gains)
+        reclaim_wait_experiment = reclaim_experiment(losses, items)
+        if loss_metrics["sample_count"] < min_samples:
+            status = "FIRST_DAY_LOSS_SAMPLE_THIN"
+            recommended_action = "KEEP_OBSERVING_FIRST_DAY_PATH"
+        elif (
+            loss_metrics["managed_win_rate"] is not None
+            and loss_metrics["managed_average_return"] is not None
+            and (
+                float(loss_metrics["managed_win_rate"]) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_WIN_RATE
+                or float(loss_metrics["managed_average_return"]) < ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MANAGED_RETURN
+            )
+        ):
+            status = "FIRST_DAY_LOSS_HISTORICAL_WEAKNESS"
+            recommended_action = "REVIEW_ENTRY_WAIT_OR_EXIT_FOR_EARLY_LOSS"
+        else:
+            status = "FIRST_DAY_LOSS_NOT_DECISIVE"
+            recommended_action = "KEEP_OBSERVING_FIRST_DAY_PATH"
+        return {
+            "status": status,
+            "research_sleeve": sleeve,
+            "sample_count": len(items),
+            "first_day_loss": loss_metrics,
+            "first_day_gain_or_flat": gain_metrics,
+            "first_day_loss_exit_experiment": loss_exit_experiment,
+            "first_day_reclaim_wait_experiment": reclaim_wait_experiment,
+            "recommended_action": recommended_action,
+            "forward_validation_eligible": False,
+            "note": "首个后续交易日历史上下文只解释进行中观察，不提前成熟真实 trial。",
         }
 
     def seed_strategies(self) -> None:
@@ -468,10 +6220,17 @@ class DailyPlanService:
             return "近期滚动前向路径门禁未通过"
         return None
 
-    def _scan(self, run: DailyPlanRunRecord, signal_date: date) -> None:
-        self.seed_strategies()
+    def _scan(
+        self,
+        run: DailyPlanRunRecord,
+        signal_date: date,
+        *,
+        preserve_paper_observations: bool = False,
+    ) -> None:
+        self._ensure_strategy_versions_seeded()
         regime = self.market.calculate(signal_date)
         route = (regime.evidence_json or {}).get("selection_route") or self.market.selection_route(signal_date)
+        market_research_only = regime.regime == "RISK_OFF"
         run.summary_json = {
             **run.summary_json,
             "signal_date": signal_date.isoformat(),
@@ -480,8 +6239,8 @@ class DailyPlanService:
             "strategy_config_hash": self.engine.config_hash,
             "selection_route": route,
         }
-        self._clear_unconfirmed_daily_theses(signal_date)
-        if regime.regime in set(self.engine.profile.market.blocked_regimes):
+        self._clear_unconfirmed_daily_theses(signal_date, preserve_paper_observations=preserve_paper_observations)
+        if regime.regime in set(self.engine.profile.market.blocked_regimes) and not market_research_only:
             paper = self._paper_observations(signal_date, reason=regime.regime)
             strategy_gates = self._strategy_quality_gates()
             run.summary_json = {
@@ -507,6 +6266,7 @@ class DailyPlanService:
                         set(paper.get("production_strategy_keys") or []),
                         set(paper.get("research_observation_keys") or []),
                         set(paper.get("trial_candidate_keys") or []),
+                        set(paper.get("research_recommendation_keys") or []),
                         market_blocked=True,
                         paper_observations=paper["created"],
                     ),
@@ -541,17 +6301,32 @@ class DailyPlanService:
         production_strategy_keys = {
             key for key, gate in strategy_gates.items() if self._passes_strategy_quality_gate(gate)
         }
+        if market_research_only:
+            production_strategy_keys = set()
         research_observation_keys = {
             key for key, gate in strategy_gates.items() if self._passes_research_observation_gate(gate)
         }
         trial_candidate_keys = self._trial_candidate_strategy_keys(strategy_gates)
-        observation_strategy_keys = production_strategy_keys | research_observation_keys | trial_candidate_keys
+        research_recommendation_keys = self._research_recommendation_strategy_keys(
+            strategy_gates,
+            route.get("route_regime"),
+            include_production_ready=market_research_only,
+        )
+        if route.get("route_regime") == "WEAK":
+            research_recommendation_keys.add("DEFENSIVE_REPLACEMENT")
+            research_recommendation_keys.add("SECTOR_ROUTE_RESEARCH")
+        observation_strategy_keys = (
+            production_strategy_keys
+            | research_observation_keys
+            | trial_candidate_keys
+            | research_recommendation_keys
+        )
         original_eligible = len(symbols)
         route_blocked = self._route_blocks_production_strategies(
             route.get("route_regime"),
             production_strategy_keys,
         )
-        if route_blocked:
+        if route_blocked and not research_recommendation_keys:
             _selected, _blocked, portfolio_gate = self._select_with_portfolio_capacity([])
             paper = (
                 self._paper_observations(signal_date, reason="SELECTION_ROUTE_BLOCKED")
@@ -572,6 +6347,7 @@ class DailyPlanService:
                     "production_strategy_keys": sorted(production_strategy_keys),
                     "research_observation_keys": sorted(research_observation_keys),
                     "trial_candidate_keys": sorted(trial_candidate_keys),
+                    "research_recommendation_keys": sorted(research_recommendation_keys),
                 }
             )
             explanation = self._strategy_scan_explanation(
@@ -606,6 +6382,7 @@ class DailyPlanService:
                     "production_strategy_keys": sorted(production_strategy_keys),
                     "research_observation_keys": sorted(research_observation_keys),
                     "trial_candidate_keys": sorted(trial_candidate_keys),
+                    "research_recommendation_keys": sorted(research_recommendation_keys),
                     "paper_observation": paper,
                     "strategy_combo": self._strategy_combo_summary(
                         route,
@@ -613,6 +6390,7 @@ class DailyPlanService:
                         production_strategy_keys,
                         research_observation_keys,
                         trial_candidate_keys,
+                        research_recommendation_keys,
                         route_blocked=route_blocked,
                         paper_observations=paper["created"],
                     ),
@@ -623,19 +6401,55 @@ class DailyPlanService:
                 },
             }
             return
+        source_symbols = list(symbols)
         symbols, prefilter_summary = self._prefilter_symbols_for_production(
             symbols,
             signal_date,
             observation_strategy_keys,
         )
+        symbols, sector_route_prefilter = self._supplement_sector_route_research_symbols(
+            symbols,
+            source_symbols,
+            signal_date=signal_date,
+            route_regime=route.get("route_regime"),
+            enabled=route.get("route_regime") == "WEAK",
+        )
+        if sector_route_prefilter.get("enabled"):
+            prefilter_summary = {
+                **prefilter_summary,
+                "sector_route_research_supplement": sector_route_prefilter,
+                "kept": len(symbols),
+            }
+        limited_by_count = len(symbols) > self.QUICK_SCAN_SYMBOL_LIMIT
+        if limited_by_count:
+            symbols = sorted(symbols, key=lambda item: item.symbol)[: self.QUICK_SCAN_SYMBOL_LIMIT]
         quality_blocked = 0
         paper_observation_candidates = []
+        fallback_research_candidates: list[dict[str, Any]] = []
         event_adjustments = self.news.selection_adjustments(symbols)
+        started_at = time.monotonic()
+        time_budget_reached = False
+        scanned_symbols = 0
+        research_fallback_used = False
         for symbol in symbols:
+            if time.monotonic() - started_at >= self.QUICK_SCAN_TIME_BUDGET_SECONDS:
+                time_budget_reached = True
+                break
+            scanned_symbols += 1
             bundle = self.contexts.build(symbol.symbol, symbol.industry_board, signal_date)
             if bundle.frame.empty:
                 continue
             latest = bundle.frame.iloc[-1]
+            fallback_research_candidates.extend(
+                self._research_fallback_rows(
+                    symbol,
+                    latest,
+                    bundle.strategy_context,
+                    signal_date,
+                    research_recommendation_keys,
+                    strategy_gates,
+                )
+            )
             production = load_research_data_config().production
             if str(latest.get("trade_status") or "UNKNOWN") != production.required_trade_status:
                 continue
@@ -652,11 +6466,33 @@ class DailyPlanService:
             production_active = []
             for signal in active:
                 gate = strategy_gates.get(signal.strategy_key) or {}
-                production_ready = self._passes_strategy_quality_gate(gate)
+                production_ready = False if market_research_only else self._passes_strategy_quality_gate(gate)
                 research_observation = signal.strategy_key in research_observation_keys
+                research_recommendation = signal.strategy_key in research_recommendation_keys
                 trial_matches = self._trial_candidate_matches(signal, gate)
                 if production_ready:
                     production_active.append(signal)
+                elif research_recommendation:
+                    event_evidence = event_adjustments.get(symbol.symbol) or {
+                        "score_delta": 0,
+                        "eligible_events": 0,
+                        "positive_titles": [],
+                        "negative_titles": [],
+                        "event_ids": [],
+                    }
+                    ranking_score = self._candidate_ranking_score(
+                        signal,
+                        event_evidence["score_delta"],
+                        gate,
+                    )
+                    ranking_score = {
+                        **ranking_score,
+                        "recommendation_tier": "RESEARCH_TRIAL",
+                        "research_gate": self._research_recommendation_gate_reason(gate),
+                    }
+                    candidates.append(
+                        (ranking_score["score"], symbol, signal, event_evidence, ranking_score, "RESEARCH_TRIAL")
+                    )
                 else:
                     quality_blocked += 1
                     shadow_candidates.append((signal.score, symbol, signal))
@@ -693,9 +6529,71 @@ class DailyPlanService:
                     event_evidence["score_delta"],
                     strategy_gates.get(production_active[0].strategy_key) or {},
                 )
-                candidates.append((ranking_score["score"], symbol, production_active[0], event_evidence, ranking_score))
+                ranking_score = {**ranking_score, "recommendation_tier": "PRODUCTION"}
+                candidates.append(
+                    (ranking_score["score"], symbol, production_active[0], event_evidence, ranking_score, "PRODUCTION")
+                )
             if shadow:
                 shadow_candidates.append((shadow[0].score, symbol, shadow[0]))
+            if len(candidates) >= max(self.engine.profile.selection.maximum_recommendations * 6, 12):
+                break
+        if not candidates and fallback_research_candidates:
+            research_fallback_used = True
+            research_fallback_limit = self._research_recommendation_limit()
+            self._fetch_candidate_snapshots(
+                run.trade_date,
+                [
+                    row["symbol"].symbol
+                    for row in fallback_research_candidates
+                    if row.get("research_sleeve") == "SECTOR_ROUTE"
+                ],
+            )
+            intraday_actionability = self._fallback_intraday_actionability(
+                run.trade_date,
+                fallback_research_candidates,
+            )
+            fallback_pool = self._diversified_research_fallback_rows(
+                fallback_research_candidates,
+                limit=research_fallback_limit,
+                actionability=intraday_actionability,
+            )
+            for row in fallback_pool:
+                event_evidence = event_adjustments.get(row["symbol"].symbol) or {
+                    "score_delta": 0,
+                    "eligible_events": 0,
+                    "positive_titles": [],
+                    "negative_titles": [],
+                    "event_ids": [],
+                }
+                ranking_score = self._candidate_ranking_score(
+                    row["signal"],
+                    event_evidence["score_delta"],
+                    row["gate"],
+                )
+                ranking_score = {
+                    **ranking_score,
+                    "recommendation_tier": "RESEARCH_TRIAL",
+                    "research_sleeve": row.get("research_sleeve") or row["signal"].strategy_key,
+                    "intraday_actionability": intraday_actionability.get(
+                        (row["symbol"].symbol, row["signal"].strategy_key),
+                        {},
+                    ),
+                    "research_gate": {
+                        **self._research_recommendation_gate_reason(row["gate"]),
+                        "fallback_research_signal": True,
+                        "research_sleeve": row.get("research_sleeve") or row["signal"].strategy_key,
+                    },
+                }
+                candidates.append(
+                    (
+                        ranking_score["score"],
+                        row["symbol"],
+                        row["signal"],
+                        event_evidence,
+                        ranking_score,
+                        "RESEARCH_TRIAL",
+                    )
+                )
         selected, capacity_blocked, portfolio_gate = self._select_with_portfolio_capacity(candidates, strategy_gates)
         capital_actions = self._capital_actions_for_candidates(selected, portfolio_gate)
         shadow_preview = [
@@ -722,7 +6620,7 @@ class DailyPlanService:
             ]
         )
         self._fetch_candidate_snapshots(run.trade_date, [symbol.symbol for _, symbol, *_ in selected])
-        for adjusted_score, symbol, signal, event_evidence, ranking_score in selected:
+        for adjusted_score, symbol, signal, event_evidence, ranking_score, recommendation_tier in selected:
             existing = self.db.scalar(
                 select(TradeThesisRecord).where(
                     TradeThesisRecord.symbol == symbol.symbol,
@@ -762,6 +6660,10 @@ class DailyPlanService:
                 (strategy_gates.get(signal.strategy_key) or {}).get("holding_window_thesis") or {}
             )
             forward_validation = self._forward_validation_eligibility(run.trade_date, signal_date)
+            if recommendation_tier != "PRODUCTION":
+                forward_validation = self._research_trial_forward_validation(forward_validation)
+                reasons.append("研究级多策略组合候选，可用于今日计划观察")
+                counter_evidence.append("策略组合仍未成熟：本候选不等同正式生产信号，确认前需人工复核。")
             self.db.add(
                 TradeThesisRecord(
                     thesis_id=new_run_id(),
@@ -797,9 +6699,18 @@ class DailyPlanService:
                         "holding_window_gate": holding_window_gate,
                         "holding_window_decision": holding_window_decision,
                         "holding_window_thesis": holding_window_thesis,
+                        "recommendation_tier": recommendation_tier,
+                        "research_gate": ranking_score.get("research_gate"),
+                        "fallback_research_signal": bool((ranking_score.get("research_gate") or {}).get("fallback_research_signal")),
+                        "research_sleeve": ranking_score.get("research_sleeve"),
+                        "intraday_actionability": ranking_score.get("intraday_actionability") or {},
                         "forward_validation_eligible": forward_validation["eligible"],
                         "forward_validation_source": forward_validation["source"],
                         "forward_validation_note": forward_validation["note"],
+                        "forward_validation_base_source": forward_validation.get("base_source"),
+                        "forward_validation_base_eligible": forward_validation.get("base_eligible"),
+                        "forward_validation_run_created_date": forward_validation.get("run_created_date"),
+                        "forward_validation_run_signal_date": forward_validation.get("run_signal_date"),
                         "ranking_score": ranking_score,
                         "plan_trade_date": run.trade_date.isoformat(),
                     },
@@ -840,6 +6751,18 @@ class DailyPlanService:
                 "eligible": len(symbols),
                 "source_eligible": original_eligible,
                 "prefilter": prefilter_summary,
+                "quick_scan": {
+                    "enabled": True,
+                    "symbol_limit": self.QUICK_SCAN_SYMBOL_LIMIT,
+                    "time_budget_seconds": self.QUICK_SCAN_TIME_BUDGET_SECONDS,
+                    "scanned_symbols": scanned_symbols,
+                    "limited_by_count": limited_by_count,
+                    "time_budget_reached": time_budget_reached,
+                    "stopped_after_candidate_pool": len(candidates) >= max(
+                        self.engine.profile.selection.maximum_recommendations * 6,
+                        12,
+                    ),
+                },
                 "matched": len(candidates),
                 "selected": len(selected),
                 "shadow_matched": len(shadow_candidates),
@@ -850,15 +6773,33 @@ class DailyPlanService:
                 "portfolio_gate": portfolio_gate,
                 "route_regime": route.get("route_regime"),
                 "route_blocked": route_blocked,
+                "market_research_only": market_research_only,
+                "market_block_reason": regime.regime if market_research_only else None,
                 "production_strategy_keys": sorted(production_strategy_keys),
                 "research_observation_keys": sorted(research_observation_keys),
                 "trial_candidate_keys": sorted(trial_candidate_keys),
+                "research_recommendation_keys": sorted(research_recommendation_keys),
+                "research_recommendations": len(
+                    [item for item in selected if len(item) >= 6 and item[5] == "RESEARCH_TRIAL"]
+                ),
+                "research_recommendation_limit": self._research_recommendation_limit(),
+                "production_recommendation_limit": self.engine.profile.selection.maximum_recommendations,
+                "research_fallback_candidates": len(fallback_research_candidates),
+                "research_fallback_used": research_fallback_used,
+                "research_fallback_sector_count": len(
+                    {row["symbol"].industry_board for row in fallback_research_candidates if row["symbol"].industry_board}
+                ),
+                "research_sleeve_counts": self._research_sleeve_counts(selected),
+                "production_recommendations": len(
+                    [item for item in selected if len(item) >= 6 and item[5] == "PRODUCTION"]
+                ),
                 "strategy_combo": self._strategy_combo_summary(
                     route,
                     strategy_gates,
                     production_strategy_keys,
                     research_observation_keys,
                     trial_candidate_keys,
+                    research_recommendation_keys,
                     route_blocked=route_blocked,
                     matched_count=len(candidates),
                     selected_count=len(selected),
@@ -879,6 +6820,16 @@ class DailyPlanService:
         explanation = run.summary_json["scan"]["explanation"]
         run.summary_json["scan"]["primary_reason"] = explanation.get("primary_reason")
         run.summary_json["scan"]["block_stage"] = explanation.get("stage") or scan_block_stage
+
+    def _ensure_strategy_versions_seeded(self) -> None:
+        existing = self.db.scalar(
+            select(StrategyVersionRecord.strategy_key).where(
+                StrategyVersionRecord.version == self.engine.VERSION,
+                StrategyVersionRecord.retired_at.is_(None),
+            )
+        )
+        if existing is None:
+            self.seed_strategies()
 
     def _forward_validation_eligibility(self, plan_trade_date: date, signal_date: date) -> dict[str, Any]:
         run_created_date = beijing_today()
@@ -901,6 +6852,27 @@ class DailyPlanService:
             ),
         }
 
+    def _research_trial_forward_validation(self, forward_validation: dict[str, Any]) -> dict[str, Any]:
+        live_plan_source = forward_validation.get("source") == "LIVE_DAILY_PLAN" and bool(
+            forward_validation.get("eligible")
+        )
+        return {
+            **forward_validation,
+            "eligible": False,
+            "source": (
+                "DAILY_PLAN_RESEARCH_TRIAL"
+                if live_plan_source
+                else "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY"
+            ),
+            "base_source": forward_validation.get("source"),
+            "base_eligible": bool(forward_validation.get("eligible")),
+            "note": (
+                "真实今日计划的研究级多策略候选，仍不计入正式前向门禁。"
+                if live_plan_source
+                else "历史 Daily Plan 研究级补跑样本，仅用于组合研究，不解锁正式前向门禁。"
+            ),
+        }
+
     def _route_blocks_production_strategies(self, route_regime: str | None, strategy_keys: set[str]) -> bool:
         if not route_regime or not strategy_keys:
             return False
@@ -909,6 +6881,846 @@ class DailyPlanService:
             return False
         return all(rule.allowed_route_regimes and route_regime not in rule.allowed_route_regimes for rule in rules)
 
+    def _research_recommendation_strategy_keys(
+        self,
+        strategy_gates: dict[str, dict],
+        route_regime: str | None,
+        *,
+        include_production_ready: bool = False,
+    ) -> set[str]:
+        if not route_regime:
+            return set()
+        keys: set[str] = set()
+        for strategy_key, rule in self.engine.profile.strategies.items():
+            if strategy_key not in strategy_gates:
+                continue
+            gate = strategy_gates.get(strategy_key) or {}
+            if self._passes_strategy_quality_gate(gate) and not include_production_ready:
+                continue
+            status = gate.get("strategy_status") or getattr(rule, "status", None)
+            if status not in {"ACTIVE", "SHADOW"}:
+                continue
+            allowed_routes = set(getattr(rule, "allowed_route_regimes", []) or [])
+            shadow_routes = set(getattr(rule, "shadow_route_regimes", []) or [])
+            if route_regime not in allowed_routes | shadow_routes:
+                continue
+            if self._forward_early_warning_blocks(gate):
+                continue
+            keys.add(strategy_key)
+        return keys
+
+    @staticmethod
+    def _research_recommendation_gate_reason(gate: dict) -> dict[str, Any]:
+        return {
+            "tier": "RESEARCH_TRIAL",
+            "strategy_status": gate.get("strategy_status"),
+            "shadow_gate": gate.get("shadow_gate"),
+            "walk_forward_status": gate.get("walk_forward_status"),
+            "capital_gate_status": gate.get("capital_gate_status"),
+            "recent_capital_gate_status": gate.get("recent_capital_gate_status"),
+            "managed_sample_count": gate.get("managed_sample_count"),
+            "managed_win_rate": gate.get("managed_win_rate"),
+            "managed_average_return": gate.get("managed_average_return"),
+            "worst_mae_pct": gate.get("worst_mae_pct"),
+            "capacity_exceeded_days": gate.get("capacity_exceeded_days"),
+            "recommended_research_action": gate.get("recommended_research_action"),
+            "note": "路由匹配但正式生产门禁未完成，先作为研究级多策略候选进入今日计划。",
+        }
+
+    def _research_fallback_rows(
+        self,
+        symbol: SymbolUniverseRecord,
+        latest,
+        context,
+        signal_date: date,
+        strategy_keys: set[str],
+        strategy_gates: dict[str, dict],
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        route_regime = getattr(context, "route_regime", None)
+        if not route_regime or not strategy_keys:
+            return rows
+        close = self._float_or_default(latest.get("close") if hasattr(latest, "get") else getattr(latest, "close", None), 0)
+        low = self._float_or_default(latest.get("low") if hasattr(latest, "get") else getattr(latest, "low", None), close)
+        high = self._float_or_default(latest.get("high") if hasattr(latest, "get") else getattr(latest, "high", None), close)
+        if close <= 0:
+            return rows
+        rps_fast = self._float_or_default(getattr(context, "rps_fast", None), 50.0)
+        rps_slow = self._float_or_default(getattr(context, "rps_slow", None), 50.0)
+        lowvol_rank = self._float_or_default(getattr(context, "lowvol_rank", None), 1.0)
+        sector_strength = self._float_or_default(getattr(context, "sector_strength", None), 0.5)
+        market_breadth = getattr(context, "market_breadth_60", None)
+        market_breadth = self._float_or_default(market_breadth, 0.0 if market_breadth is None else market_breadth)
+        for strategy_key in sorted(strategy_keys):
+            rule = self.engine.profile.strategies.get(strategy_key)
+            if not rule or route_regime not in set(rule.allowed_route_regimes or []):
+                continue
+            if strategy_key == "WEAK_SUPPORT_RECLAIM":
+                if rps_fast < max(45.0, rule.minimum_rps_fast - 12) or rps_slow < max(45.0, rule.minimum_rps_slow - 12):
+                    continue
+                if lowvol_rank < max(0.25, rule.minimum_lowvol_rank - 0.25) or lowvol_rank > min(0.95, rule.maximum_lowvol_rank + 0.15):
+                    continue
+                stop = low * (1 - rule.stop_buffer_pct)
+                score = (
+                    rule.base_score
+                    + max(0.0, rps_fast - 45.0) * 0.10
+                    + max(0.0, rps_slow - 45.0) * 0.14
+                    + max(0.0, sector_strength - 0.45) * 10
+                    + max(0.0, market_breadth - 0.20) * 8
+                    - abs(lowvol_rank - 0.62) * 8
+                )
+                signal = self.engine._signal(
+                    strategy_key,
+                    round(score, 2),
+                    {
+                        "trade_date": signal_date.isoformat(),
+                        "close": close,
+                        "high": high,
+                        "low": low,
+                        "support20": low,
+                        "pullback_low": low,
+                        "fallback_research_signal": True,
+                    },
+                    context,
+                    ["弱市路由研究级 fallback：正式策略条件未完全命中，但横截面强弱和低波结构优先"],
+                    ["fallback 候选仅用于今日计划观察，需后续用正式策略条件替换"],
+                    stop=stop,
+                    days=rule.maximum_holding_days,
+                    status="WAITING",
+                    max_position_pct=rule.pilot_position_pct,
+                )
+            else:
+                continue
+            rows.append(
+                {
+                    "score": score,
+                    "symbol": symbol,
+                    "signal": signal,
+                    "gate": strategy_gates.get(strategy_key) or {},
+                    "research_sleeve": "WEAK_REPAIR",
+                }
+            )
+        rows.extend(
+            self._defensive_lowvol_replacement_research_rows(
+                symbol,
+                close=close,
+                high=high,
+                low=low,
+                context=context,
+                signal_date=signal_date,
+                route_regime=route_regime,
+            )
+        )
+        rows.extend(
+            self._sector_route_research_fallback_rows(
+                symbol,
+                close=close,
+                high=high,
+                low=low,
+                context=context,
+                signal_date=signal_date,
+                route_regime=route_regime,
+            )
+        )
+        return rows
+
+    def _candidate_allocation_defensive_rules(self) -> list[dict[str, Any]]:
+        names = {
+            "defensive_core_lowvol_rs",
+            "defensive_finance_medical_lowvol_rs",
+            "defensive_finance_lowvol_rs",
+            "defensive_medical_lowvol_rs",
+            "public_utility_lowvol",
+        }
+        rules = [rule for rule in self._defensive_replacement_rules() if str(rule.get("name")) in names]
+        return sorted(
+            rules,
+            key=lambda rule: 0 if rule.get("name") == "defensive_core_lowvol_rs" else 1,
+        )
+
+    @staticmethod
+    def _candidate_allocation_dynamic_defensive_rules() -> list[dict[str, Any]]:
+        return [
+            {
+                "name": "defensive_utility_position_guard_043_or_core",
+                "description": (
+                    "动态防守对照：公用运输低波候选需信号日 60 日位置不低于 0.43 且能填满 2 个槽，"
+                    "否则回退核心防守"
+                ),
+                "preferred_rule": "public_utility_lowvol",
+                "fallback_rule": "defensive_core_lowvol_rs",
+                "minimum_price_position_60": 0.43,
+                "minimum_preferred_candidates_per_date": 2,
+                "online_candidate": True,
+            },
+        ]
+
+    @staticmethod
+    def _candidate_allocation_dynamic_defensive_rows(
+        *,
+        signal_dates: list[date],
+        per_date_limit: int,
+        rule: dict[str, Any],
+        rows_by_rule: dict[str, list[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        preferred_name = str(rule["preferred_rule"])
+        fallback_name = str(rule["fallback_rule"])
+        minimum_position = float(rule["minimum_price_position_60"])
+        minimum_count = int(rule.get("minimum_preferred_candidates_per_date") or per_date_limit)
+        rows: list[dict[str, Any]] = []
+        preferred_by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        fallback_by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for item in rows_by_rule.get(preferred_name) or []:
+            preferred_by_date[str(item.get("signal_date"))].append(item)
+        for item in rows_by_rule.get(fallback_name) or []:
+            fallback_by_date[str(item.get("signal_date"))].append(item)
+        for signal_date in signal_dates:
+            key = signal_date.isoformat()
+            preferred = [
+                item
+                for item in preferred_by_date.get(key, [])
+                if float(item.get("price_position_60") or 0.0) >= minimum_position
+            ]
+            if len(preferred) >= minimum_count:
+                selected = preferred[:per_date_limit]
+                source_rule = preferred_name
+            else:
+                selected = fallback_by_date.get(key, [])[:per_date_limit]
+                source_rule = fallback_name
+            rows.extend(
+                {
+                    **item,
+                    "dynamic_defensive_rule": str(rule["name"]),
+                    "dynamic_defensive_source_rule": source_rule,
+                    "dynamic_defensive_minimum_price_position_60": minimum_position,
+                }
+                for item in selected
+            )
+        return rows
+
+    @staticmethod
+    def _candidate_allocation_risk_rules() -> list[dict[str, Any]]:
+        return [
+            {
+                "name": "left_tail_mae_guard_15",
+                "description": "左尾 MAE 护栏：历史容量候选的最大不利波动不低于 -15%",
+                "max_mae_pct": -15.0,
+                "online_candidate": False,
+            },
+            {
+                "name": "left_tail_mae_guard_12",
+                "description": "更严格左尾 MAE 护栏：历史容量候选的最大不利波动不低于 -12%",
+                "max_mae_pct": -12.0,
+                "online_candidate": False,
+            },
+            {
+                "name": "observable_pullback_guard_moderate",
+                "description": "信号日可见代理：60日回撤不深于 -14%，60日位置不高于 68%，慢速 RPS 不低于 68",
+                "minimum_drawdown_60": -0.14,
+                "maximum_price_position_60": 0.68,
+                "minimum_rps_slow": 68.0,
+                "online_candidate": True,
+            },
+            {
+                "name": "observable_pullback_guard_strict",
+                "description": "更严格信号日可见代理：60日回撤不深于 -12%，60日位置不高于 65%，慢速 RPS 不低于 70",
+                "minimum_drawdown_60": -0.12,
+                "maximum_price_position_60": 0.65,
+                "minimum_rps_slow": 70.0,
+                "online_candidate": True,
+            },
+            {
+                "name": "sector_signal_drawdown_floor_25",
+                "description": "SECTOR_ROUTE 信号日可见代理：60日回撤不深于 -25%，避免深回撤容量左尾",
+                "minimum_drawdown_60": -0.25,
+                "research_sleeves": {"SECTOR_ROUTE"},
+                "online_candidate": True,
+                "scope_note": "仅在 Daily Plan SECTOR_ROUTE 容量精选池验证通过；全量 sector-route 纸面路径仍需另行左尾代理。",
+            },
+            {
+                "name": "sector_lowvol_crowding_guard_001",
+                "description": "SECTOR_ROUTE 信号日可见代理：排除低波 rank 低于 0.01 的极端拥挤容量股",
+                "minimum_lowvol_rank": 0.01,
+                "research_sleeves": {"SECTOR_ROUTE"},
+                "online_candidate": True,
+                "scope_note": "次级对照规则，仅在 Daily Plan SECTOR_ROUTE 容量精选池验证通过；不适合作为全量扩池过滤器。",
+            },
+        ]
+
+    @staticmethod
+    def _candidate_allocation_apply_risk_rule(
+        *,
+        rows: list[dict[str, Any]],
+        rule: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        max_mae_pct = rule.get("max_mae_pct")
+        minimum_drawdown_60 = rule.get("minimum_drawdown_60")
+        maximum_price_position_60 = rule.get("maximum_price_position_60")
+        minimum_rps_slow = rule.get("minimum_rps_slow")
+        minimum_lowvol_rank = rule.get("minimum_lowvol_rank")
+        research_sleeves = {str(item) for item in (rule.get("research_sleeves") or [])}
+        if (
+            max_mae_pct is None
+            and minimum_drawdown_60 is None
+            and maximum_price_position_60 is None
+            and minimum_rps_slow is None
+            and minimum_lowvol_rank is None
+        ):
+            return list(rows)
+        mae_threshold = float(max_mae_pct) if max_mae_pct is not None else None
+        kept: list[dict[str, Any]] = []
+        for row in rows:
+            if research_sleeves and str(row.get("research_sleeve")) not in research_sleeves:
+                kept.append(row)
+                continue
+            if mae_threshold is not None:
+                mae_pct = row.get("mae_pct")
+                if mae_pct is not None and float(mae_pct) < mae_threshold:
+                    continue
+            if minimum_drawdown_60 is not None:
+                drawdown_60 = row.get("drawdown_60")
+                if drawdown_60 is not None and float(drawdown_60) < float(minimum_drawdown_60):
+                    continue
+            if maximum_price_position_60 is not None:
+                price_position_60 = row.get("price_position_60")
+                if price_position_60 is not None and float(price_position_60) > float(maximum_price_position_60):
+                    continue
+            if minimum_rps_slow is not None:
+                rps_slow = row.get("rps_slow")
+                if rps_slow is not None and float(rps_slow) < float(minimum_rps_slow):
+                    continue
+            if minimum_lowvol_rank is not None:
+                lowvol_rank = row.get("lowvol_rank")
+                if lowvol_rank is not None and float(lowvol_rank) < float(minimum_lowvol_rank):
+                    continue
+            kept.append(row)
+        return kept
+
+    def _defensive_lowvol_replacement_research_rows(
+        self,
+        symbol: SymbolUniverseRecord,
+        *,
+        close: float,
+        high: float,
+        low: float,
+        context,
+        signal_date: date,
+        route_regime: str,
+    ) -> list[dict[str, Any]]:
+        if route_regime != "WEAK":
+            return []
+        rows: list[dict[str, Any]] = []
+        for rule_name in ("defensive_core_lowvol_rs", "public_utility_lowvol"):
+            row = self._defensive_lowvol_replacement_research_row(
+                symbol,
+                close=close,
+                high=high,
+                low=low,
+                context=context,
+                signal_date=signal_date,
+                rule_name=rule_name,
+            )
+            if row is not None:
+                rows.append(row)
+        return rows
+
+    def _defensive_lowvol_replacement_research_row(
+        self,
+        symbol: SymbolUniverseRecord,
+        *,
+        close: float,
+        high: float,
+        low: float,
+        context,
+        signal_date: date,
+        rule_name: str,
+    ) -> dict[str, Any] | None:
+        rules = {str(rule["name"]): rule for rule in self._defensive_replacement_rules()}
+        rule = rules.get(rule_name)
+        if rule is None:
+            return None
+        sector_group = str(
+            getattr(context, "sector_group", None) or AnalysisContextService._sector_group(symbol.industry_board)
+        )
+        allowed_groups = set(rule.get("sector_groups") or set())
+        if allowed_groups and sector_group not in allowed_groups:
+            return None
+        rps_fast = self._float_or_default(getattr(context, "rps_fast", None), 50.0)
+        rps_slow = self._float_or_default(getattr(context, "rps_slow", None), 50.0)
+        lowvol_rank = self._float_or_default(getattr(context, "lowvol_rank", None), 1.0)
+        price_position_60 = self._float_or_default(getattr(context, "price_position_60", None), 0.5)
+        drawdown_60 = self._float_or_default(getattr(context, "drawdown_60", None), 0.0)
+        if rps_fast < float(rule["min_rps_fast"]) or rps_slow < float(rule["min_rps_slow"]):
+            return None
+        if not float(rule["min_lowvol_rank"]) <= lowvol_rank <= float(rule["max_lowvol_rank"]):
+            return None
+        if drawdown_60 < float(rule["min_drawdown_60"]) or price_position_60 > float(rule["max_price_position_60"]):
+            return None
+        score = self._defensive_replacement_score(
+            rps_fast=rps_fast,
+            rps_slow=rps_slow,
+            lowvol_rank=lowvol_rank,
+            drawdown_60=drawdown_60,
+            price_position_60=price_position_60,
+            defensive_group=True,
+        )
+        stop = close * 0.92
+        signal = self.engine._signal(
+            "DEFENSIVE_REPLACEMENT",
+            round(score, 2),
+            {
+                "trade_date": signal_date.isoformat(),
+                "close": close,
+                "high": high,
+                "low": low,
+                "fallback_research_signal": True,
+                "research_sleeve": "DEFENSIVE_REPLACEMENT",
+                "defensive_replacement_rule": rule_name,
+                "defensive_dynamic_rule": "defensive_utility_position_guard_043_or_core",
+                "defensive_exit_rule": "defensive_core_lowvol_10d_stop8_take12",
+                "managed_replay_sample_count": 31 if rule_name == "public_utility_lowvol" else 44,
+                "managed_replay_win_rate": 61.29 if rule_name == "public_utility_lowvol" else 61.36,
+                "managed_replay_average_return": 7.21 if rule_name == "public_utility_lowvol" else 3.75,
+                "drawdown_60": drawdown_60,
+                "price_position_60": price_position_60,
+            },
+            context,
+            [
+                (
+                    "WEAK 公用运输低波 sleeve：动态防守规则仅在信号日 60 日位置充足时优先使用"
+                    if rule_name == "public_utility_lowvol"
+                    else "WEAK 核心防守低波 sleeve：作为动态防守回退来源"
+                ),
+                "用于替代 WEAK_REPAIR 的研究位，先在今日计划中积累真实 trial 样本",
+            ],
+            [
+                "DEFENSIVE_REPLACEMENT 仍为研究级候选，不计入正式 forward gate",
+                "动态防守证据来自 historical replay 和候选配额实验，真实今日 trial 成熟前不得升为生产策略",
+            ],
+            stop=stop,
+            days=int(rule["horizon_days"]),
+            status="WAITING",
+            max_position_pct=5.0,
+        )
+        return {
+            "score": score,
+            "symbol": symbol,
+            "signal": signal,
+            "gate": {
+                "strategy_status": "RESEARCH_ONLY",
+                "shadow_gate": "DEFENSIVE_REPLACEMENT_DYNAMIC_DEFENSIVE_RESEARCH_CANDIDATE",
+                "managed_sample_count": 31 if rule_name == "public_utility_lowvol" else 44,
+                "managed_win_rate": 61.29 if rule_name == "public_utility_lowvol" else 61.36,
+                "managed_average_return": 7.21 if rule_name == "public_utility_lowvol" else 3.75,
+                "recommended_research_action": "PILOT_DYNAMIC_DEFENSIVE_REPLACEMENT_IN_DAILY_PLAN_RESEARCH_SELECTION",
+            },
+            "research_sleeve": "DEFENSIVE_REPLACEMENT",
+        }
+
+    def _supplement_sector_route_research_symbols(
+        self,
+        symbols: list[SymbolUniverseRecord],
+        source_symbols: list[SymbolUniverseRecord],
+        *,
+        signal_date: date,
+        route_regime: str | None,
+        enabled: bool,
+    ) -> tuple[list[SymbolUniverseRecord], dict[str, Any]]:
+        if not enabled or route_regime != "WEAK":
+            return symbols, {"enabled": False}
+        existing = {item.symbol for item in symbols}
+        remaining_slots = max(0, self.QUICK_SCAN_SYMBOL_LIMIT - len(symbols))
+        target_additions = remaining_slots if remaining_slots > 0 else max(20, self.RESEARCH_TRIAL_SLEEVE_LIMITS["SECTOR_ROUTE"] * 12)
+        scored_extras: list[tuple[float, SymbolUniverseRecord]] = []
+        for item in sorted(source_symbols, key=lambda row: row.symbol):
+            if item.symbol in existing:
+                continue
+            sector_group = AnalysisContextService._sector_group(item.industry_board)
+            if sector_group != "先进制造":
+                continue
+            try:
+                bundle = self.contexts.build(item.symbol, item.industry_board, signal_date)
+            except Exception:
+                bundle = None
+            if bundle is None or bundle.frame.empty:
+                continue
+            context = getattr(bundle, "strategy_context", None) if bundle is not None else None
+            latest = bundle.frame.iloc[-1]
+            close = self._float_or_default(latest.get("close"), 0.0)
+            high = self._float_or_default(latest.get("high"), close)
+            low = self._float_or_default(latest.get("low"), close)
+            fallback_rows = (
+                self._sector_route_research_fallback_rows(
+                    item,
+                    close=close,
+                    high=high,
+                    low=low,
+                    context=context,
+                    signal_date=signal_date,
+                    route_regime=route_regime,
+                )
+                if close > 0
+                else []
+            )
+            rps_slow = self._float_or_default(getattr(context, "rps_slow", None), 50.0)
+            rps_fast = self._float_or_default(getattr(context, "rps_fast", None), 50.0)
+            lowvol_rank = self._float_or_default(getattr(context, "lowvol_rank", None), 1.0)
+            sector_strength = self._float_or_default(getattr(context, "sector_strength", None), 0.5)
+            score = (
+                (100.0 if fallback_rows else 0.0)
+                + max(0.0, sector_strength - 0.50) * 18
+                + max(0.0, rps_slow - 55.0) * 0.16
+                + max(0.0, rps_fast - 50.0) * 0.08
+                - abs(lowvol_rank - 0.55) * 5
+            )
+            scored_extras.append((score, item))
+            existing.add(item.symbol)
+            if len(scored_extras) >= target_additions * 10:
+                break
+        extras = [item for _score, item in sorted(scored_extras, key=lambda row: (row[0], row[1].symbol), reverse=True)[:target_additions]]
+        if not extras:
+            return symbols, {"enabled": True, "added": 0, "target_sleeve": "SECTOR_ROUTE"}
+        combined = symbols + extras
+        replaced = 0
+        if remaining_slots <= 0 and len(combined) > self.QUICK_SCAN_SYMBOL_LIMIT:
+            protected = {item.symbol for item in extras}
+            kept_existing = [
+                item
+                for item in symbols
+                if item.symbol not in protected
+            ][: max(0, self.QUICK_SCAN_SYMBOL_LIMIT - len(extras))]
+            replaced = max(0, len(symbols) - len(kept_existing))
+            combined = kept_existing + extras
+        return combined, {
+            "enabled": True,
+            "target_sleeve": "SECTOR_ROUTE",
+            "added": len(extras),
+            "replaced_existing_symbols": replaced,
+            "allowed_sector_groups": ["先进制造"],
+        }
+
+    def _sector_route_research_fallback_rows(
+        self,
+        symbol: SymbolUniverseRecord,
+        *,
+        close: float,
+        high: float,
+        low: float,
+        context,
+        signal_date: date,
+        route_regime: str,
+    ) -> list[dict[str, Any]]:
+        if route_regime != "WEAK":
+            return []
+        sector_group = str(
+            getattr(context, "sector_group", None) or AnalysisContextService._sector_group(symbol.industry_board)
+        )
+        if sector_group != "先进制造":
+            return []
+        rps_fast = self._float_or_default(getattr(context, "rps_fast", None), 50.0)
+        rps_slow = self._float_or_default(getattr(context, "rps_slow", None), 50.0)
+        lowvol_rank = self._float_or_default(getattr(context, "lowvol_rank", None), 1.0)
+        sector_strength = self._float_or_default(getattr(context, "sector_strength", None), 0.5)
+        if rps_slow < 55.0 or sector_strength < 0.50 or lowvol_rank > 0.92:
+            return []
+        market_breadth = getattr(context, "market_breadth_60", None)
+        market_breadth = self._float_or_default(market_breadth, 0.0 if market_breadth is None else market_breadth)
+        score = (
+            66.0
+            + max(0.0, sector_strength - 0.50) * 18
+            + max(0.0, rps_slow - 55.0) * 0.16
+            + max(0.0, rps_fast - 50.0) * 0.08
+            + max(0.0, market_breadth - 0.20) * 5
+            - abs(lowvol_rank - 0.55) * 5
+        )
+        exit_policy = {
+            "policy_key": "sector_stop8_time_exit_20d",
+            "sector_capacity_exit_variant": "cat_stop_8_time_exit_20d",
+            "combo_candidate_key": "sector_stop8_20d_dynamic_defensive_first_loss_wait",
+            "stop_loss_pct": -8.0,
+            "horizon_days": 20,
+            "disable_take_profit": True,
+            "source": "DAILY_PLAN_CANDIDATE_ALLOCATION_STABILITY_MATRIX",
+            "average_managed_win_rate": 67.17,
+            "average_managed_return": 7.84,
+            "worst_window_return": -8.19,
+            "forward_validation_eligible": False,
+        }
+        signal = self.engine._signal(
+            "SECTOR_ROUTE_RESEARCH",
+            round(score, 2),
+            {
+                "trade_date": signal_date.isoformat(),
+                "close": close,
+                "high": high,
+                "low": low,
+                "fallback_research_signal": True,
+                "sector_route_research_fallback": True,
+                "sector_route_rank_mode": "sector_visible_score",
+                "sector_route_exit_rule": "cat_stop_8_time_exit_20d",
+                "sector_route_capacity_exit_variant": "cat_stop_8_time_exit_20d",
+                "research_exit_policy": exit_policy,
+                "research_sleeve": "SECTOR_ROUTE",
+            },
+            context,
+            [
+                f"WEAK 行业轮动研究 sleeve：{sector_group} 8%/20日可执行止损路径已达组合层试运行候选，今日计划纳入研究级观察",
+                "使用信号日可见行业强度、RPS 与低波位置做代表个股映射",
+            ],
+            [
+                "SECTOR_ROUTE 8%止损只能约束可执行实现收益，盘中 MAE 和跳空穿透仍需真实复盘观察",
+                "该候选不计入正式前向门禁，后续需用行业/ETF paper path 和容量规则替代",
+            ],
+            stop=close * 0.92,
+            days=20,
+            status="WAITING",
+            max_position_pct=5.0,
+        )
+        return [
+            {
+                "score": score,
+                "symbol": symbol,
+                "signal": signal,
+                "gate": {
+                    "strategy_status": "RESEARCH_ONLY",
+                    "shadow_gate": "SECTOR_ROUTE_FILTERED_PAPER_PATH_CAPACITY_EXIT_CANDIDATE",
+                    "managed_sample_count": 49,
+                    "managed_win_rate": 67.17,
+                    "managed_average_return": 7.84,
+                    "managed_worst_return": -8.19,
+                    "worst_mae_pct": -15.90,
+                    "capacity_exceeded_days": 0,
+                    "recommended_research_action": "PROMOTE_FILTERED_SECTOR_ROUTE_EXIT_TO_TRIAL",
+                    "research_exit_policy": exit_policy,
+                },
+                "research_sleeve": "SECTOR_ROUTE",
+            }
+        ]
+
+    @staticmethod
+    def _diversified_research_fallback_rows(
+        rows: list[dict[str, Any]],
+        *,
+        limit: int,
+        actionability: dict[tuple[str, str], dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        actionability = actionability or {}
+        rows = DailyPlanService._apply_dynamic_defensive_research_selection(rows)
+
+        def adjusted_score(row: dict[str, Any]) -> float:
+            key = (str(row["symbol"].symbol), str(row["signal"].strategy_key))
+            penalty = float((actionability.get(key) or {}).get("score_penalty") or 0.0)
+            return float(row["score"]) - penalty
+
+        def actionability_rank(row: dict[str, Any]) -> int:
+            key = (str(row["symbol"].symbol), str(row["signal"].strategy_key))
+            status = str((actionability.get(key) or {}).get("status") or "NO_SNAPSHOT")
+            if status == "MISSED":
+                return 1
+            return 0
+
+        def row_sort_key(row: dict[str, Any]) -> tuple[int, float]:
+            return (actionability_rank(row), -adjusted_score(row))
+
+        sleeve_limits = DailyPlanService.RESEARCH_TRIAL_SLEEVE_LIMITS
+        ranked = [
+            row
+            for row in sorted(rows, key=row_sort_key)
+            if int(sleeve_limits.get(str(row.get("research_sleeve") or row["signal"].strategy_key), 1)) > 0
+        ]
+        if not ranked:
+            return []
+        by_sleeve: dict[str, list[dict[str, Any]]] = {}
+        for row in ranked:
+            sleeve = str(row.get("research_sleeve") or row["signal"].strategy_key)
+            by_sleeve.setdefault(sleeve, []).append(row)
+        by_sector: dict[str, list[dict[str, Any]]] = {}
+        for row in ranked:
+            sector = str(getattr(row["symbol"], "industry_board", None) or "UNKNOWN")
+            by_sector.setdefault(sector, []).append(row)
+        selected: list[dict[str, Any]] = []
+        used_keys: set[tuple[str, str]] = set()
+        used_symbols: set[str] = set()
+        selected_by_sleeve: dict[str, int] = {}
+
+        def select_row(row: dict[str, Any]) -> bool:
+            symbol = str(row["symbol"].symbol)
+            key = (symbol, str(row["signal"].strategy_key))
+            if key in used_keys or symbol in used_symbols:
+                return False
+            sleeve = str(row.get("research_sleeve") or row["signal"].strategy_key)
+            selected.append(row)
+            used_keys.add(key)
+            used_symbols.add(symbol)
+            selected_by_sleeve[sleeve] = selected_by_sleeve.get(sleeve, 0) + 1
+            return True
+
+        sleeve_priority = DailyPlanService.RESEARCH_TRIAL_SLEEVE_PRIORITY
+        quota_sleeves = [sleeve for sleeve in sleeve_priority if sleeve in by_sleeve and sleeve_limits.get(sleeve, 0) > 0]
+
+        def select_from_sleeve(sleeve: str, *, allow_missed: bool = False) -> None:
+            quota = int(sleeve_limits.get(sleeve, limit))
+            if quota <= 0:
+                return
+            for row in by_sleeve.get(sleeve, []):
+                if len(selected) >= limit or selected_by_sleeve.get(sleeve, 0) >= quota:
+                    return
+                if not allow_missed and actionability_rank(row) > 0:
+                    continue
+                select_row(row)
+
+        for sleeve in quota_sleeves:
+            select_from_sleeve(sleeve)
+            if len(selected) >= limit:
+                return selected
+        for sleeve in quota_sleeves:
+            if selected_by_sleeve.get(sleeve, 0) >= int(sleeve_limits.get(sleeve, limit)):
+                continue
+            select_from_sleeve(sleeve, allow_missed=True)
+            if len(selected) >= limit:
+                return selected
+        if quota_sleeves:
+            for row in ranked:
+                sleeve = str(row.get("research_sleeve") or row["signal"].strategy_key)
+                if sleeve in sleeve_limits:
+                    continue
+                if not select_row(row):
+                    continue
+                if len(selected) >= limit:
+                    break
+            return selected
+
+        for sleeve_rows in sorted(by_sleeve.values(), key=lambda items: row_sort_key(items[0])):
+            for row in sleeve_rows:
+                if select_row(row):
+                    break
+            if len(selected) >= limit:
+                return selected
+        if len(by_sleeve) > 1:
+            sleeve_target = max(1, limit // len(by_sleeve))
+            for target_count in range(2, sleeve_target + 1):
+                for sleeve, sleeve_rows in sorted(by_sleeve.items(), key=lambda item: row_sort_key(item[1][0])):
+                    if selected_by_sleeve.get(sleeve, 0) >= target_count:
+                        continue
+                    for row in sleeve_rows:
+                        if actionability_rank(row) > 0:
+                            continue
+                        if select_row(row):
+                            break
+                    if len(selected) >= limit:
+                        return selected
+        for sector_rows in sorted(by_sector.values(), key=lambda items: row_sort_key(items[0])):
+            row = sector_rows[0]
+            if not select_row(row):
+                continue
+            if len(selected) >= limit:
+                return selected
+        for row in ranked:
+            if not select_row(row):
+                continue
+            if len(selected) >= limit:
+                break
+        return selected
+
+    @staticmethod
+    def _apply_dynamic_defensive_research_selection(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        defensive = [
+            row
+            for row in rows
+            if str(row.get("research_sleeve") or "") == "DEFENSIVE_REPLACEMENT"
+        ]
+        if not defensive:
+            return rows
+        others = [
+            row
+            for row in rows
+            if str(row.get("research_sleeve") or "") != "DEFENSIVE_REPLACEMENT"
+        ]
+        rule = DailyPlanService._candidate_allocation_dynamic_defensive_rules()[0]
+        preferred_name = str(rule["preferred_rule"])
+        fallback_name = str(rule["fallback_rule"])
+        minimum_position = float(rule["minimum_price_position_60"])
+        minimum_count = int(rule["minimum_preferred_candidates_per_date"])
+        preferred: list[dict[str, Any]] = []
+        fallback: list[dict[str, Any]] = []
+        passthrough: list[dict[str, Any]] = []
+        for row in defensive:
+            features = getattr(row.get("signal"), "features", {}) or {}
+            rule_name = str(features.get("defensive_replacement_rule") or "")
+            if rule_name == preferred_name:
+                if float(features.get("price_position_60") or 0.0) >= minimum_position:
+                    preferred.append(row)
+            elif rule_name == fallback_name:
+                fallback.append(row)
+            else:
+                passthrough.append(row)
+        selected_rule = preferred_name if len(preferred) >= minimum_count else fallback_name
+        selected = preferred if selected_rule == preferred_name else fallback
+        for row in selected:
+            features = getattr(row.get("signal"), "features", {}) or {}
+            features["dynamic_defensive_rule"] = str(rule["name"])
+            features["dynamic_defensive_source_rule"] = selected_rule
+            features["dynamic_defensive_minimum_price_position_60"] = minimum_position
+            features["dynamic_defensive_minimum_preferred_candidates_per_date"] = minimum_count
+        return [*others, *selected, *passthrough]
+
+    def _fallback_intraday_actionability(
+        self,
+        trade_date: date,
+        rows: list[dict[str, Any]],
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        symbols = sorted({row["symbol"].symbol for row in rows})
+        if not symbols:
+            return {}
+        snapshots = {
+            symbol: self.db.scalar(
+                select(QuoteSnapshotRecord)
+                .where(QuoteSnapshotRecord.trade_date == trade_date, QuoteSnapshotRecord.symbol == symbol)
+                .order_by(QuoteSnapshotRecord.quote_time.desc())
+            )
+            for symbol in symbols
+        }
+        output: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in rows:
+            symbol = row["symbol"].symbol
+            signal = row["signal"]
+            snapshot = snapshots.get(symbol)
+            latest_price = float(snapshot.last_price) if snapshot and snapshot.last_price is not None else None
+            if latest_price is None:
+                status = "NO_SNAPSHOT"
+                penalty = 0.0
+            elif signal.entry_low <= latest_price <= signal.entry_high:
+                status = "TRIGGERABLE"
+                penalty = 0.0
+            elif latest_price > signal.entry_high:
+                status = "MISSED"
+                penalty = 25.0
+            else:
+                status = "WAITING"
+                penalty = 0.0
+            output[(symbol, signal.strategy_key)] = {
+                "status": status,
+                "latest_price": latest_price,
+                "entry_low": signal.entry_low,
+                "entry_high": signal.entry_high,
+                "score_penalty": penalty,
+            }
+        return output
+
+    @staticmethod
+    def _research_sleeve_counts(selected: list[tuple]) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for item in selected:
+            if len(item) < 6 or item[5] != "RESEARCH_TRIAL":
+                continue
+            ranking_score = item[4] or {}
+            signal = item[2]
+            sleeve = str(ranking_score.get("research_sleeve") or getattr(signal, "strategy_key", "UNKNOWN"))
+            counts[sleeve] = counts.get(sleeve, 0) + 1
+        return counts
+
     def _strategy_combo_summary(
         self,
         route: dict | None,
@@ -916,6 +7728,7 @@ class DailyPlanService:
         production_strategy_keys: set[str],
         research_observation_keys: set[str],
         trial_candidate_keys: set[str],
+        research_recommendation_keys: set[str] | None = None,
         *,
         route_blocked: bool = False,
         market_blocked: bool = False,
@@ -924,6 +7737,7 @@ class DailyPlanService:
         paper_observations: int = 0,
     ) -> dict[str, Any]:
         route_regime = (route or {}).get("route_regime")
+        research_recommendation_keys = research_recommendation_keys or set()
         definitions = [
             {
                 "role": "TREND",
@@ -981,24 +7795,82 @@ class DailyPlanService:
                                 "candidate_key": "EXPANSION_CYCLICAL_RPS75_LOWVOL_BAND_PULLBACK",
                                 "status": "CAPITAL_REWORK_REQUIRED",
                                 "rank_guard_status": "RANK_GUARD_VALIDATED",
-                                "sample_count": 20,
-                                "managed_win_rate": 80.0,
-                                "managed_average_return": 8.58,
-                                "win_rate_20d": 80.0,
-                                "average_return_20d": 10.02,
+                                "sample_count": 24,
+                                "managed_win_rate": 83.33,
+                                "managed_average_return": 9.01,
+                                "win_rate_20d": 83.33,
+                                "average_return_20d": 10.18,
                                 "selected_sample_count": 10,
                                 "selected_managed_win_rate": 60.0,
-                                "selected_managed_average_return": 4.46,
-                                "replacement_comparable_events": 6,
-                                "replacement_helpful_rate": 66.67,
-                                "replacement_average_advantage": -0.36,
-                                "real_replacement_comparable_events": 6,
-                                "real_replacement_helpful_rate": 83.33,
-                                "real_replacement_average_advantage": 10.49,
+                                "selected_managed_average_return": 4.37,
+                                "best_capital_rank_mode": "candidate_lowvol_mid_guard",
+                                "best_capital_execution_mode": "hold_until_exit",
+                                "best_selected_sample_count": 10,
+                                "best_selected_managed_win_rate": 60.0,
+                                "best_selected_managed_average_return": 4.37,
+                                "replacement_comparable_events": 7,
+                                "replacement_helpful_rate": 42.86,
+                                "replacement_average_advantage": -0.58,
+                                "real_replacement_comparable_events": 7,
+                                "real_replacement_helpful_rate": 100.0,
+                                "real_replacement_average_advantage": 6.39,
+                                "executed_replacement_events": 0,
+                                "executed_replacement_helpful_rate": None,
+                                "executed_replacement_average_advantage": None,
                                 "same_symbol_rollover_events": 5,
                                 "same_symbol_rollover_helpful_rate": 20.0,
                                 "same_symbol_rollover_average_advantage": -2.04,
-                                "evidence": "logs/range_lowvol_cyclical_rps75_band_rank_guard_120_probe_20260626.jsonl",
+                                "same_symbol_rollover_policy_evidence": {
+                                    "status": "ROLLOVER_RULE_KEEP_ONLY",
+                                    "decision_counts": {"IGNORE_WEAK_DUPLICATE": 6},
+                                    "roll_candidate_count": 0,
+                                    "roll_helpful_rate": None,
+                                    "roll_average_advantage": None,
+                                    "avoided_harmful_count": 3,
+                                    "rule_decision": "KEEP_OR_IGNORE_DUPLICATE_SIGNALS",
+                                    "target_not_reached": "guard140 duplicate signals had no visible rank/RPS advantage; no executable same-symbol roll candidate found",
+                                    "evidence": "logs/range_lowvol_cyclical_rps75_band_rollover_policy_140_20260626.jsonl",
+                                },
+                                "evidence": "logs/range_lowvol_cyclical_rps75_band_rollover_policy_140_20260626.jsonl",
+                                "rank_variant_evidence": {
+                                    "tested_rank_modes": [
+                                        "candidate_context_rank",
+                                        "candidate_rps_slow_priority",
+                                        "candidate_lowvol_mid_guard",
+                                        "candidate_return_capture",
+                                        "candidate_sector_strength_priority",
+                                    ],
+                                    "best_capital_rank_mode": "candidate_context_rank",
+                                    "all_static_rank_modes_selected_same_metrics": True,
+                                    "selected_managed_win_rate": 60.0,
+                                    "selected_managed_average_return": 4.37,
+                                },
+                                "replacement_execution_evidence": {
+                                    "tested_execution_modes": [
+                                        "hold_until_exit",
+                                        "replace_signal_visible_advantage",
+                                        "replace_signal_visible_advantage_strict",
+                                        "replace_early_volume_rank_advantage",
+                                    ],
+                                    "best_execution_mode": "hold_until_exit",
+                                    "selected_sample_count": 10,
+                                    "selected_managed_win_rate": 60.0,
+                                    "selected_managed_average_return": 4.37,
+                                    "executed_replacement_events": 0,
+                                    "executed_replacement_helpful_rate": None,
+                                    "executed_replacement_average_advantage": None,
+                                    "target_not_reached": "140 guard expansion did not execute early-volume replacement; selected path remains below 70% win rate and +6% average return",
+                                    "prior_120_guard_local_improvement": {
+                                        "best_execution_mode": "replace_early_volume_rank_advantage",
+                                        "selected_sample_count": 11,
+                                        "selected_managed_win_rate": 63.64,
+                                        "selected_managed_average_return": 5.30,
+                                        "executed_replacement_events": 1,
+                                        "executed_replacement_helpful_rate": 100.0,
+                                        "executed_replacement_average_advantage": 12.65,
+                                        "evidence": "logs/range_lowvol_cyclical_rps75_band_early_volume_replacement_120_20260626.jsonl",
+                                    },
+                                },
                                 "guard_evidence": {
                                     "symbol_limit": 120,
                                     "source_batch_symbols": 180,
@@ -1020,7 +7892,9 @@ class DailyPlanService:
                                     "selected_sample_count": 10,
                                     "selected_managed_win_rate": 60.0,
                                     "selected_managed_average_return": 4.37,
-                                    "evidence": "logs/range_lowvol_cyclical_rps75_band_rank_guard_140_probe_20260626.jsonl",
+                                    "best_execution_mode": "hold_until_exit",
+                                    "executed_replacement_events": 0,
+                                    "evidence": "logs/range_lowvol_cyclical_rps75_band_early_volume_replacement_140_20260626.jsonl",
                                 },
                                 "cursor_counter_evidence": {
                                     "window": "ranked cursor after 603696",
@@ -1030,14 +7904,25 @@ class DailyPlanService:
                                     "average_return_20d": -11.42,
                                     "evidence": "logs/range_lowvol_cyclical_rps75_band_rollover_probe_cursor_603696_20260625.jsonl",
                                 },
+                                "offset_counter_evidence": {
+                                    "window": "offset24 previous 24-anchor guard140",
+                                    "sample_count": 7,
+                                    "managed_win_rate": 28.57,
+                                    "managed_average_return": -1.40,
+                                    "selected_sample_count": 6,
+                                    "selected_managed_win_rate": 33.33,
+                                    "selected_managed_average_return": -0.32,
+                                    "replacement_comparable_events": 0,
+                                    "best_execution_mode": "hold_until_exit",
+                                    "evidence": "logs/range_lowvol_cyclical_rps75_band_offset24_replacement_140_20260626.jsonl",
+                                },
                             },
                             "blockers": [
                                 "SAMPLE_COUNT_PENDING",
                                 "SECTOR_GROUP_CONCENTRATION_HIGH",
-                                "PERIOD_STABILITY_SAMPLE_PENDING",
+                                "PERIOD_STABILITY_FAILED",
                                 "REGIME_STABILITY_SAMPLE_PENDING",
-                                "CAPITAL_RANK_REWORK_PENDING",
-                                "SAME_SYMBOL_ROLLOVER_RULE_PENDING",
+                                "CANDIDATE_REWORK_REQUIRED",
                             ],
                         },
                     },
@@ -1052,21 +7937,555 @@ class DailyPlanService:
                     {
                         "candidate_key": "EXPANSION_ELECTRICAL_CORE_PULLBACK",
                         "candidate_type": "COMPLEMENTARY_SECTOR_RESEARCH",
-                        "evidence_role": "EXPAND_SAMPLE",
-                        "status": "RECENT_SAMPLE_PENDING",
-                        "sample_count": 0,
-                        "managed_win_rate": None,
-                        "managed_average_return": None,
-                        "recent_window": "2024-10+ offset12 12-anchor probe",
-                        "decision": "EXPAND_RECENT_ANCHOR_OR_SYMBOL_COVERAGE",
-                        "next_action": "EXPAND_RECENT_ANCHOR_OR_SYMBOL_COVERAGE",
-                        "evidence": "logs/sector_rotation_electrical_expansion_probe_offset12_20260625.jsonl",
+                        "evidence_role": "SECTOR_ROUTE_PAPER_OBSERVATION",
+                        "status": "FILTERED_PAPER_PATH_EXPANDED_CAPACITY_PENDING",
+                        "sample_count": 31,
+                        "managed_win_rate": 61.29,
+                        "managed_average_return": 20.40,
+                        "recent_window": "2026-04-07..2026-05-19 plus exact-anchor-expanded WEAK sector-route paper replay",
+                        "decision": "KEEP_FILTERED_SELECTOR_IN_NON_OFFICIAL_PAPER_OBSERVATION",
+                        "next_action": "TEST_FILTERED_SECTOR_ROUTE_CAPACITY_SENSITIVITY_AND_REPLACEMENT_RULE",
+                        "evidence": "logs/sector_route_filtered_capacity_exit_variants_20260626.jsonl",
                         "counter_evidence": {
-                            "window": "2024-10+ first 12-anchor probe",
-                            "sample_count": 12,
-                            "managed_win_rate": 66.67,
-                            "managed_average_return": 6.62,
-                            "evidence": "logs/complementary_candidates_breadth_probe_summary_after_counts_20260625.jsonl",
+                            "sector_route_paper_observation": {
+                                "status": "EXPANDED_NON_OFFICIAL",
+                                "sample_count": 24,
+                                "matured_count": 24,
+                                "managed_win_rate": 41.67,
+                                "managed_average_return": 1.41,
+                                "average_return_20d": 8.19,
+                                "rank_modes": [
+                                    "core_group_priority",
+                                    "cyclical_medical_manufacturing_priority",
+                                    "sector_visible_score",
+                                    "sector_strength_only",
+                                ],
+                                "sector_group_counts": {
+                                    "先进制造": 8,
+                                    "科技成长": 7,
+                                    "周期资源": 5,
+                                    "公用运输": 1,
+                                    "医药健康": 1,
+                                    "综合行业": 1,
+                                    "金融地产": 1,
+                                },
+                                "route_segments": {
+                                    "REPAIR": {
+                                        "sample_count": 6,
+                                        "managed_win_rate": 50.0,
+                                        "managed_average_return": 3.65,
+                                        "average_return_20d": -4.23,
+                                    },
+                                    "HOT": {
+                                        "sample_count": 2,
+                                        "managed_win_rate": 0.0,
+                                        "managed_average_return": -7.50,
+                                        "average_return_20d": -4.03,
+                                    },
+                                    "WEAK": {
+                                        "sample_count": 16,
+                                        "managed_win_rate": 43.75,
+                                        "managed_average_return": 1.69,
+                                        "average_return_20d": 14.37,
+                                    },
+                                },
+                                "rank_mode_segments": {
+                                    "cyclical_medical_manufacturing_priority": {
+                                        "sample_count": 6,
+                                        "managed_win_rate": 66.67,
+                                        "managed_average_return": 6.50,
+                                    },
+                                    "sector_strength_only": {
+                                        "sample_count": 2,
+                                        "managed_win_rate": 100.0,
+                                        "managed_average_return": 13.50,
+                                    },
+                                    "core_group_priority": {
+                                        "sample_count": 8,
+                                        "managed_win_rate": 25.0,
+                                        "managed_average_return": -2.25,
+                                    },
+                                    "sector_visible_score": {
+                                        "sample_count": 8,
+                                        "managed_win_rate": 25.0,
+                                        "managed_average_return": -1.76,
+                                    },
+                                },
+                                "forward_validation_eligible": False,
+                                "evidence": [
+                                    "logs/sector_route_paper_replay_20260202_20260210_exact_20260626.jsonl",
+                                    "logs/sector_route_paper_replay_expansion_exact_20260626.jsonl",
+                                    "logs/sector_route_paper_replay_weak_exact_20260626.jsonl",
+                                ],
+                            },
+                            "sector_route_exit_diagnostic": {
+                                "status": "FILTERED_SELECTOR_VARIANT_READY",
+                                "sample_count": 24,
+                                "best_variant": "observe_20d_time_exit",
+                                "all_routes": {
+                                    "current_fixed_stop_take": {
+                                        "sample_count": 24,
+                                        "win_rate": 41.67,
+                                        "average_return": 1.21,
+                                        "average_mae_pct": -5.94,
+                                        "worst_mae_pct": -13.30,
+                                        "average_holding_days": 6.33,
+                                        "exit_breakdown": {
+                                            "STOP_LOSS": 13,
+                                            "TAKE_PROFIT_1": 10,
+                                            "TIME_EXIT": 1,
+                                        },
+                                    },
+                                    "observe_20d_time_exit": {
+                                        "sample_count": 24,
+                                        "win_rate": 50.0,
+                                        "average_return": 7.97,
+                                        "average_mae_pct": -11.74,
+                                        "worst_mae_pct": -31.91,
+                                        "average_holding_days": 20.0,
+                                        "average_return_per_holding_day": 0.40,
+                                        "max_concurrent_positions": 10,
+                                        "capacity_exceeded_days": 103,
+                                        "capacity_status": "CAPACITY_EXCEEDED",
+                                        "exit_breakdown": {"TIME_EXIT": 24},
+                                    },
+                                    "observe_cat_stop_15_time_exit": {
+                                        "sample_count": 24,
+                                        "win_rate": 41.67,
+                                        "average_return": 6.00,
+                                        "average_mae_pct": -9.61,
+                                        "worst_mae_pct": -19.44,
+                                        "average_holding_days": 16.21,
+                                        "max_concurrent_positions": 9,
+                                        "capacity_exceeded_days": 85,
+                                        "capacity_status": "CAPACITY_EXCEEDED",
+                                        "exit_breakdown": {"STOP_LOSS": 8, "TIME_EXIT": 16},
+                                    },
+                                    "observe_cat_stop_18_time_exit": {
+                                        "sample_count": 24,
+                                        "win_rate": 45.83,
+                                        "average_return": 6.33,
+                                        "average_mae_pct": -10.29,
+                                        "worst_mae_pct": -21.24,
+                                        "average_holding_days": 17.33,
+                                        "exit_breakdown": {"STOP_LOSS": 7, "TIME_EXIT": 17},
+                                    },
+                                    "wide_stop_12_take_current": {
+                                        "sample_count": 24,
+                                        "win_rate": 50.0,
+                                        "average_return": 1.06,
+                                    },
+                                    "profit_protect_trailing_8": {
+                                        "sample_count": 24,
+                                        "win_rate": 50.0,
+                                        "average_return": 0.03,
+                                    },
+                                },
+                                "weak_route": {
+                                    "current_fixed_stop_take": {
+                                        "sample_count": 16,
+                                        "win_rate": 43.75,
+                                        "average_return": 1.48,
+                                        "average_mae_pct": -5.35,
+                                        "worst_mae_pct": -13.30,
+                                        "average_holding_days": 4.94,
+                                        "exit_breakdown": {"STOP_LOSS": 9, "TAKE_PROFIT_1": 7},
+                                    },
+                                    "observe_20d_time_exit": {
+                                        "sample_count": 16,
+                                        "win_rate": 56.25,
+                                        "average_return": 14.14,
+                                        "average_mae_pct": -11.08,
+                                        "worst_mae_pct": -31.91,
+                                        "average_holding_days": 20.0,
+                                        "average_return_per_holding_day": 0.71,
+                                        "max_concurrent_positions": 10,
+                                        "capacity_exceeded_days": 62,
+                                        "capacity_status": "CAPACITY_EXCEEDED",
+                                        "exit_breakdown": {"TIME_EXIT": 16},
+                                    },
+                                    "observe_cat_stop_15_time_exit": {
+                                        "sample_count": 16,
+                                        "win_rate": 50.0,
+                                        "average_return": 11.79,
+                                        "average_mae_pct": -9.42,
+                                        "worst_mae_pct": -19.44,
+                                        "average_holding_days": 16.75,
+                                        "max_concurrent_positions": 9,
+                                        "capacity_exceeded_days": 49,
+                                        "capacity_status": "CAPACITY_EXCEEDED",
+                                        "exit_breakdown": {"STOP_LOSS": 5, "TIME_EXIT": 11},
+                                    },
+                                    "observe_cat_stop_18_time_exit": {
+                                        "sample_count": 16,
+                                        "win_rate": 50.0,
+                                        "average_return": 10.85,
+                                        "average_mae_pct": -10.07,
+                                        "worst_mae_pct": -21.24,
+                                        "average_holding_days": 17.25,
+                                        "exit_breakdown": {"STOP_LOSS": 5, "TIME_EXIT": 11},
+                                    },
+                                    "wide_stop_12_take_current": {
+                                        "sample_count": 16,
+                                        "win_rate": 56.25,
+                                        "average_return": 2.39,
+                                    },
+                                },
+                                "portfolio_occupancy": {
+                                    "capacity": 3,
+                                    "weak_observe_cat_stop_15_status": "CAPACITY_EXCEEDED",
+                                    "weak_observe_cat_stop_15_max_concurrent_positions": 9,
+                                    "weak_observe_cat_stop_15_capacity_exceeded_days": 49,
+                                    "weak_group_capacity_notes": {
+                                        "科技成长": {
+                                            "sample_count": 6,
+                                            "average_return": 9.59,
+                                            "max_concurrent_positions": 3,
+                                            "capacity_status": "CAPACITY_FULL_AT_PEAK",
+                                        },
+                                        "先进制造": {
+                                            "sample_count": 5,
+                                            "average_return": 7.28,
+                                            "max_concurrent_positions": 3,
+                                            "capacity_status": "CAPACITY_FULL_AT_PEAK",
+                                        },
+                                        "周期资源": {
+                                            "sample_count": 3,
+                                            "average_return": 4.90,
+                                            "max_concurrent_positions": 2,
+                                            "capacity_status": "CAPACITY_OK",
+                                        },
+                                    },
+                                    "interpretation": "Full WEAK route observation exceeds current 3-position capacity. A simple score-ordered capacity selector fixes overlap but does not preserve enough win-rate quality.",
+                                },
+                                "capacity_selector": {
+                                    "selection_rule": "signal_date ascending, route_rank_score descending, skip candidate when any holding day would exceed current maximum_recommendations=3",
+                                    "weak_observe_cat_stop_15_time_exit": {
+                                        "capacity": 3,
+                                        "selected_sample_count": 6,
+                                        "skipped_sample_count": 10,
+                                        "skipped_reasons": {"CAPACITY_FULL": 10},
+                                        "selected_win_rate": 33.33,
+                                        "selected_average_return": 6.19,
+                                        "selected_average_mae_pct": -11.81,
+                                        "selected_worst_mae_pct": -17.27,
+                                        "selected_average_holding_days": 16.33,
+                                        "selected_total_holding_days": 149,
+                                        "selected_max_concurrent_positions": 3,
+                                        "selected_capacity_exceeded_days": 0,
+                                        "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
+                                        "selected_exit_breakdown": {"STOP_LOSS": 2, "TIME_EXIT": 4},
+                                    },
+                                    "weak_observe_20d_time_exit": {
+                                        "capacity": 3,
+                                        "selected_sample_count": 6,
+                                        "skipped_sample_count": 10,
+                                        "selected_win_rate": 33.33,
+                                        "selected_average_return": 6.98,
+                                        "selected_average_mae_pct": -14.92,
+                                        "selected_worst_mae_pct": -31.91,
+                                        "selected_max_concurrent_positions": 3,
+                                        "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
+                                    },
+                                    "weak_current_fixed_stop_take": {
+                                        "capacity": 3,
+                                        "selected_sample_count": 15,
+                                        "skipped_sample_count": 1,
+                                        "selected_win_rate": 46.67,
+                                        "selected_average_return": 2.09,
+                                        "selected_average_holding_days": 4.73,
+                                        "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
+                                    },
+                                    "all_routes_observe_cat_stop_15_time_exit": {
+                                        "capacity": 3,
+                                        "selected_sample_count": 9,
+                                        "skipped_sample_count": 15,
+                                        "selected_win_rate": 33.33,
+                                        "selected_average_return": 4.14,
+                                        "selected_average_mae_pct": -10.36,
+                                        "selected_worst_mae_pct": -17.27,
+                                        "selected_max_concurrent_positions": 3,
+                                        "selected_capacity_exceeded_days": 0,
+                                        "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
+                                    },
+                                    "interpretation": "Top-capacity selection solves portfolio overlap but over-selects early weak rows; WEAK cat_stop_15 falls from 50.00% full-sample win rate to 33.33% selected win rate, so it is not eligible for shadow or Daily Plan action.",
+                                },
+                                "selector_variants": {
+                                    "status": "FILTERED_PAPER_PATH_STARTED",
+                                    "tested_selectors": [
+                                        "rank_mode_sector_strength_only",
+                                        "rank_mode_sector_visible_score",
+                                        "sector_group_cyclical_resources",
+                                        "sector_group_advanced_manufacturing",
+                                        "sector_group_growth",
+                                        "sector_groups_cyclical_advanced",
+                                        "sector_groups_core_three",
+                                        "visible_score_core_three",
+                                        "cyclical_priority_cyclical_advanced",
+                                    ],
+                                    "preferred_variant": "sector_groups_cyclical_advanced + observe_cat_stop_15_time_exit",
+                                    "weak_cyclical_advanced_cat_stop_15": {
+                                        "candidate_sample_count": 8,
+                                        "selected_sample_count": 5,
+                                        "skipped_sample_count": 3,
+                                        "selected_win_rate": 60.0,
+                                        "selected_average_return": 12.51,
+                                        "selected_average_mae_pct": -10.41,
+                                        "selected_worst_mae_pct": -16.84,
+                                        "selected_average_holding_days": 17.60,
+                                        "selected_max_concurrent_positions": 3,
+                                        "selected_capacity_exceeded_days": 0,
+                                        "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
+                                        "selected_exit_breakdown": {"STOP_LOSS": 1, "TIME_EXIT": 4},
+                                    },
+                                    "all_routes_cyclical_advanced_cat_stop_15": {
+                                        "candidate_sample_count": 13,
+                                        "selected_sample_count": 8,
+                                        "skipped_sample_count": 5,
+                                        "selected_win_rate": 62.5,
+                                        "selected_average_return": 9.37,
+                                        "selected_average_mae_pct": -8.54,
+                                        "selected_worst_mae_pct": -16.84,
+                                        "selected_average_holding_days": 18.50,
+                                        "selected_max_concurrent_positions": 3,
+                                        "selected_capacity_exceeded_days": 0,
+                                        "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
+                                        "selected_exit_breakdown": {"STOP_LOSS": 1, "TIME_EXIT": 7},
+                                    },
+                                    "filtered_paper_path": {
+                                        "replay_filter": {
+                                            "allowed_route_regimes": ["WEAK"],
+                                            "allowed_sector_groups": ["先进制造", "周期资源"],
+                                            "rank_mode_override": "sector_visible_score",
+                                            "exit_rule": "observe_cat_stop_15_time_exit",
+                                            "forward_validation_eligible": False,
+                                        },
+                                        "replay_log": "logs/sector_route_filtered_cyclical_advanced_catstop15_replay_20260626.jsonl",
+                                        "expansion_log": "logs/sector_route_filtered_cyclical_advanced_catstop15_expansion_20260626.jsonl",
+                                        "diagnostic_log": "logs/sector_route_filtered_paper_diagnostic_cyclical_advanced_expanded_20260626.jsonl",
+                                        "matured_sample_count": 31,
+                                        "sector_group_counts": {"先进制造": 15, "周期资源": 16},
+                                        "signal_date_count": 16,
+                                        "diagnostic_decision": {
+                                            "status": "FILTERED_PAPER_PATH_EXPAND_SAMPLE",
+                                            "blockers": [
+                                                "CAPACITY_SAMPLE_PENDING",
+                                                "FULL_PATH_CAPACITY_EXCEEDED",
+                                            ],
+                                            "minimum_full_sample_count": 24,
+                                            "minimum_capacity_selected_count": 12,
+                                            "minimum_signal_date_count": 12,
+                                            "capacity_win_rate_gate": 55.0,
+                                            "capacity_average_return_gate": 6.0,
+                                            "worst_mae_floor": -20.0,
+                                        },
+                                        "full_path_metrics": {
+                                            "sample_count": 31,
+                                            "win_rate": 61.29,
+                                            "average_return": 20.40,
+                                            "average_mae_pct": -7.90,
+                                            "worst_mae_pct": -16.84,
+                                            "average_holding_days": 19.03,
+                                            "max_concurrent_positions": 18,
+                                            "capacity_exceeded_days": 55,
+                                            "capacity_status": "CAPACITY_EXCEEDED",
+                                            "exit_breakdown": {"STOP_LOSS": 4, "TIME_EXIT": 27},
+                                        },
+                                        "capacity_selected_metrics": {
+                                            "capacity": 3,
+                                            "candidate_sample_count": 31,
+                                            "selected_sample_count": 7,
+                                            "skipped_sample_count": 24,
+                                            "skipped_reasons": {"CAPACITY_FULL": 24},
+                                            "selected_win_rate": 85.71,
+                                            "selected_average_return": 30.00,
+                                            "selected_average_mae_pct": -6.60,
+                                            "selected_worst_mae_pct": -13.29,
+                                            "selected_average_holding_days": 20.0,
+                                            "selected_max_concurrent_positions": 3,
+                                            "selected_capacity_exceeded_days": 0,
+                                            "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
+                                            "selected_exit_breakdown": {"TIME_EXIT": 6},
+                                        },
+                                        "capacity_exit_variants": {
+                                            "cat_stop_15_time_exit_10d": {
+                                                "selected_sample_count": 10,
+                                                "selected_win_rate": 70.0,
+                                                "selected_average_return": 12.04,
+                                                "selected_worst_mae_pct": -16.84,
+                                                "selected_average_holding_days": 9.8,
+                                                "selected_capacity_exceeded_days": 0,
+                                                "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
+                                            },
+                                            "cat_stop_15_time_exit_12d": {
+                                                "selected_sample_count": 10,
+                                                "selected_win_rate": 70.0,
+                                                "selected_average_return": 9.58,
+                                                "selected_worst_mae_pct": -16.84,
+                                                "selected_average_holding_days": 11.6,
+                                                "selected_capacity_exceeded_days": 0,
+                                                "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
+                                            },
+                                            "cat_stop_15_time_exit_15d": {
+                                                "selected_sample_count": 8,
+                                                "selected_win_rate": 50.0,
+                                                "selected_average_return": 9.43,
+                                                "selected_worst_mae_pct": -16.84,
+                                                "selected_average_holding_days": 13.38,
+                                                "selected_capacity_exceeded_days": 0,
+                                            },
+                                            "profit_protect_trailing_8": {
+                                                "selected_sample_count": 15,
+                                                "selected_win_rate": 60.0,
+                                                "selected_average_return": -0.06,
+                                                "selected_worst_mae_pct": -10.46,
+                                                "selected_average_holding_days": 4.4,
+                                                "selected_exit_breakdown": {"STOP_LOSS": 6, "TRAILING_STOP": 9},
+                                                "rejection_reason": "样本数达标但收益被过早 trailing/stop 抹平，不采纳为容量修复。",
+                                            },
+                                            "diagnostic_log": "logs/sector_route_filtered_capacity_exit_variants_20260626.jsonl",
+                                            "interpretation": "10/12 日 cat_stop_15 time-exit 能把容量选中样本从 7 提高到 10，并保持 70% 胜率和 +9% 到 +12% 均收，但仍未达到 12 条容量样本门槛；trailing 8 虽有 15 条样本但均收接近 0，明确否决。",
+                                        },
+                                        "interpretation": "Exact-anchor replay fixed a sampled-anchor blind spot and expanded the filtered path to 31 mature historical rows across 16 signal dates. Full-sample/date blockers are cleared; short exit windows partially release capacity but still do not reach 12 selected samples under 3 slots, so the next test should validate 4-slot/sector-sleeve capacity sensitivity or replacement rules instead of adopting trailing exits.",
+                                    },
+                                    "small_sample_positive_controls": {
+                                        "weak_sector_visible_score_cat_stop_15": {
+                                            "candidate_sample_count": 4,
+                                            "selected_sample_count": 3,
+                                            "selected_win_rate": 100.0,
+                                            "selected_average_return": 49.30,
+                                            "selected_worst_mae_pct": -8.23,
+                                            "sample_warning": "Too small and dominated by one large winner; use as rank-mode clue only.",
+                                        },
+                                        "weak_sector_strength_only_cat_stop_15": {
+                                            "candidate_sample_count": 2,
+                                            "selected_sample_count": 2,
+                                            "selected_win_rate": 100.0,
+                                            "selected_average_return": 51.10,
+                                            "sample_warning": "Only 2 samples; not eligible as standalone sleeve.",
+                                        },
+                                    },
+                                    "interpretation": "Filtering to cyclical resources + advanced manufacturing before capacity selection recovered a usable non-official paper path. Exact-anchor expansion has 31 mature rows and enough signal-date diversity; 10/12 日短窗口改善容量但未过 12 条门槛，trailing 8 收益失败，所以下一轮应测试 sleeve capacity sensitivity 或替换规则。",
+                                },
+                                "interpretation": "WEAK sector-route signal quality is not dead, but pure observation-window exit buys return with high MAE and full 20-day capital occupancy. Simple top-capacity selection failed; filtered cyclicals + advanced manufacturing cat_stop_15 paper replay is now auditable and positive, but still research-only until capacity stability and sample count are expanded.",
+                                "forward_validation_eligible": False,
+                                "evidence": [
+                                    "logs/sector_route_exit_diagnostic_weak_20260626.jsonl",
+                                    "logs/sector_route_exit_diagnostic_all_20260626.jsonl",
+                                    "logs/sector_route_exit_risk_diagnostic_weak_20260626.jsonl",
+                                    "logs/sector_route_exit_risk_diagnostic_all_20260626.jsonl",
+                                    "logs/sector_route_exit_catstop_diagnostic_weak_20260626.jsonl",
+                                    "logs/sector_route_exit_catstop_diagnostic_all_20260626.jsonl",
+                                    "logs/sector_route_exit_occupancy_diagnostic_weak_20260626.jsonl",
+                                    "logs/sector_route_exit_occupancy_diagnostic_all_20260626.jsonl",
+                                    "logs/sector_route_exit_capacity_selector_weak_20260626.jsonl",
+                                    "logs/sector_route_exit_capacity_selector_all_20260626.jsonl",
+                                    "logs/sector_route_exit_selector_variants_weak_20260626.jsonl",
+                                    "logs/sector_route_exit_selector_variants_all_20260626.jsonl",
+                                    "logs/sector_route_filtered_cyclical_advanced_catstop15_replay_20260626.jsonl",
+                                    "logs/sector_route_filtered_cyclical_advanced_catstop15_expansion_20260626.jsonl",
+                                    "logs/sector_route_filtered_paper_diagnostic_cyclical_advanced_20260626.jsonl",
+                                    "logs/sector_route_filtered_paper_diagnostic_cyclical_advanced_expanded_20260626.jsonl",
+                                    "logs/sector_route_filtered_capacity_exit_variants_20260626.jsonl",
+                                ],
+                            },
+                            "sector_routing_recent24": {
+                                "diagnostic_key": "SECTOR_ROUTING_DIAGNOSTIC",
+                                "status": "SECTOR_ROUTING_ROUTE_CANDIDATE",
+                                "best_rank_mode": "cyclical_medical_manufacturing_priority",
+                                "group_sample_count": 216,
+                                "selected_group_count": 48,
+                                "selected_managed_win_rate": 60.42,
+                                "selected_managed_average_return": 1.36,
+                                "selected_win_rate_20d": 60.42,
+                                "selected_average_return_20d": 1.70,
+                                "positive_sector_groups": ["先进制造", "医药健康", "周期资源"],
+                                "top_selected_sector_group": {
+                                    "sector_group": "周期资源",
+                                    "selected_sample_count": 19,
+                                    "selected_managed_win_rate": 73.68,
+                                    "selected_managed_average_return": 3.14,
+                                },
+                                "evidence": "logs/sector_routing_diagnostic_rank_variants_recent24_20260626.jsonl",
+                            },
+                            "sector_routing_offset12": {
+                                "diagnostic_key": "SECTOR_ROUTING_DIAGNOSTIC",
+                                "status": "SECTOR_ROUTING_ROUTE_CANDIDATE",
+                                "best_rank_mode": "sector_visible_score",
+                                "group_sample_count": 216,
+                                "selected_group_count": 48,
+                                "selected_managed_win_rate": 68.75,
+                                "selected_managed_average_return": 3.12,
+                                "selected_win_rate_20d": 66.67,
+                                "selected_average_return_20d": 4.98,
+                                "positive_sector_groups": ["先进制造", "公用运输", "农业基础", "医药健康", "周期资源", "综合行业"],
+                                "top_selected_sector_group": {
+                                    "sector_group": "农业基础",
+                                    "selected_sample_count": 11,
+                                    "selected_managed_win_rate": 72.73,
+                                    "selected_managed_average_return": 6.11,
+                                },
+                                "evidence": "logs/sector_routing_diagnostic_rank_variants_offset12_20260626.jsonl",
+                            },
+                            "electrical_legacy_window": {
+                                "window": "2024-10+ first 12-anchor probe",
+                                "sample_count": 9,
+                                "managed_win_rate": 77.78,
+                                "managed_average_return": 8.98,
+                                "blockers": [
+                                    "SAMPLE_COUNT_PENDING",
+                                    "SYMBOL_CONCENTRATION_HIGH",
+                                    "SECTOR_GROUP_CONCENTRATION_HIGH",
+                                ],
+                                "evidence": "logs/complementary_candidates_electrical_20260624.jsonl",
+                            },
+                            "electrical_recent_window": {
+                                "window": "2024-10+ offset12 24-anchor probe",
+                                "sample_count": 0,
+                                "evidence": "logs/sector_rotation_electrical_expansion_probe_offset12_20260625.jsonl",
+                            },
+                            "advanced_manufacturing_rs90_candidate": {
+                                "candidate_key": "EXPANSION_ADVANCED_MANUFACTURING_RS90_PULLBACK",
+                                "status": "REJECTED_BY_OFFSET_WINDOW",
+                                "recent_sample_count": 10,
+                                "recent_managed_win_rate": 60.0,
+                                "recent_managed_average_return": 4.93,
+                                "recent_selected_sample_count": 6,
+                                "recent_selected_managed_win_rate": 50.0,
+                                "recent_selected_managed_average_return": 3.20,
+                                "offset12_sample_count": 14,
+                                "offset12_managed_win_rate": 21.43,
+                                "offset12_managed_average_return": -3.05,
+                                "offset12_selected_sample_count": 7,
+                                "offset12_selected_managed_win_rate": 42.86,
+                                "offset12_selected_managed_average_return": 0.29,
+                                "recent_evidence": "logs/sector_rotation_advanced_manufacturing_rs90_probe_20260626.jsonl",
+                                "offset12_evidence": "logs/sector_rotation_advanced_manufacturing_rs90_offset12_20260626.jsonl",
+                            },
+                            "sector_group_momentum_lowvol_candidate": {
+                                "candidate_key": "EXPANSION_SECTOR_GROUP_MOMENTUM_LOWVOL_PULLBACK",
+                                "status": "REJECTED_BY_OFFSET_WINDOW",
+                                "recent_sample_count": 2,
+                                "recent_managed_win_rate": 100.0,
+                                "recent_managed_average_return": 11.37,
+                                "recent_selected_sample_count": 2,
+                                "recent_selected_managed_win_rate": 100.0,
+                                "recent_selected_managed_average_return": 11.37,
+                                "offset12_sample_count": 7,
+                                "offset12_managed_win_rate": 28.57,
+                                "offset12_managed_average_return": -3.66,
+                                "offset12_selected_sample_count": 6,
+                                "offset12_selected_managed_win_rate": 33.33,
+                                "offset12_selected_managed_average_return": -2.92,
+                                "recent_evidence": "logs/sector_rotation_group_momentum_lowvol_probe_20260626.jsonl",
+                                "offset12_evidence": "logs/sector_rotation_group_momentum_lowvol_offset12_20260626.jsonl",
+                            },
+                            "blockers": [
+                                "SYMBOL_LEVEL_SECTOR_CANDIDATE_FAILED",
+                                "SECTOR_ROUTE_PAPER_QUALITY_FAILED",
+                                "FILTERED_SECTOR_ROUTE_CAPACITY_STABILITY_PENDING",
+                                "FILTERED_SECTOR_ROUTE_REPLACEMENT_RULE_PENDING",
+                            ],
                         },
                     },
                 ],
@@ -1093,6 +8512,7 @@ class DailyPlanService:
                     "production_ready": key in production_strategy_keys,
                     "research_observation": key in research_observation_keys,
                     "trial_candidate": key in trial_candidate_keys,
+                    "research_recommendation": key in research_recommendation_keys,
                     "shadow_gate": gate.get("shadow_gate"),
                     "walk_forward_status": gate.get("walk_forward_status"),
                     "capital_gate_status": gate.get("capital_gate_status"),
@@ -1120,6 +8540,10 @@ class DailyPlanService:
                 strategy["research_observation"] and route_regime in (strategy.get("allowed_route_regimes") or [])
                 for strategy in strategies
             )
+            research_recommendation_ready = any(
+                strategy["research_recommendation"] and route_regime in (strategy.get("allowed_route_regimes") or [])
+                for strategy in strategies
+            )
             if role == "DEFENSIVE":
                 status = "MARKET_BLOCKED" if market_blocked else "DEFENSIVE_GUARD_READY"
                 next_action = "RUN_HOLDING_AND_OBSERVATION_ONLY" if market_blocked else "KEEP_MARKET_GATE_ACTIVE"
@@ -1132,6 +8556,9 @@ class DailyPlanService:
             elif production_route_ready:
                 status = "PRODUCTION_ROUTE_READY"
                 next_action = "SCAN_PRODUCTION_CANDIDATES"
+            elif research_recommendation_ready:
+                status = "RESEARCH_RECOMMENDATION_ROUTE_READY"
+                next_action = "SCAN_RESEARCH_TRIAL_CANDIDATES"
             elif trial_route_ready:
                 status = "TRIAL_ROUTE_READY"
                 next_action = "ACCUMULATE_PAPER_FORWARD_SAMPLES"
@@ -1334,6 +8761,7 @@ class DailyPlanService:
                 sector_pct[position.sector] = sector_pct.get(position.sector, 0.0) + float(position.position_pct or 0)
         remaining_slots = max(0, MAX_POSITIONS - len(open_positions))
         available_pct = max(0.0, 100.0 - used_position_pct)
+        recommendation_limit = self._candidate_recommendation_limit(candidates)
         selected = []
         blocked = []
         planned_sector_pct = dict(sector_pct)
@@ -1343,7 +8771,7 @@ class DailyPlanService:
             reason = None
             if symbol.symbol in held_symbols:
                 reason = "已持有该标的，优先执行持仓动作"
-            elif len(selected) >= min(self.engine.profile.selection.maximum_recommendations, remaining_slots):
+            elif len(selected) >= min(recommendation_limit, remaining_slots):
                 reason = "持仓数量已达当日可新增上限"
             elif planned_pct > available_pct - sum(self._planned_position_pct(row[2]) for row in selected):
                 reason = "剩余可用仓位不足"
@@ -1362,11 +8790,32 @@ class DailyPlanService:
             "remaining_slots": remaining_slots,
             "used_position_pct": used_position_pct,
             "available_position_pct": available_pct,
+            "daily_recommendation_limit": recommendation_limit,
+            "production_recommendation_limit": self.engine.profile.selection.maximum_recommendations,
+            "research_recommendation_limit": self._research_recommendation_limit(),
             "max_single_position_pct": MAX_SINGLE_POSITION_PCT,
             "max_sector_position_pct": MAX_SECTOR_POSITION_PCT,
             "hold_scores": [self._hold_score(position, strategy_gates=strategy_gates) for position in open_positions],
             "switch_candidates": self._switch_candidates(candidates, open_positions, strategy_gates),
         }
+
+    def _candidate_recommendation_limit(self, candidates: list[tuple]) -> int:
+        production_limit = int(self.engine.profile.selection.maximum_recommendations or 0)
+        if not candidates:
+            return production_limit
+        has_production = any(len(item) >= 6 and item[5] == "PRODUCTION" for item in candidates)
+        if has_production:
+            return production_limit
+        has_research_trial = any(len(item) >= 6 and item[5] == "RESEARCH_TRIAL" for item in candidates)
+        if has_research_trial:
+            return max(production_limit, self._research_recommendation_limit())
+        return production_limit
+
+    def _research_recommendation_limit(self) -> int:
+        return max(
+            int(self.engine.profile.selection.maximum_recommendations or 0),
+            self.RESEARCH_TRIAL_RECOMMENDATION_LIMIT,
+        )
 
     def _capital_actions_for_candidates(self, selected: list[tuple], portfolio_gate: dict) -> dict[str, dict]:
         switch_by_symbol = {
@@ -1669,6 +9118,7 @@ class DailyPlanService:
         symbol_after: str | None = None,
         symbol_limit: int | None = None,
         time_budget_seconds: float | None = None,
+        allowed_route_regimes: set[str] | None = None,
     ) -> dict[str, Any]:
         counts = (
             select(DailyBarRecord.symbol, func.count(DailyBarRecord.id).label("bars"))
@@ -1828,6 +9278,7 @@ class DailyPlanService:
         symbol_after: str | None = None,
         symbol_limit: int | None = None,
         time_budget_seconds: float | None = None,
+        allowed_route_regimes: set[str] | None = None,
     ) -> dict[str, Any]:
         query = (
             select(DailyBarRecord.trade_date)
@@ -1861,6 +9312,7 @@ class DailyPlanService:
                 symbol_after=symbol_after,
                 symbol_limit=symbol_limit,
                 time_budget_seconds=time_budget_seconds,
+                allowed_route_regimes=allowed_route_regimes,
             )
             created_rows = self.db.scalars(
                 select(TradeThesisRecord).where(
@@ -1917,6 +9369,7 @@ class DailyPlanService:
             "symbol_after": symbol_after,
             "symbol_limit": symbol_limit,
             "time_budget_seconds": time_budget_seconds,
+            "allowed_route_regimes": sorted(allowed_route_regimes) if allowed_route_regimes else None,
             "next_symbol_after": rows[-1].get("next_symbol_after") if rows else None,
             "time_budget_reached": any(row.get("time_budget_reached") for row in rows),
             "date_count": len(dates),
@@ -2060,6 +9513,370 @@ class DailyPlanService:
             "next_offset": offset + len(target_rows) if offset + len(target_rows) < len(selected_rows) else None,
         }
 
+    def replay_sector_route_paper_observations(
+        self,
+        *,
+        start: date | None = None,
+        end: date | None = None,
+        limit: int = 12,
+        reason: str = "SECTOR_ROUTE_HISTORICAL_REPLAY",
+        symbol_after: str | None = None,
+        symbol_limit: int | None = None,
+        time_budget_seconds: float | None = None,
+        allowed_route_regimes: set[str] | None = None,
+        allowed_sector_groups: set[str] | None = None,
+        rank_mode_override: str | None = None,
+        exit_rule: str | None = None,
+    ) -> dict[str, Any]:
+        query = (
+            select(DailyBarRecord.trade_date)
+            .where(DailyBarRecord.quality_status == "VALID")
+            .distinct()
+            .order_by(DailyBarRecord.trade_date.desc())
+        )
+        if start is not None:
+            query = query.where(DailyBarRecord.trade_date >= start)
+        if end is not None:
+            query = query.where(DailyBarRecord.trade_date <= end)
+        dates = list(self.db.scalars(query).all())
+        if limit > 0:
+            dates = dates[:limit]
+        dates = list(reversed(dates))
+        rows = []
+        total_created = 0
+        total_retained = 0
+        sector_group_counts: dict[str, int] = {}
+        rank_modes = set()
+        for signal_date in dates:
+            result = self._sector_route_paper_observations(
+                signal_date,
+                reason=reason,
+                symbol_after=symbol_after,
+                symbol_limit=symbol_limit,
+                time_budget_seconds=time_budget_seconds,
+                allowed_route_regimes=allowed_route_regimes,
+                allowed_sector_groups=allowed_sector_groups,
+                rank_mode_override=rank_mode_override,
+                exit_rule=exit_rule,
+            )
+            total_created += int(result.get("created") or 0)
+            total_retained += int(result.get("retained") or 0)
+            if result.get("rank_mode"):
+                rank_modes.add(str(result.get("rank_mode")))
+            for sector_group in result.get("sector_groups") or []:
+                sector_group_counts[sector_group] = sector_group_counts.get(sector_group, 0) + 1
+            rows.append(result)
+            if result.get("next_symbol_after") or result.get("time_budget_reached"):
+                break
+        return {
+            "status": "COMPLETED",
+            "start": start,
+            "end": end,
+            "limit": limit,
+            "reason": reason,
+            "symbol_after": symbol_after,
+            "symbol_limit": symbol_limit,
+            "time_budget_seconds": time_budget_seconds,
+            "allowed_route_regimes": sorted(allowed_route_regimes) if allowed_route_regimes else None,
+            "allowed_sector_groups": sorted(allowed_sector_groups) if allowed_sector_groups else None,
+            "rank_mode_override": rank_mode_override,
+            "exit_rule": exit_rule,
+            "next_symbol_after": rows[-1].get("next_symbol_after") if rows else None,
+            "time_budget_reached": any(row.get("time_budget_reached") for row in rows),
+            "date_count": len(dates),
+            "created": total_created,
+            "retained": total_retained,
+            "rank_modes": sorted(rank_modes),
+            "sector_group_counts": dict(sorted(sector_group_counts.items())),
+            "dates": rows,
+        }
+
+    def _sector_route_paper_observations(
+        self,
+        signal_date: date,
+        *,
+        reason: str,
+        symbol_after: str | None = None,
+        symbol_limit: int | None = None,
+        time_budget_seconds: float | None = None,
+        allowed_route_regimes: set[str] | None = None,
+        allowed_sector_groups: set[str] | None = None,
+        rank_mode_override: str | None = None,
+        exit_rule: str | None = None,
+    ) -> dict[str, Any]:
+        diagnostic = StrategyResearchService(self.db).experiment_sector_routing_diagnostic(
+            max_symbols=symbol_limit or 180,
+            symbol_after=symbol_after,
+            anchor_count=self.engine.profile.research.anchor_count,
+            anchor_start=signal_date,
+            anchor_eval_limit=1,
+            exact_anchor_date=signal_date,
+            allowed_route_regimes=allowed_route_regimes,
+            time_budget_seconds=time_budget_seconds,
+            preload_cross_sections=0,
+        )
+        next_symbol_after = diagnostic.get("next_symbol_after") if diagnostic.get("time_budget_reached") else None
+        if diagnostic.get("status") != "COMPLETED":
+            return {
+                "signal_date": signal_date,
+                "status": diagnostic.get("status"),
+                "created": 0,
+                "retained": 0,
+                "selected_route_count": 0,
+                "rank_mode": None,
+                "sector_groups": [],
+                "allowed_sector_groups": sorted(allowed_sector_groups) if allowed_sector_groups else None,
+                "rank_mode": rank_mode_override,
+                "exit_rule": exit_rule,
+                "next_symbol_after": next_symbol_after,
+                "time_budget_reached": bool(diagnostic.get("time_budget_reached")),
+                "diagnostic_status": (diagnostic.get("decision") or {}).get("status"),
+                "diagnostic_sample_count": diagnostic.get("sample_count"),
+                "diagnostic_group_sample_count": diagnostic.get("group_sample_count"),
+                "diagnostic_allowed_route_regimes": diagnostic.get("allowed_route_regimes"),
+                "diagnostic_note": diagnostic.get("status"),
+                "diagnostic": diagnostic,
+            }
+        ranked = diagnostic.get("ranked_replay") or {}
+        rank_mode = str(rank_mode_override or ranked.get("rank_mode") or "sector_visible_score")
+        daily_routes = next(
+            (
+                item.get("routes") or []
+                for item in diagnostic.get("daily_routes") or []
+                if str(item.get("signal_date"))[:10] == signal_date.isoformat()
+            ),
+            [],
+        )
+        if allowed_sector_groups:
+            daily_routes = [
+                route
+                for route in daily_routes
+                if str(route.get("sector_group") or "UNKNOWN") in allowed_sector_groups
+            ]
+        selected_routes = sorted(
+            daily_routes,
+            key=lambda item: StrategyResearchService._sector_routing_rank_score(item, rank_mode=rank_mode),
+            reverse=True,
+        )[: int(diagnostic.get("top_sector_groups") or 2)]
+        diagnostic_note = None
+        if not daily_routes:
+            diagnostic_note = "NO_DAILY_ROUTES"
+        elif not selected_routes:
+            diagnostic_note = "NO_SELECTED_ROUTES_AFTER_FILTER"
+        created = 0
+        retained = 0
+        rows = []
+        skipped = []
+        for route in selected_routes:
+            representative = self._sector_route_representative(route)
+            if representative is None:
+                skipped.append(
+                    {
+                        "sector_group": route.get("sector_group"),
+                        "reason": "NO_VISIBLE_REPRESENTATIVE",
+                    }
+                )
+                continue
+            symbol = self.db.scalar(
+                select(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol == representative["symbol"])
+            )
+            if symbol is None:
+                skipped.append(
+                    {
+                        "sector_group": route.get("sector_group"),
+                        "symbol": representative["symbol"],
+                        "reason": "SYMBOL_NOT_FOUND",
+                    }
+                )
+                continue
+            signal = self._sector_route_signal(symbol, route, representative, signal_date, rank_mode=rank_mode)
+            changed = self._create_paper_observation(
+                symbol,
+                signal,
+                signal_date,
+                score=signal.score,
+                gate={},
+                blocked_by=reason,
+                observation_gate="SECTOR_ROUTE_PAPER_OBSERVATION",
+                note="行业/ETF级路由纸面观察，不进入正式荐股池",
+                trial_matches=[],
+            )
+            if changed:
+                created += 1
+                self.db.flush()
+            thesis = self.db.scalar(
+                select(TradeThesisRecord).where(
+                    TradeThesisRecord.symbol == symbol.symbol,
+                    TradeThesisRecord.signal_date == signal_date,
+                    TradeThesisRecord.strategy_key == signal.strategy_key,
+                    TradeThesisRecord.origin == "PAPER_OBSERVATION",
+                )
+            )
+            if thesis is not None:
+                features = dict(thesis.features_json or {})
+                paper = dict(features.get("paper_observation") or {})
+                paper.update(
+                    {
+                        "historical_trial_replay": True,
+                        "replay_reason": reason,
+                        "sector_route_paper_replay": True,
+                        "sector_route_rank_mode": rank_mode,
+                        "allowed_route_regimes": sorted(allowed_route_regimes) if allowed_route_regimes else None,
+                        "allowed_sector_groups": sorted(allowed_sector_groups) if allowed_sector_groups else None,
+                        "sector_route_exit_rule": exit_rule,
+                        "sector_group": route.get("sector_group"),
+                        "sector_route_signal_score": route.get("signal_score"),
+                        "sector_route_rank_score": StrategyResearchService._sector_routing_rank_score(
+                            route,
+                            rank_mode=rank_mode,
+                        ),
+                        "sector_route_constituent_count": route.get("constituent_count"),
+                        "sector_route_proxy_managed_return": route.get("proxy_managed_return"),
+                        "sector_route_proxy_return_20d": route.get("proxy_return_20d"),
+                        "representative_symbol": symbol.symbol,
+                        "representative_sector": symbol.industry_board,
+                        "representative_route_score": representative.get("route_score"),
+                    }
+                )
+                features["paper_observation"] = paper
+                features["forward_validation_eligible"] = False
+                features["forward_validation_source"] = "SECTOR_ROUTE_HISTORICAL_REPLAY"
+                features["forward_validation_note"] = "行业/ETF级路由历史纸面回放，只用于研究加速，不解锁正式前向门禁"
+                thesis.features_json = features
+                retained += 1
+            rows.append(
+                {
+                    "sector_group": route.get("sector_group"),
+                    "symbol": symbol.symbol,
+                    "rank_mode": rank_mode,
+                    "route_score": representative.get("route_score"),
+                    "changed": changed,
+                }
+            )
+        if created or retained:
+            self.db.commit()
+        return {
+            "signal_date": signal_date,
+            "status": "COMPLETED",
+            "created": created,
+            "retained": retained,
+            "selected_route_count": len(selected_routes),
+            "rank_mode": rank_mode,
+            "allowed_sector_groups": sorted(allowed_sector_groups) if allowed_sector_groups else None,
+            "exit_rule": exit_rule,
+            "sector_groups": [str(route.get("sector_group") or "UNKNOWN") for route in selected_routes],
+            "rows": rows,
+            "skipped": skipped,
+            "diagnostic_status": (diagnostic.get("decision") or {}).get("status"),
+            "diagnostic_sample_count": diagnostic.get("sample_count"),
+            "diagnostic_group_sample_count": diagnostic.get("group_sample_count"),
+            "diagnostic_allowed_route_regimes": diagnostic.get("allowed_route_regimes"),
+            "diagnostic_note": diagnostic_note,
+            "next_symbol_after": next_symbol_after,
+            "time_budget_reached": bool(diagnostic.get("time_budget_reached")),
+        }
+
+    @staticmethod
+    def _sector_route_representative(route: dict[str, Any]) -> dict[str, Any] | None:
+        symbols = route.get("visible_representatives") or route.get("top_symbols") or []
+        if not symbols:
+            return None
+        sector_group = str(route.get("sector_group") or "")
+        scored = []
+        for index, item in enumerate(symbols):
+            symbol = str(item.get("symbol") or "")
+            if not symbol:
+                continue
+            route_score = item.get("route_score")
+            if route_score is None:
+                route_score = (
+                    float(route.get("signal_score") or 0.0)
+                    + min(float(route.get("constituent_count") or 0.0), 60.0) * 0.05
+                    - index * 0.01
+                )
+            if sector_group in {"周期资源", "医药健康", "先进制造"}:
+                route_score = float(route_score) + 1.5
+            scored.append({**item, "route_score": route_score})
+        if not scored:
+            return None
+        return max(scored, key=lambda item: (float(item.get("route_score") or 0.0), str(item.get("symbol") or "")))
+
+    def _sector_route_signal(
+        self,
+        symbol: SymbolUniverseRecord,
+        route: dict[str, Any],
+        representative: dict[str, Any],
+        signal_date: date,
+        *,
+        rank_mode: str,
+    ):
+        reference_price = self._latest_reference_price(symbol.symbol, signal_date)
+        score = StrategyResearchService._sector_routing_rank_score(route, rank_mode=rank_mode)
+        stop_buffer = 0.075
+        strategy_context = {
+            "route_regime": route.get("route_regime"),
+            "market_breadth_60": route.get("market_breadth_60"),
+            "sector_strength": route.get("sector_strength"),
+            "rps_fast": route.get("rps_fast"),
+            "rps_slow": route.get("rps_slow"),
+            "lowvol_rank": route.get("lowvol_rank"),
+            "sector_group": route.get("sector_group"),
+            "sector": symbol.industry_board,
+            "sector_route_rank_mode": rank_mode,
+            "sector_route_signal_score": route.get("signal_score"),
+            "sector_route_rank_score": score,
+            "sector_route_constituent_count": route.get("constituent_count"),
+            "sector_route_unique_sector_count": route.get("unique_sector_count"),
+            "sector_route_proxy_managed_return": route.get("proxy_managed_return"),
+            "sector_route_proxy_return_20d": route.get("proxy_return_20d"),
+            "representative_route_score": representative.get("route_score"),
+        }
+        return SimpleNamespace(
+            strategy_key="SECTOR_ROUTE_PAPER",
+            strategy_version=f"{self.engine.VERSION}-sector-route-paper",
+            score=score,
+            status="PAPER_BLOCKED",
+            reference_price=reference_price,
+            entry_low=reference_price * self.engine.profile.signal_plan.entry_low_multiplier,
+            entry_high=reference_price * self.engine.profile.signal_plan.entry_high_multiplier,
+            stop_loss=reference_price * (1 - stop_buffer),
+            take_profit_1=reference_price * (1 + stop_buffer * self.engine.profile.signal_plan.take_profit_1_r_multiple),
+            take_profit_2=reference_price * (1 + stop_buffer * self.engine.profile.signal_plan.take_profit_2_r_multiple),
+            max_holding_days=self.engine.profile.research.horizon_days,
+            reasons_json=[],
+            counter_evidence_json=[],
+            reasons=[
+                "行业/ETF级路由纸面观察",
+                f"行业组={route.get('sector_group')}",
+                f"rank_mode={rank_mode}",
+            ],
+            counter_evidence=["非正式行业路由回放样本，不进入正式荐股池"],
+            features={
+                "trade_date": signal_date.isoformat(),
+                "history_bars": self.engine.minimum_bars,
+                "strategy_context": strategy_context,
+                "sector_route": {
+                    "rank_mode": rank_mode,
+                    "sector_group": route.get("sector_group"),
+                    "route": self._json_safe(route),
+                    "representative": self._json_safe(representative),
+                },
+            },
+        )
+
+    def _latest_reference_price(self, symbol: str, signal_date: date) -> float:
+        value = self.db.scalar(
+            select(func.coalesce(DailyBarRecord.qfq_close, DailyBarRecord.close))
+            .where(
+                DailyBarRecord.symbol == symbol,
+                DailyBarRecord.trade_date <= signal_date,
+                DailyBarRecord.quality_status == "VALID",
+            )
+            .order_by(DailyBarRecord.trade_date.desc())
+            .limit(1)
+        )
+        return float(value or 1.0)
+
     def _thesis_from_signal(
         self,
         symbol: SymbolUniverseRecord,
@@ -2138,7 +9955,7 @@ class DailyPlanService:
             }
             for row in complementarity.get("strategies") or []
         }
-        for row in research.strategy_research():
+        for row in research.strategy_research_summary():
             gates.setdefault(row["strategy_key"], {})
             gates[row["strategy_key"]].update(
                 {
@@ -2484,11 +10301,17 @@ class DailyPlanService:
         warning = gate.get("forward_early_warning") or {}
         return warning.get("code") == "FORWARD_EARLY_RISK"
 
-    def _clear_unconfirmed_daily_theses(self, signal_date: date) -> None:
+    def _clear_unconfirmed_daily_theses(
+        self,
+        signal_date: date,
+        *,
+        preserve_paper_observations: bool = False,
+    ) -> None:
+        origins = ["DAILY_PLAN"] if preserve_paper_observations else ["DAILY_PLAN", "PAPER_OBSERVATION"]
         rows = self.db.scalars(
             select(TradeThesisRecord).where(
                 TradeThesisRecord.signal_date == signal_date,
-                TradeThesisRecord.origin.in_(["DAILY_PLAN", "PAPER_OBSERVATION"]),
+                TradeThesisRecord.origin.in_(origins),
                 ~TradeThesisRecord.thesis_id.in_(select(PositionRecord.thesis_id)),
                 TradeThesisRecord.status.in_(
                     ["WAITING", "TRIGGERABLE", "RECOMMENDED", "MISSED", "CANCELLED", "EXPIRED", "PAPER_BLOCKED"]
@@ -2641,6 +10464,13 @@ class DailyPlanService:
                 "disabled_exit_rules": len(holding_window_policy.get("disabled_exit_rules") or []),
                 "full_window_preferred": len(holding_window_policy.get("full_window_preferred") or []),
             },
+            "recommendation_tier": features.get("recommendation_tier") or "PRODUCTION",
+            "research_sleeve": features.get("research_sleeve"),
+            "research_gate": features.get("research_gate") or {},
+            "intraday_actionability": features.get("intraday_actionability") or {},
+            "forward_validation_eligible": features.get("forward_validation_eligible"),
+            "forward_validation_source": features.get("forward_validation_source"),
+            "forward_validation_note": features.get("forward_validation_note"),
         }
 
     def _thesis_holding_window_thesis(self, row, features: dict) -> dict:

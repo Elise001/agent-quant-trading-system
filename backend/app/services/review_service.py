@@ -632,6 +632,8 @@ class ReviewService:
     def _first_hit(self, outcome, thesis, bars) -> None:
         if outcome.first_hit:
             return
+        research_exit_policy = (thesis.features_json or {}).get("research_exit_policy") or {}
+        disable_take_profit = bool(research_exit_policy.get("disable_take_profit"))
         executable_start = (
             self.backtest.execution.minimum_holding_days
             if self.backtest.execution.enforce_t_plus_one
@@ -642,7 +644,7 @@ class ReviewService:
             if low <= thesis.stop_loss:
                 outcome.first_hit, outcome.first_hit_date = "STOP_LOSS", bar.trade_date
                 return
-            if high >= thesis.take_profit_1:
+            if not disable_take_profit and high >= thesis.take_profit_1:
                 outcome.first_hit, outcome.first_hit_date = "TAKE_PROFIT_1", bar.trade_date
                 return
 
@@ -650,6 +652,8 @@ class ReviewService:
         if not bars:
             return
         details = dict(outcome.details_json or {})
+        research_exit_policy = (thesis.features_json or {}).get("research_exit_policy") or {}
+        disable_take_profit = bool(research_exit_policy.get("disable_take_profit"))
         maximum_holding_days = max(1, min(int(thesis.max_holding_days or 20), 20, len(bars)))
         exit_reason = "PENDING"
         first_hit = None
@@ -668,7 +672,7 @@ class ReviewService:
                 exit_bar = bar
                 exit_price = thesis.stop_loss
                 break
-            if high >= thesis.take_profit_1:
+            if not disable_take_profit and high >= thesis.take_profit_1:
                 exit_reason = "TAKE_PROFIT_1"
                 first_hit = "TAKE_PROFIT_1"
                 exit_bar = bar
@@ -692,11 +696,13 @@ class ReviewService:
                     "holding_days": holding_days,
                     "exit_price": float(exit_price),
                     "return_pct": managed_return,
+                    "research_exit_policy": research_exit_policy or None,
                 },
                 "managed_return": managed_return,
                 "managed_exit_reason": exit_reason,
                 "managed_holding_days": holding_days,
                 "managed_exit_date": exit_date,
+                "managed_exit_policy": research_exit_policy or None,
             }
         )
         outcome.details_json = details

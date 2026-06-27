@@ -268,15 +268,17 @@ class CoreMarketDataService:
         limit: int = 500,
         through_date: date | None = None,
         dates: list[date] | None = None,
+        symbols: list[str] | None = None,
         progress_callback: Any | None = None,
     ) -> dict[str, Any]:
         started_at = time.monotonic()
         dates = dates or self._recent_trade_dates(days, through_date=through_date)
-        symbols = self._recent_daily_symbols()
-        missing_by_symbol = self._recent_missing_by_symbol(dates, symbols)
+        target_symbols = list(dict.fromkeys(symbols or self._recent_daily_symbols()))
+        missing_by_symbol = self._recent_missing_by_symbol(dates, target_symbols)
         requested_symbols = list(missing_by_symbol)[:limit]
         stats = {
             "requested": len(requested_symbols),
+            "targeted_symbols": len(target_symbols),
             "completed": 0,
             "failed": 0,
             "fetched": 0,

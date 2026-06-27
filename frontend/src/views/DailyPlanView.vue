@@ -1,10 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
 import { ElMessage } from 'element-plus';
-import { confirmBuy, getDailyPlan, getEventSummary, getReviewSummary, runDailyPlan } from '../api/core';
+import { backfillTrialMonitoringBars, confirmBuy, getDailyPlan, getEventSummary, getReviewSummary, getStrategyComboAllocationEvidence, getStrategyReworkExperimentEvidence, getStrategyReworkExperimentPlan, matureReviews, runDailyPlan } from '../api/core';
 import { 中文, 中文文本, 数值, 百分比 } from '../utils/chinese';
 
 const loading = ref(false);
+const reviewing = ref(false);
+const dataRefreshing = ref(false);
+const allocationEvidenceLoading = ref(false);
+const reworkPlanLoading = ref(false);
+const reworkMatureLoading = ref(false);
+const reworkEvidenceLoading = ref(false);
 const plan = ref<any>({});
 const active = ref<any>(null);
 const detailOpen = ref(false);
@@ -13,6 +19,10 @@ const inactiveOpen = ref(false);
 const paperOpen = ref(true);
 const eventSummary = ref<any>({});
 const reviewSummary = ref<any>({});
+const allocationEvidence = ref<any>(null);
+const reworkExperimentPlan = ref<any>(null);
+const reworkExperimentEvidence = ref<any>(null);
+const reworkPlanError = ref('');
 const buy = reactive({ price: 0, quantity: 100, position_pct: 10, trade_date: new Date().toISOString().slice(0, 10) });
 
 const recommendations = computed(() => plan.value.recommendations || []);
@@ -32,11 +42,29 @@ const marketSnapshot = computed(() => plan.value.summary?.market_regime || {});
 const scanExplanation = computed(() => scan.value.explanation || {});
 const strategyCombo = computed(() => scan.value.strategy_combo || {});
 const comboSleeves = computed(() => strategyCombo.value.sleeves || []);
+const researchCombo = computed(() => plan.value.research_combo_summary || {});
+const todayResearchSleeves = computed(() => researchCombo.value.sleeves || []);
+const monitoringSummary = computed(() => researchCombo.value.monitoring_summary || {});
+const comboProgress = computed(() => researchCombo.value.forward_progress || {});
+const comboSamplePlan = computed(() => researchCombo.value.sample_acquisition_plan || {});
+const comboMaturePreview = computed(() => researchCombo.value.mature_preview || {});
+const comboMatureExecution = computed(() => comboMaturePreview.value.execution_plan || {});
+const comboPostMaturePlan = computed(() => comboMaturePreview.value.post_mature_decision_plan || {});
+const comboOutcomeFeedback = computed(() => researchCombo.value.mature_outcome_feedback || {});
+const comboStatus = computed(() => researchCombo.value.portfolio_status || researchCombo.value);
+const comboAllocation = computed(() => researchCombo.value.regime_allocation || {});
+const allocationSleeves = computed(() => comboAllocation.value.sleeves || []);
+const reworkEvidenceItems = computed(() => reworkExperimentEvidence.value?.items || []);
+const firstDayExitEvidence = computed(() => reworkEvidenceItems.value.find((item: any) => item.code === 'TEST_FIRST_DAY_LOSS_EXIT_RULE') || {});
+const reclaimWaitEvidence = computed(() => reworkEvidenceItems.value.find((item: any) => item.code === 'TEST_REFERENCE_RECLAIM_WAIT_RULE') || {});
+const defensiveAllocationEvidence = computed(() => reworkEvidenceItems.value.find((item: any) => item.code === 'COMPARE_DEFENSIVE_REPLACEMENT_ALLOCATION') || {});
+const canRefreshTrialBars = computed(() => Boolean(monitoringSummary.value.unobserved) && recentBackfill.value.status !== 'RUNNING');
 const productionKeys = computed(() => scan.value.production_strategy_keys || scan.value.paper_observation?.production_strategy_keys || []);
 const researchKeys = computed(() => scan.value.research_observation_keys || scan.value.paper_observation?.research_observation_keys || []);
 const trialKeys = computed(() => scan.value.trial_candidate_keys || scan.value.paper_observation?.trial_candidate_keys || []);
 const productionEmpty = computed(() => plan.value.status === 'COMPLETED' && !productionKeys.value.length);
 const researchObservationText = computed(() => researchKeys.value.map((item: string) => 中文(item)).join('、') || '暂无');
+const researchRecommendations = computed(() => recommendations.value.filter((item: any) => item.recommendation_tier === 'RESEARCH_TRIAL'));
 const generatedCount = computed(() => scan.value.selected ?? recommendations.value.length + inactiveRecommendations.value.length);
 const scannedCount = computed(() => scan.value.eligible ?? plan.value.summary?.coverage?.gte_120 ?? plan.value.coverage?.gte_120 ?? 0);
 const gateMetrics = computed(() => {
@@ -90,6 +118,15 @@ function triggerEvidenceText(row: any) {
   return parts.join(' · ');
 }
 
+function requestText(request: any) {
+  if (!request?.endpoint) return '等待条件满足';
+  const params = Object.entries(request.params || {})
+    .filter(([, value]) => value !== null && value !== undefined && value !== '')
+    .map(([key, value]) => `${key}=${value}`)
+    .join('&');
+  return `${request.method || 'POST'} ${request.endpoint}${params ? `?${params}` : ''}`;
+}
+
 const decision = computed(() => {
   if (loading.value || plan.value.status === 'RUNNING') {
     return { tone: 'running', eyebrow: '计划执行中', title: '正在更新今日决策', detail: '行情、事件、市场状态与策略扫描正在依次完成。' };
@@ -98,6 +135,9 @@ const decision = computed(() => {
     return { tone: 'idle', eyebrow: '等待运行', title: '运行计划，生成今日决策', detail: '系统尚未完成今天的行情与策略扫描。' };
   }
   if (recommendations.value.length) {
+    if (researchRecommendations.value.length && researchRecommendations.value.length === recommendations.value.length) {
+      return { tone: 'active', eyebrow: '研究级荐股', title: `${recommendations.value.length} 只多策略候选`, detail: '策略组合已直接作用于今日计划，但仍未通过正式生产门禁。' };
+    }
     return { tone: 'active', eyebrow: '今日可执行', title: `${recommendations.value.length} 只候选等待处理`, detail: '先核验证据与触发条件，再确认实际成交。' };
   }
   if (scan.value.blocked) {
@@ -117,13 +157,29 @@ const funnel = computed(() => [
   { label: '策略匹配', value: scan.value.matched ?? 0, suffix: '只' },
   { label: scan.value.blocked ? '纸面观察' : '生成候选', value: scan.value.blocked ? (scan.value.paper_observations || paperObservations.value.length) : generatedCount.value, suffix: '只' },
   { label: '当前有效', value: recommendations.value.length, suffix: '只', active: true },
+  { label: '研究级', value: scan.value.research_recommendations ?? researchRecommendations.value.length, suffix: '只' },
 ]);
 
 async function load() {
-  const [p, e, r] = await Promise.all([getDailyPlan(), getEventSummary(), getReviewSummary()]);
-  plan.value = p;
-  eventSummary.value = e;
-  reviewSummary.value = r;
+  const [planResult, eventResult, reviewResult, reworkResult] = await Promise.allSettled([
+    getDailyPlan(),
+    getEventSummary(),
+    getReviewSummary(),
+    getStrategyReworkExperimentPlan(),
+  ]);
+  if (planResult.status === 'fulfilled') {
+    plan.value = planResult.value;
+  } else {
+    throw planResult.reason;
+  }
+  if (eventResult.status === 'fulfilled') eventSummary.value = eventResult.value;
+  if (reviewResult.status === 'fulfilled') reviewSummary.value = reviewResult.value;
+  if (reworkResult.status === 'fulfilled') {
+    reworkExperimentPlan.value = reworkResult.value;
+    reworkPlanError.value = '';
+  } else {
+    reworkPlanError.value = reworkResult.reason?.response?.data?.detail || reworkResult.reason?.message || '复核计划读取失败';
+  }
 }
 
 async function run() {
@@ -145,6 +201,90 @@ async function run() {
   } finally {
     window.clearInterval(poller);
     loading.value = false;
+  }
+}
+
+async function matureDueReviews() {
+  reviewing.value = true;
+  try {
+    const targetDate = researchCombo.value.review_schedule?.next_review_date;
+    const result = await matureReviews(targetDate, false);
+    await load();
+    ElMessage.success(`复盘刷新完成：成熟 ${result.mature || 0} 条`);
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '复盘刷新失败');
+  } finally {
+    reviewing.value = false;
+  }
+}
+
+async function refreshTrialBars() {
+  dataRefreshing.value = true;
+  try {
+    const result = await backfillTrialMonitoringBars(plan.value.trade_date);
+    await load();
+    const stats = result.backfill || {};
+    ElMessage.success(`trial 日线补齐完成：写入 ${stats.inserted || 0}，更新 ${stats.updated || 0}，失败 ${stats.failed || 0}`);
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || 'trial 日线补齐失败');
+  } finally {
+    dataRefreshing.value = false;
+  }
+}
+
+async function refreshAllocationEvidence() {
+  allocationEvidenceLoading.value = true;
+  try {
+    allocationEvidence.value = await getStrategyComboAllocationEvidence();
+    ElMessage.success('组合配额证据已更新');
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '组合配额证据刷新失败');
+  } finally {
+    allocationEvidenceLoading.value = false;
+  }
+}
+
+async function refreshReworkPlan() {
+  reworkPlanLoading.value = true;
+  try {
+    reworkExperimentPlan.value = await getStrategyReworkExperimentPlan();
+    reworkPlanError.value = '';
+  } catch (error: any) {
+    reworkPlanError.value = error?.response?.data?.detail || error?.message || '复核计划读取失败';
+    ElMessage.error(error?.response?.data?.detail || '复核计划读取失败');
+  } finally {
+    reworkPlanLoading.value = false;
+  }
+}
+
+async function refreshReworkExperimentEvidence() {
+  reworkEvidenceLoading.value = true;
+  try {
+    reworkExperimentEvidence.value = await getStrategyReworkExperimentEvidence(false);
+    ElMessage.success('复核实验证据已更新');
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '复核实验证据刷新失败');
+  } finally {
+    reworkEvidenceLoading.value = false;
+  }
+}
+
+async function executeReworkMature() {
+  const execution = reworkExperimentPlan.value?.mature_execution_plan || {};
+  if (!execution.can_execute_now) {
+    ElMessage.warning(中文(execution.blocked_reason || execution.status || 'WAIT_FOR_DAILY_PLAN_TRIAL_MATURITY'));
+    return;
+  }
+  reworkMatureLoading.value = true;
+  try {
+    const result = await matureReviews(execution.through_date, Boolean(execution.backfill_missing));
+    await load();
+    await refreshReworkPlan();
+    ElMessage.success(`复盘执行完成：成熟 ${result.mature || 0} 条`);
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '复盘执行失败');
+  } finally {
+    reworkMatureLoading.value = false;
   }
 }
 
@@ -254,6 +394,150 @@ onMounted(load);
       </div>
     </section>
 
+    <section v-if="todayResearchSleeves.length || researchCombo.status" class="today-combo glass-panel section-space">
+      <div class="today-combo-head">
+        <div><span>今日研究组合</span><h2>{{ researchCombo.stock_sleeve_count ?? researchCombo.sleeve_count }} 条股票腿 · {{ researchCombo.cash_reserve_slots || 0 }} 个观望位</h2></div>
+        <b>{{ researchCombo.stock_slots ?? researchCombo.total }} 股票槽 / {{ researchCombo.target_slots || 4 }} · {{ researchCombo.actionable }} 可等待 · {{ researchCombo.missed }} 已错过</b>
+      </div>
+      <div v-if="comboStatus.status" class="portfolio-status" :class="{ action: comboStatus.readiness === 'ACTION_REQUIRED' }">
+        <span>{{ 中文(comboStatus.status) }}</span>
+        <b>{{ 中文(comboStatus.recommended_action) }}</b>
+        <em>
+          {{ 中文(comboStatus.priority_sleeve) }} · {{ 中文(comboStatus.readiness) }} · 槽位 {{ 百分比((comboStatus.slot_fill_ratio || 0) * 100) }} · 观察 {{ 百分比((comboStatus.observed_ratio || 0) * 100) }} · 复盘 {{ comboStatus.next_review_date || researchCombo.review_schedule?.next_review_date || '--' }}
+        </em>
+      </div>
+      <div v-if="comboAllocation.status" class="allocation-board" :class="{ filled: comboAllocation.status === 'FILLED', risk: comboAllocation.status === 'MARKET_RISK_CASH_RESERVE' }">
+        <div class="allocation-head">
+          <span>{{ 中文(comboAllocation.status) }}</span>
+          <b>{{ 中文(comboAllocation.recommended_action) }}</b>
+          <em>{{ 中文(comboAllocation.regime) }} · {{ 中文(comboAllocation.selection_route) }} · 股票 {{ comboAllocation.actual_stock_slots || 0 }}/{{ comboAllocation.planned_stock_slots || comboAllocation.target_slots || 0 }} · 缺口 {{ comboAllocation.missing_stock_slots || 0 }} · 观望 {{ comboAllocation.cash_reserve_slots || 0 }}</em>
+          <el-button size="small" :loading="allocationEvidenceLoading" @click="refreshAllocationEvidence">配额证据</el-button>
+        </div>
+        <div class="allocation-sleeves">
+          <span v-for="item in allocationSleeves" :key="item.research_sleeve" :data-status="item.status">
+            <b>{{ 中文(item.research_sleeve) }}</b>
+            <em>{{ 中文(item.status) }} · 计划 {{ item.planned_slots }} / 实际 {{ item.actual_slots }} / 缺口 {{ item.missing_slots }}</em>
+          </span>
+        </div>
+        <div v-if="allocationEvidence" class="allocation-evidence">
+          <span>决策<b>{{ 中文(allocationEvidence.decision?.status) }}</b><em>{{ 中文(allocationEvidence.decision?.primary_action) }}</em></span>
+          <span>组合<b>{{ allocationEvidence.defensive?.top_combo_candidate?.name || '--' }}</b><em>胜率 {{ 百分比(allocationEvidence.defensive?.top_combo_candidate?.metrics?.managed_win_rate) }} · 均收 {{ 百分比(allocationEvidence.defensive?.top_combo_candidate?.metrics?.managed_average_return) }}</em></span>
+          <span>配额<b>{{ allocationEvidence.allocation?.top_candidate?.name || '--' }}</b><em>{{ 中文(allocationEvidence.allocation?.top_candidate?.gate) }} · 样本 {{ allocationEvidence.allocation?.top_candidate?.metrics?.managed_sample_count || 0 }}</em></span>
+          <span>实盘桥<b>{{ 中文(allocationEvidence.daily_plan_bridge?.allocation_status) }}</b><em>{{ allocationEvidence.daily_plan_bridge?.mature_samples || 0 }} 成熟 / {{ allocationEvidence.daily_plan_bridge?.pending_samples || 0 }} 等待</em></span>
+          <span>复盘<b>{{ allocationEvidence.daily_plan_bridge?.next_review_date || '--' }}</b><em>{{ 中文(allocationEvidence.daily_plan_bridge?.mature_execution_status) }}</em></span>
+          <span>对齐<b>{{ 中文(allocationEvidence.daily_plan_bridge?.evidence_alignment?.status) }}</b><em>{{ 中文(allocationEvidence.daily_plan_bridge?.evidence_alignment?.primary_action) }}</em></span>
+          <span>当前动作<b>{{ 中文(allocationEvidence.daily_plan_bridge?.sample_plan_primary_action) }}</b><em>{{ allocationEvidence.daily_plan_bridge?.sample_plan_can_run_now ? '可执行' : 中文(allocationEvidence.daily_plan_bridge?.sample_plan_status) }}</em></span>
+        </div>
+      </div>
+      <div v-if="comboProgress.status" class="combo-progress">
+        <span>成熟样本<b>{{ comboProgress.mature || 0 }} / {{ comboProgress.minimum_required_mature_samples || 0 }}</b></span>
+        <span>目标缺口<b>{{ comboProgress.mature_sample_gap_minimum ?? '--' }} / {{ comboProgress.mature_sample_gap_target ?? '--' }}</b></span>
+        <span>样本计划<b>{{ 中文(comboSamplePlan.status) }}</b></span>
+        <span>计划动作<b>{{ 中文(comboSamplePlan.primary_action || comboProgress.next_action) }}</b></span>
+        <span>执行<b>{{ comboSamplePlan.can_run_now ? '可执行' : 中文(comboSamplePlan.blocked_reason || comboMatureExecution.blocked_reason) }}</b></span>
+        <span>预计成熟<b>{{ comboMaturePreview.current_mature ?? 0 }} → {{ comboMaturePreview.projected_mature_after_review ?? 0 }}</b></span>
+      </div>
+      <div v-if="comboMaturePreview.status" class="mature-plan" :class="{ ready: comboMatureExecution.can_execute_now }">
+        <span>{{ 中文(comboMaturePreview.status) }}</span>
+        <b>{{ 中文(comboMatureExecution.status || comboMaturePreview.primary_action) }}</b>
+        <em>{{ requestText(comboMatureExecution.request || comboMatureExecution.planned_request) }}</em>
+      </div>
+      <div v-if="comboPostMaturePlan.status" class="mature-plan">
+        <span>{{ 中文(comboPostMaturePlan.status) }}</span>
+        <b>{{ 中文(comboPostMaturePlan.primary_action) }}</b>
+        <em>预计成熟 {{ comboPostMaturePlan.projected_mature_after_review ?? 0 }} · 缺口 {{ comboPostMaturePlan.projected_mature_sample_gap_minimum ?? '--' }} · {{ 中文(comboPostMaturePlan.sleeve_rules?.[0]?.research_sleeve) }} {{ comboPostMaturePlan.sleeve_rules?.[0]?.incoming_samples || 0 }} 条</em>
+      </div>
+      <div v-if="comboOutcomeFeedback.status" class="mature-plan">
+        <span>{{ 中文(comboOutcomeFeedback.status) }}</span>
+        <b>{{ 中文(comboOutcomeFeedback.primary_action) }}</b>
+        <em>成熟 {{ comboOutcomeFeedback.mature || 0 }} · 等待 {{ comboOutcomeFeedback.pending || 0 }} · {{ 中文(comboOutcomeFeedback.sleeves?.[0]?.research_sleeve) }} {{ 中文(comboOutcomeFeedback.sleeves?.[0]?.quality_status) }} · {{ 中文(comboOutcomeFeedback.sleeves?.[0]?.rework_experiment_plan?.tasks?.[0]?.code) }}</em>
+        <el-button size="small" :loading="reworkPlanLoading" @click="refreshReworkPlan">复核计划</el-button>
+      </div>
+      <el-alert v-if="reworkPlanError" class="section-space" :title="reworkPlanError" type="warning" :closable="false" show-icon />
+      <div v-if="reworkExperimentPlan" class="allocation-evidence">
+        <span>复核<b>{{ 中文(reworkExperimentPlan.status) }}</b><em>{{ 中文(reworkExperimentPlan.primary_action) }}</em></span>
+        <span>组合<b>{{ 中文(reworkExperimentPlan.combo_status) }}</b><em>{{ reworkExperimentPlan.trade_date || '--' }} · 复盘 {{ reworkExperimentPlan.next_review_date || '--' }}</em></span>
+        <span>样本<b>{{ reworkExperimentPlan.mature || 0 }} 成熟 / {{ reworkExperimentPlan.pending || 0 }} 等待</b><em>{{ 中文(reworkExperimentPlan.combo_action) }}</em></span>
+        <span>优先腿<b>{{ 中文(reworkExperimentPlan.sleeves?.[0]?.research_sleeve) }}</b><em>{{ 中文(reworkExperimentPlan.sleeves?.[0]?.status) }} · {{ reworkExperimentPlan.sleeves?.[0]?.task_count || 0 }} 项</em></span>
+        <span>首任务<b>{{ 中文(reworkExperimentPlan.sleeves?.[0]?.tasks?.[0]?.code) }}</b><em>{{ 中文(reworkExperimentPlan.sleeves?.[0]?.tasks?.[0]?.recommended_action) }}</em></span>
+        <span>观察<b>{{ 百分比(reworkExperimentPlan.sleeves?.[0]?.pending_comparison?.average_floating_return_pct) }}</b><em>负收益 {{ reworkExperimentPlan.sleeves?.[0]?.pending_comparison?.negative_count || 0 }} · {{ 中文(reworkExperimentPlan.sleeves?.[0]?.pending_comparison?.reference_reclaim_status) }}</em></span>
+        <span>观察决策<b>{{ 中文(reworkExperimentPlan.sleeves?.[0]?.pending_comparison?.watch_decision?.status) }}</b><em>{{ 中文(reworkExperimentPlan.sleeves?.[0]?.pending_comparison?.watch_decision?.primary_action) }}</em></span>
+        <span>复盘执行<b>{{ 中文(reworkExperimentPlan.mature_execution_plan?.status) }}</b><em>{{ 中文(reworkExperimentPlan.mature_execution_plan?.primary_action) }} · {{ reworkExperimentPlan.mature_execution_plan?.through_date || '--' }}</em></span>
+        <span>复盘后<b>{{ 中文(reworkExperimentPlan.post_mature_decision_plan?.status) }}</b><em>{{ 中文(reworkExperimentPlan.post_mature_decision_plan?.summary?.pass_action) }} / {{ 中文(reworkExperimentPlan.post_mature_decision_plan?.summary?.fail_action) }}</em></span>
+        <span>结果对照<b>{{ 中文(reworkExperimentPlan.outcome_comparison?.status) }}</b><em>{{ reworkExperimentPlan.outcome_comparison?.mature_count || 0 }} / {{ reworkExperimentPlan.outcome_comparison?.expected_count || 0 }} 成熟 · 缺 {{ reworkExperimentPlan.outcome_comparison?.missing_count || 0 }}</em></span>
+        <span>下轮实验<b>{{ 中文(reworkExperimentPlan.next_experiment_plan?.status) }}</b><em>{{ 中文(reworkExperimentPlan.next_experiment_plan?.primary_action) }} · {{ reworkExperimentPlan.next_experiment_plan?.queue_count || 0 }} 项</em></span>
+        <span>实验准备<b>{{ 中文(reworkExperimentPlan.experiment_readiness_plan?.status) }}</b><em>就绪 {{ reworkExperimentPlan.experiment_readiness_plan?.ready_count || 0 }} · 等待 {{ reworkExperimentPlan.experiment_readiness_plan?.waiting_count || 0 }} · 可刷 {{ reworkExperimentPlan.experiment_readiness_plan?.refreshable_count || 0 }}</em></span>
+        <span>首个实验<b>{{ 中文(reworkExperimentPlan.experiment_readiness_plan?.items?.[0]?.code) }}</b><em>{{ 中文(reworkExperimentPlan.experiment_readiness_plan?.items?.[0]?.status) }}</em></span>
+        <span v-if="reworkExperimentEvidence">证据<b>{{ 中文(reworkExperimentEvidence.status) }}</b><em>历史 {{ reworkExperimentEvidence.summary?.historical_ready_count || 0 }} · 等结果 {{ reworkExperimentEvidence.summary?.waiting_live_outcome_count || 0 }} · 可刷 {{ reworkExperimentEvidence.summary?.refreshable_count || 0 }}</em></span>
+        <span v-if="reworkExperimentEvidence">首亏证据<b>{{ 中文(firstDayExitEvidence.evidence_status) }}</b><em>{{ 中文(firstDayExitEvidence.gate) }} · 样本 {{ firstDayExitEvidence.historical_sample_count || 0 }} · 改善 {{ 数值(firstDayExitEvidence.average_return_delta_vs_managed_loss) }}</em></span>
+        <span v-if="reworkExperimentEvidence">收回证据<b>{{ 中文(reclaimWaitEvidence.evidence_status) }}</b><em>{{ 中文(reclaimWaitEvidence.gate) }} · 收回 {{ 百分比(reclaimWaitEvidence.reclaim_rate) }}</em></span>
+        <span v-if="reworkExperimentEvidence">配额证据<b>{{ 中文(defensiveAllocationEvidence.evidence_status) }}</b><em>{{ 中文(defensiveAllocationEvidence.primary_action) }}</em></span>
+        <span>边界<b>{{ reworkExperimentPlan.safe_to_trade ? '可交易' : '研究只读' }}</b><em>{{ reworkExperimentPlan.forward_validation_eligible ? '前向可计入' : '不计正式前向' }}</em></span>
+        <span class="evidence-action">
+          <el-button size="small" :loading="reworkEvidenceLoading" @click="refreshReworkExperimentEvidence">实验证据</el-button>
+          <el-button size="small" type="warning" :disabled="!reworkExperimentPlan.mature_execution_plan?.can_execute_now" :loading="reworkMatureLoading" @click="executeReworkMature">运行复盘</el-button>
+          <em>{{ 中文(reworkExperimentPlan.mature_execution_plan?.blocked_reason) }}</em>
+        </span>
+      </div>
+      <div v-if="researchCombo.review_schedule" class="review-schedule" :class="{ due: researchCombo.review_schedule.status === 'REVIEW_DUE' }">
+        <span>{{ 中文(researchCombo.review_schedule.status) }}</span>
+        <b>{{ researchCombo.review_schedule.next_review_date || '暂无到期' }}</b>
+        <em>{{ researchCombo.review_schedule.due_count || 0 }} 到期 · {{ researchCombo.review_schedule.pending_count || 0 }} 等待 · {{ 中文(researchCombo.review_schedule.recommended_action) }}</em>
+        <el-button v-if="researchCombo.review_schedule.status === 'REVIEW_DUE'" size="small" type="warning" :loading="reviewing" @click="matureDueReviews">刷新复盘</el-button>
+      </div>
+      <div v-if="researchCombo.monitoring_summary" class="monitoring-schedule" :class="{ risk: researchCombo.monitoring_summary.risk_count }">
+        <span>{{ 中文(researchCombo.monitoring_summary.recommended_action) }}</span>
+        <b>{{ researchCombo.monitoring_summary.observed || 0 }} 已观察 / {{ researchCombo.monitoring_summary.total_pending || 0 }} 等待</b>
+        <em>{{ 中文(researchCombo.monitoring_summary.early_warning) }} · 浮动均值 {{ 百分比(researchCombo.monitoring_summary.average_floating_return_pct) }} · 最差 {{ 百分比(researchCombo.monitoring_summary.worst_floating_return_pct) }} · 收回 {{ researchCombo.monitoring_summary.reference_reclaimed_count || 0 }}/{{ researchCombo.monitoring_summary.observed || 0 }} · 未更新 {{ researchCombo.monitoring_summary.unobserved || 0 }}</em>
+        <el-button v-if="canRefreshTrialBars" size="small" :loading="dataRefreshing" @click="refreshTrialBars">补 trial 日线</el-button>
+      </div>
+      <div v-if="researchCombo.iteration_queue?.length" class="iteration-queue">
+        <span>{{ 中文(researchCombo.next_iteration_action) }}</span>
+        <b>{{ 中文(researchCombo.iteration_queue[0].research_sleeve) }} · {{ 中文(researchCombo.iteration_queue[0].research_priority) }}</b>
+        <em>复盘 {{ researchCombo.iteration_queue[0].next_review_date || '--' }} · {{ 中文(researchCombo.iteration_queue[0].historical_first_day_status) }} · {{ 百分比(researchCombo.iteration_queue[0].average_floating_return_pct) }}</em>
+      </div>
+      <div class="today-combo-grid">
+        <article v-for="sleeve in todayResearchSleeves" :key="sleeve.research_sleeve" class="today-sleeve" :class="{ cash: sleeve.research_sleeve === 'CASH_RESERVE' }">
+          <header><span>{{ 中文(sleeve.research_sleeve) }}</span><b>{{ sleeve.research_sleeve === 'CASH_RESERVE' ? `${sleeve.total} 位` : `${sleeve.total} 只` }}</b></header>
+          <div class="sleeve-metrics">
+            <span>成熟 {{ sleeve.mature }}</span>
+            <span>等待 {{ sleeve.pending }}</span>
+            <span>可等 {{ sleeve.actionable }}</span>
+            <span>错过 {{ sleeve.missed }}</span>
+            <span>样本 {{ sleeve.evidence?.managed_sample_count ?? sleeve.managed_sample_count ?? '--' }}</span>
+            <span>路径 {{ 百分比(sleeve.evidence?.managed_average_return ?? sleeve.managed_average_return) }}</span>
+            <span>缺口 {{ sleeve.mature_sample_gap_minimum ?? '--' }}/{{ sleeve.mature_sample_gap_target ?? '--' }}</span>
+            <span>复盘 {{ sleeve.next_maturity_date || '--' }}</span>
+          </div>
+          <div v-if="sleeve.monitoring_summary?.total_pending" class="sleeve-watch" :class="{ weak: sleeve.monitoring_summary.average_floating_return_pct < 0 }">
+            <span>{{ 中文(sleeve.monitoring_summary.early_warning) }}</span>
+            <b>均值 {{ 百分比(sleeve.monitoring_summary.average_floating_return_pct) }}</b>
+            <em>最差 {{ 百分比(sleeve.monitoring_summary.worst_floating_return_pct) }} · 负收益 {{ sleeve.monitoring_summary.negative_count || 0 }}/{{ sleeve.monitoring_summary.observed || 0 }} · {{ 中文(sleeve.monitoring_summary.reference_reclaim_status) }} {{ sleeve.monitoring_summary.reference_reclaimed_count || 0 }}/{{ sleeve.monitoring_summary.observed || 0 }}</em>
+            <small v-if="sleeve.monitoring_summary.historical_first_day_context?.status">
+              {{ 中文(sleeve.monitoring_summary.historical_first_day_context.status) }} · 历史首亏 {{ sleeve.monitoring_summary.historical_first_day_context.first_day_loss?.sample_count || 0 }} 条 · 路径 {{ 百分比(sleeve.monitoring_summary.historical_first_day_context.first_day_loss?.managed_average_return) }}
+            </small>
+          </div>
+          <p>{{ 中文(sleeve.iteration_decision?.next_action) }} · {{ 中文(sleeve.iteration_decision?.quality_status) }}</p>
+          <small>{{ sleeve.iteration_decision?.reason }}</small>
+          <div class="candidate-row">
+            <b v-for="item in sleeve.candidate_symbols.slice(0, 3)" :key="`${sleeve.research_sleeve}-${item.symbol}`">
+              {{ sleeve.research_sleeve === 'CASH_RESERVE' ? '观望位' : item.symbol }} · {{ 中文(item.status) }}<template v-if="item.max_holding_days"> · {{ item.max_holding_days }}日</template>
+            </b>
+          </div>
+          <div v-if="sleeve.maturity_queue?.length" class="maturity-row">
+            <b v-for="item in sleeve.maturity_queue.slice(0, 2)" :key="`${sleeve.research_sleeve}-maturity-${item.thesis_id}`">
+              {{ item.symbol }} · {{ 中文(item.maturity_status) }} · 复盘 {{ item.review_available_date || item.expected_maturity_date }}
+            </b>
+          </div>
+          <div v-if="sleeve.pending_monitoring?.length" class="monitoring-row">
+            <b v-for="item in sleeve.pending_monitoring.slice(0, 2)" :key="`${sleeve.research_sleeve}-monitoring-${item.thesis_id}`">
+              {{ item.symbol }} · {{ 中文(item.status) }} · {{ 中文(item.reference_reclaim_status) }} · {{ item.latest_trade_date || item.latest_symbol_date || '待行情' }}<template v-if="item.floating_return_pct !== null && item.floating_return_pct !== undefined"> · {{ 百分比(item.floating_return_pct) }}</template>
+            </b>
+          </div>
+        </article>
+      </div>
+    </section>
+
     <el-alert v-if="eventSummary.hard_risks" class="risk-alert section-space" :title="`已归档 ${eventSummary.hard_risks} 条官方硬风险证据；仅命中相关股票时触发否决，不是荐股前置步骤`" type="warning" :closable="false" show-icon />
 
     <section class="capital-board glass-panel section-space">
@@ -311,6 +595,7 @@ onMounted(load);
         <header><div><b>{{ item.name || item.symbol }}</b><span>{{ item.symbol }} · {{ 中文(item.strategy_key) }}</span></div><el-tag effect="light">{{ 中文(item.status) }}</el-tag></header>
         <div class="price"><small>计划买入区间</small><strong>{{ 数值(item.entry_low, 3) }} - {{ 数值(item.entry_high, 3) }}</strong></div>
         <div class="risk"><span>保护位 {{ 数值(item.stop_loss, 3) }}</span><span>第一目标 {{ 数值(item.take_profit_1, 3) }}</span><span>复核窗 {{ item.max_holding_days }} 日</span></div>
+        <div v-if="item.recommendation_tier === 'RESEARCH_TRIAL'" class="window-chip research-tier">{{ 中文(item.recommendation_tier) }} · {{ 中文(item.forward_validation_source) }} · {{ 中文(item.research_sleeve) }}</div>
         <div class="window-chip">{{ 中文(item.holding_window_gate?.code) }}</div>
         <div class="window-chip decision">{{ 中文(holdingDecision(item).code) }}</div>
         <div class="window-chip capital">{{ 中文(capitalAction(item).action) }} · {{ 百分比(capitalAction(item).planned_position_pct) }}</div>
@@ -395,7 +680,7 @@ onMounted(load);
     </section>
 
     <el-drawer v-model="detailOpen" title="策略证据" size="460px">
-      <template v-if="active"><h2>{{ active.name || active.symbol }}</h2><div class="chip-row"><span class="soft-chip">{{ 中文(active.strategy_key) }}</span><span class="soft-chip">期望收益 {{ 百分比(active.expected_return) }}</span><span class="soft-chip">期望回撤 {{ 百分比(active.expected_drawdown) }}</span></div><h3>支持证据</h3><p v-for="line in active.reasons_json" :key="line">{{ 中文文本(line) }}</p><h3>资金决策</h3><div class="thesis-detail"><b>{{ 中文(capitalAction(active).action) }}</b><span>建议仓位 {{ 百分比(capitalAction(active).planned_position_pct) }} · 持仓 {{ capitalAction(active).open_positions ?? 0 }} · 剩余 {{ capitalAction(active).remaining_slots ?? 0 }}</span><small>{{ capitalAction(active).message || '旧推荐未记录资金取舍建议。' }}</small></div><h3>20日研究窗口</h3><div class="thesis-detail"><b>{{ 中文(holdingThesis(active).code) }}</b><span>支持观察至窗口 {{ holdingThesis(active).can_hold_full_window ? '是' : '否' }} · 平均持有 {{ 数值(holdingThesis(active).managed_average_holding_days, 1) }} 日 · 近满窗 {{ 百分比(holdingThesis(active).near_full_window_sample_ratio, 1) }} · 到期 {{ 百分比(holdingThesis(active).time_exit_sample_ratio, 1) }}</span><small>{{ holdingThesis(active).message || '二十日仅作统一研究窗口。' }}</small></div><h3 v-if="holdingPolicies(active).length">持有窗口政策</h3><div v-if="holdingPolicies(active).length" class="policy-detail"><div v-for="policy in holdingPolicies(active)" :key="policy.key" :class="policyTone(policy.action)"><b>{{ 中文(policy.action) }}</b><span>{{ policy.label }}</span><small>{{ policy.sample_count }} 条样本 · 胜率 {{ 百分比(policy.managed_win_rate) }} · 收益 {{ 百分比(policy.managed_average_return) }}</small><em>{{ policy.evidence }}</em></div></div><h3>反证与取消条件</h3><el-alert v-for="line in active.counter_evidence_json" :key="line" :title="中文文本(line)" type="warning" :closable="false" show-icon /></template>
+      <template v-if="active"><h2>{{ active.name || active.symbol }}</h2><div class="chip-row"><span class="soft-chip">{{ 中文(active.strategy_key) }}</span><span class="soft-chip">{{ 中文(active.recommendation_tier) }}</span><span v-if="active.research_sleeve" class="soft-chip">{{ 中文(active.research_sleeve) }}</span><span class="soft-chip">期望收益 {{ 百分比(active.expected_return) }}</span><span class="soft-chip">期望回撤 {{ 百分比(active.expected_drawdown) }}</span></div><h3>支持证据</h3><p v-for="line in active.reasons_json" :key="line">{{ 中文文本(line) }}</p><h3 v-if="active.recommendation_tier === 'RESEARCH_TRIAL'">研究级边界</h3><div v-if="active.recommendation_tier === 'RESEARCH_TRIAL'" class="thesis-detail"><b>{{ 中文(active.forward_validation_source) }}</b><span>{{ active.forward_validation_note }}</span><small>{{ active.research_gate?.note || '未通过正式生产门禁，不计入正式前向样本。' }}</small></div><h3>资金决策</h3><div class="thesis-detail"><b>{{ 中文(capitalAction(active).action) }}</b><span>建议仓位 {{ 百分比(capitalAction(active).planned_position_pct) }} · 持仓 {{ capitalAction(active).open_positions ?? 0 }} · 剩余 {{ capitalAction(active).remaining_slots ?? 0 }}</span><small>{{ capitalAction(active).message || '旧推荐未记录资金取舍建议。' }}</small></div><h3>20日研究窗口</h3><div class="thesis-detail"><b>{{ 中文(holdingThesis(active).code) }}</b><span>支持观察至窗口 {{ holdingThesis(active).can_hold_full_window ? '是' : '否' }} · 平均持有 {{ 数值(holdingThesis(active).managed_average_holding_days, 1) }} 日 · 近满窗 {{ 百分比(holdingThesis(active).near_full_window_sample_ratio, 1) }} · 到期 {{ 百分比(holdingThesis(active).time_exit_sample_ratio, 1) }}</span><small>{{ holdingThesis(active).message || '二十日仅作统一研究窗口。' }}</small></div><h3 v-if="holdingPolicies(active).length">持有窗口政策</h3><div v-if="holdingPolicies(active).length" class="policy-detail"><div v-for="policy in holdingPolicies(active)" :key="policy.key" :class="policyTone(policy.action)"><b>{{ 中文(policy.action) }}</b><span>{{ policy.label }}</span><small>{{ policy.sample_count }} 条样本 · 胜率 {{ 百分比(policy.managed_win_rate) }} · 收益 {{ 百分比(policy.managed_average_return) }}</small><em>{{ policy.evidence }}</em></div></div><h3>反证与取消条件</h3><el-alert v-for="line in active.counter_evidence_json" :key="line" :title="中文文本(line)" type="warning" :closable="false" show-icon /></template>
     </el-drawer>
     <el-dialog v-model="buyOpen" title="确认实际成交" width="430px">
       <el-form label-position="top"><el-form-item label="实际成交价"><el-input-number v-model="buy.price" :precision="3" :min="0.01" /></el-form-item><el-form-item label="成交数量（整百股）"><el-input-number v-model="buy.quantity" :step="100" :min="100" /></el-form-item><el-form-item label="组合仓位"><el-slider v-model="buy.position_pct" :min="1" :max="20" show-input /></el-form-item></el-form>
@@ -412,9 +697,12 @@ onMounted(load);
 .window-chip.decision{margin-left:6px;color:#0369a1;background:rgba(14,165,233,.1)}
 .window-chip.capital{margin-left:6px;color:#047857;background:rgba(16,185,129,.11)}
 .window-chip.thesis{display:flex;width:max-content;max-width:100%;color:#92400e;background:rgba(245,158,11,.12)}
+.window-chip.research-tier{color:#7c2d12;background:rgba(251,146,60,.14)}
 .thesis-detail{display:grid;gap:5px;margin-bottom:14px;padding:10px;border-radius:10px;background:rgba(245,158,11,.08)}.thesis-detail b{color:#92400e;font-size:12px}.thesis-detail span{font-size:12px;font-weight:800}.thesis-detail small{color:var(--aq-text-muted);font-size:11px;line-height:1.45}
 .evidence-cell{color:var(--aq-text-muted);font-size:11px;white-space:normal}
 .combo-board{padding:14px}.combo-head{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:10px}.combo-head span{color:var(--aq-primary);font-size:10px;font-weight:800;letter-spacing:.12em}.combo-head h2{margin:3px 0 0;font-size:18px}.combo-head b{color:var(--aq-text-muted);font-size:12px}.combo-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}.combo-card{min-width:0;padding:10px;border:1px solid var(--aq-border-subtle);border-radius:10px;background:var(--aq-surface-subtle)}.combo-card div{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.combo-card span{color:var(--aq-text-muted);font-size:11px}.combo-card b{color:var(--aq-text);font-size:12px;text-align:right}.combo-card p{min-height:34px;margin:7px 0;color:var(--aq-text-secondary);font-size:11px;line-height:1.45}.combo-card small,.combo-card em{display:block;color:var(--aq-text-muted);font-size:10px;font-style:normal}.combo-research{display:block!important;margin:7px 0;padding:6px;border-radius:8px;background:rgba(15,23,42,.05)}.combo-research b{display:block;overflow:hidden;text-align:left;text-overflow:ellipsis;white-space:nowrap;color:var(--aq-text-secondary);font-size:10px;font-weight:700;line-height:1.5}.combo-card[data-status="PRODUCTION_ROUTE_READY"]{border-color:rgba(16,185,129,.26);background:rgba(16,185,129,.08)}.combo-card[data-status="TRIAL_ROUTE_READY"],.combo-card[data-status="RESEARCH_OBSERVATION_ROUTE_READY"]{border-color:rgba(14,165,233,.26);background:rgba(14,165,233,.08)}.combo-card[data-status="MISSING_SLEEVE"],.combo-card[data-status="QUALITY_GATE_BLOCKED"]{border-color:rgba(245,158,11,.28);background:rgba(245,158,11,.08)}
+.today-combo{padding:14px}.today-combo-head{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:10px}.today-combo-head span{color:var(--aq-primary);font-size:10px;font-weight:800;letter-spacing:.12em}.today-combo-head h2{margin:3px 0 0;font-size:18px}.today-combo-head b{color:var(--aq-text-muted);font-size:12px}.portfolio-status,.review-schedule,.monitoring-schedule,.iteration-queue,.mature-plan{display:flex;align-items:center;gap:10px;margin-bottom:10px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,.04);color:var(--aq-text-secondary);font-size:12px}.portfolio-status span,.review-schedule span,.monitoring-schedule span,.iteration-queue span,.mature-plan span{font-weight:850;color:var(--aq-primary)}.portfolio-status b,.review-schedule b,.monitoring-schedule b,.iteration-queue b,.mature-plan b{font-size:13px;color:var(--aq-text)}.portfolio-status em,.review-schedule em,.monitoring-schedule em,.iteration-queue em,.mature-plan em{min-width:0;overflow:hidden;font-style:normal;text-overflow:ellipsis;white-space:nowrap}.review-schedule.due,.monitoring-schedule.risk,.portfolio-status.action,.mature-plan.ready{background:rgba(245,158,11,.12)}.review-schedule.due span,.monitoring-schedule.risk span,.portfolio-status.action span,.mature-plan.ready span{color:#b45309}.iteration-queue{background:rgba(14,165,233,.1)}.iteration-queue span{color:#0369a1}.allocation-board{display:grid;gap:8px;margin-bottom:10px;padding:9px 10px;border:1px solid rgba(14,165,233,.18);border-radius:10px;background:rgba(14,165,233,.06)}.allocation-board.filled{border-color:rgba(16,185,129,.24);background:rgba(16,185,129,.08)}.allocation-board.risk{border-color:rgba(245,158,11,.28);background:rgba(245,158,11,.1)}.allocation-head{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto;gap:8px;align-items:center;color:var(--aq-text-secondary);font-size:12px}.allocation-head span{font-weight:850;color:var(--aq-primary)}.allocation-board.filled .allocation-head span{color:#047857}.allocation-board.risk .allocation-head span{color:#b45309}.allocation-head b{color:var(--aq-text);font-size:13px}.allocation-head em{overflow:hidden;font-style:normal;text-overflow:ellipsis;white-space:nowrap}.allocation-sleeves,.allocation-evidence{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}.allocation-sleeves span,.allocation-evidence span{min-width:0;padding:7px;border-radius:8px;background:var(--aq-surface);font-size:10px}.allocation-sleeves b,.allocation-sleeves em,.allocation-evidence b,.allocation-evidence em{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.allocation-sleeves b,.allocation-evidence b{color:var(--aq-text);font-size:11px}.allocation-sleeves em,.allocation-evidence em{margin-top:2px;color:var(--aq-text-muted);font-style:normal}.allocation-evidence{padding-top:2px}.allocation-evidence span{background:rgba(255,255,255,.72)}.allocation-evidence .evidence-action{display:grid;gap:5px;align-content:start}.allocation-evidence .evidence-action .el-button{justify-self:start}.allocation-evidence .evidence-action em{white-space:normal}.allocation-sleeves span[data-status="FILLED"]{background:rgba(16,185,129,.11)}.allocation-sleeves span[data-status="PARTIAL"],.allocation-sleeves span[data-status="MISSING"],.allocation-sleeves span[data-status="OVERFILLED"]{background:rgba(245,158,11,.12)}.combo-progress{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:7px;margin-bottom:10px}.combo-progress span{overflow:hidden;padding:8px;border-radius:8px;background:var(--aq-surface-subtle);color:var(--aq-text-muted);font-size:10px;text-overflow:ellipsis;white-space:nowrap}.combo-progress b{display:block;margin-top:2px;color:var(--aq-text);font-size:12px}.today-combo-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.today-sleeve{min-width:0;padding:12px;border:1px solid rgba(14,165,233,.24);border-radius:10px;background:rgba(14,165,233,.07)}.today-sleeve.cash{border-color:rgba(100,116,139,.28);background:rgba(100,116,139,.08)}.today-sleeve header{display:flex;align-items:center;justify-content:space-between;gap:10px}.today-sleeve header span{font-size:13px;font-weight:850}.today-sleeve header b{font-size:18px}.sleeve-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:10px 0}.sleeve-metrics span{overflow:hidden;padding:6px 7px;border-radius:8px;color:var(--aq-text-secondary);background:var(--aq-surface);font-size:11px;text-overflow:ellipsis;white-space:nowrap}.sleeve-watch{display:grid;grid-template-columns:auto auto 1fr;gap:7px;align-items:center;margin:0 0 9px;padding:7px 8px;border-radius:8px;color:#0369a1;background:rgba(14,165,233,.1);font-size:11px}.sleeve-watch span,.sleeve-watch b{font-weight:850}.sleeve-watch em{overflow:hidden;color:var(--aq-text-muted);font-style:normal;text-overflow:ellipsis;white-space:nowrap}.sleeve-watch.weak{color:#b45309;background:rgba(245,158,11,.12)}.today-sleeve p{margin:0;color:var(--aq-text);font-size:12px;font-weight:800}.today-sleeve small{display:block;min-height:30px;margin-top:5px;color:var(--aq-text-muted);font-size:11px;line-height:1.45}.sleeve-watch small{grid-column:1/-1;min-height:auto;margin:0;color:var(--aq-text-muted);font-size:10px}.candidate-row,.maturity-row,.monitoring-row{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}.candidate-row b,.maturity-row b,.monitoring-row b{padding:5px 7px;border-radius:8px;color:var(--aq-primary);background:var(--aq-primary-soft);font-size:10px}.maturity-row b{color:var(--aq-text-secondary);background:rgba(15,23,42,.05)}.monitoring-row b{color:#0369a1;background:rgba(14,165,233,.1)}.today-sleeve.cash .candidate-row b{color:var(--aq-text-muted);background:rgba(100,116,139,.12)}
 @media(max-width:1250px){.combo-grid{grid-template-columns:repeat(3,1fr)}}
-@media(max-width:760px){.combo-head{align-items:flex-start;flex-direction:column}.combo-grid{grid-template-columns:1fr}}
+@media(max-width:1100px){.combo-progress{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:760px){.combo-head{align-items:flex-start;flex-direction:column}.combo-grid,.combo-progress,.allocation-sleeves,.allocation-evidence{grid-template-columns:1fr}.allocation-head{grid-template-columns:1fr}.allocation-head em{white-space:normal}.sleeve-watch{grid-template-columns:1fr}.sleeve-watch em,.portfolio-status em,.iteration-queue em,.mature-plan em{white-space:normal}.portfolio-status,.iteration-queue,.mature-plan{align-items:flex-start;flex-direction:column}}
 </style>

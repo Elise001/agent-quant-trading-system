@@ -36,9 +36,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "capital-ranking-experiment",
             "sample-factor-audit",
             "repair-research-context",
+            "daily-plan-research-replay",
+            "daily-plan-research-allocation-experiment",
+            "daily-plan-candidate-allocation-experiment",
+            "daily-plan-candidate-allocation-stability-experiment",
+            "daily-plan-defensive-replacement-experiment",
+            "daily-plan-research-slice-diagnostic",
             "trial-paper-replay",
             "trial-coverage-diagnostic",
             "offline-selected-paper-replay",
+            "sector-routing-diagnostic",
+            "sector-route-paper-replay",
+            "sector-route-exit-diagnostic",
+            "sector-route-filtered-paper-diagnostic",
             "strategy-experiment-summary",
             "legacy-history",
         ],
@@ -58,11 +68,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--strategy-preload-cross-sections", type=int, help="策略研究单批最多预热横截面日期数；0 表示不预热横截面")
     parser.add_argument("--strategy-anchor-eval-limit", type=int, help="策略研究单批仅评估最近 N 个可运行锚点")
     parser.add_argument("--strategy-anchor-eval-offset", type=int, default=0, help="策略研究从最新可运行锚点向前跳过 N 个后再取评估窗口，默认 0")
+    parser.add_argument("--route-regime", action="append", help="行业路由诊断/回放允许的市场路由，可重复传入")
+    parser.add_argument("--sector-group", action="append", help="行业路由纸面回放允许的行业组，可重复传入")
+    parser.add_argument("--rank-mode", help="行业路由纸面回放强制使用的排序模式")
+    parser.add_argument("--exit-rule", help="行业路由纸面回放记录的研究退出规则标签")
     parser.add_argument("--factor-min-samples", type=int, default=10, help="样本因子审计最小分桶样本数，默认 10")
     parser.add_argument("--repair-limit", type=int, help="研究样本上下文字段单次最多修复条数；默认不限制")
     parser.add_argument("--trial-replay-start", type=date.fromisoformat, help="试运行纸面观察历史回放起始日期")
     parser.add_argument("--trial-replay-end", type=date.fromisoformat, help="试运行纸面观察历史回放结束日期")
     parser.add_argument("--trial-replay-limit", type=int, default=12, help="试运行纸面观察历史回放日期数，默认 12")
+    parser.add_argument("--research-sleeve", default="WEAK_REPAIR", help="Daily Plan research replay 切片诊断的 sleeve")
+    parser.add_argument("--mature-through", type=date.fromisoformat, help="Daily Plan research replay 后可选成熟复盘截止日期")
     parser.add_argument("--candidate-key", help="试运行候选 key，用于覆盖诊断")
     parser.add_argument("--offset", type=int, default=0, help="定向样本偏移量，默认 0")
     parser.add_argument(
@@ -82,6 +98,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--summary-compact",
         action="store_true",
         help="策略实验汇总/快速研究仅打印紧凑摘要，完整结果仍可写入 log-file",
+    )
+    parser.add_argument(
+        "--include-sector-exit-variants",
+        action="store_true",
+        help="候选组合稳定性实验中额外比较 SECTOR_ROUTE 出口变体矩阵；该选项较慢。",
     )
     return parser.parse_args(argv)
 
@@ -1333,8 +1354,15 @@ def compact_strategy_experiment_result(result: dict[str, Any]) -> dict[str, Any]
     rows = []
     for item in result.get("experiments") or []:
         capital = item.get("capital_replay") or {}
+        best_capital = item.get("best_capital_replay") or capital
         selected_metrics = capital.get("selected_metrics") or {}
+        best_selected_metrics = best_capital.get("selected_metrics") or {}
         replacement = capital.get("replacement_quality") or {}
+        executed_replacement = capital.get("executed_replacement_quality") or {}
+        rollover_policy = capital.get("same_symbol_rollover_policy") or {}
+        best_replacement = best_capital.get("replacement_quality") or {}
+        best_executed_replacement = best_capital.get("executed_replacement_quality") or {}
+        best_rollover_policy = best_capital.get("same_symbol_rollover_policy") or {}
         gate = item.get("research_gate") or {}
         context_slices = item.get("context_slices") or {}
         rows.append(
@@ -1362,13 +1390,46 @@ def compact_strategy_experiment_result(result: dict[str, Any]) -> dict[str, Any]
                 "selected_sample_count": capital.get("selected_sample_count") or 0,
                 "selected_managed_win_rate": selected_metrics.get("managed_win_rate"),
                 "selected_managed_average_return": selected_metrics.get("managed_average_return"),
+                "best_capital_rank_mode": best_capital.get("rank_mode"),
+                "best_capital_execution_mode": best_capital.get("execution_mode"),
+                "best_selected_sample_count": best_capital.get("selected_sample_count") or 0,
+                "best_selected_managed_win_rate": best_selected_metrics.get("managed_win_rate"),
+                "best_selected_managed_average_return": best_selected_metrics.get("managed_average_return"),
                 "opportunity_status": (capital.get("opportunity_cost") or {}).get("status"),
+                "best_opportunity_status": (best_capital.get("opportunity_cost") or {}).get("status"),
                 "replacement_comparable_events": replacement.get("comparable_event_count"),
                 "replacement_helpful_rate": replacement.get("replace_helpful_rate"),
                 "replacement_average_advantage": replacement.get("average_advantage"),
                 "real_replacement_comparable_events": replacement.get("replacement_comparable_event_count"),
                 "real_replacement_helpful_rate": replacement.get("replacement_helpful_rate"),
                 "real_replacement_average_advantage": replacement.get("average_replacement_advantage"),
+                "executed_real_replacement_comparable_events": executed_replacement.get(
+                    "replacement_comparable_event_count"
+                ),
+                "executed_real_replacement_helpful_rate": executed_replacement.get("replacement_helpful_rate"),
+                "executed_real_replacement_average_advantage": executed_replacement.get(
+                    "average_replacement_advantage"
+                ),
+                "best_real_replacement_comparable_events": best_replacement.get("replacement_comparable_event_count"),
+                "best_real_replacement_helpful_rate": best_replacement.get("replacement_helpful_rate"),
+                "best_real_replacement_average_advantage": best_replacement.get("average_replacement_advantage"),
+                "best_executed_real_replacement_comparable_events": best_executed_replacement.get(
+                    "replacement_comparable_event_count"
+                ),
+                "best_executed_real_replacement_helpful_rate": best_executed_replacement.get(
+                    "replacement_helpful_rate"
+                ),
+                "best_executed_real_replacement_average_advantage": best_executed_replacement.get(
+                    "average_replacement_advantage"
+                ),
+                "rollover_policy_status": rollover_policy.get("status"),
+                "rollover_policy_decision_counts": rollover_policy.get("decision_counts") or {},
+                "rollover_policy_roll_candidate_count": rollover_policy.get("roll_candidate_count"),
+                "rollover_policy_roll_helpful_rate": rollover_policy.get("roll_helpful_rate"),
+                "rollover_policy_roll_average_advantage": rollover_policy.get("roll_average_advantage"),
+                "rollover_policy_avoided_harmful_count": rollover_policy.get("avoided_harmful_count"),
+                "best_rollover_policy_status": best_rollover_policy.get("status"),
+                "best_rollover_policy_roll_candidate_count": best_rollover_policy.get("roll_candidate_count"),
                 "research_gate": gate.get("status"),
                 "research_blockers": gate.get("blockers") or [],
                 "top_blockers": item.get("top_blockers") or {},
@@ -1390,6 +1451,346 @@ def compact_strategy_experiment_result(result: dict[str, Any]) -> dict[str, Any]
         "next_symbol_after": result.get("next_symbol_after"),
         "selected_symbols": result.get("selected_symbols") or [],
         "experiments": rows,
+    }
+
+
+def compact_sector_routing_diagnostic(result: dict[str, Any]) -> dict[str, Any]:
+    ranked = result.get("ranked_replay") or {}
+    selected = ranked.get("selected_metrics") or {}
+    skipped = ranked.get("skipped_metrics") or {}
+    group_segments = result.get("group_segments") or {}
+    selected_segments = ranked.get("selected_segments") or {}
+    group_rows = []
+    for key, metrics in group_segments.items():
+        group_rows.append(
+            {
+                "sector_group": key,
+                "sample_count": metrics.get("sample_count") or 0,
+                "managed_win_rate": metrics.get("managed_win_rate"),
+                "managed_average_return": metrics.get("managed_average_return"),
+                "win_rate_20d": metrics.get("win_rate_20d"),
+                "average_return_20d": metrics.get("average_return_20d"),
+                "average_signal_score": metrics.get("average_signal_score"),
+                "selected_sample_count": (selected_segments.get(key) or {}).get("sample_count") or 0,
+                "selected_managed_win_rate": (selected_segments.get(key) or {}).get("managed_win_rate"),
+                "selected_managed_average_return": (selected_segments.get(key) or {}).get("managed_average_return"),
+            }
+        )
+    group_rows.sort(
+        key=lambda row: (
+            float(row.get("selected_managed_average_return") if row.get("selected_managed_average_return") is not None else -999),
+            float(row.get("managed_average_return") if row.get("managed_average_return") is not None else -999),
+            int(row.get("sample_count") or 0),
+        ),
+        reverse=True,
+    )
+    variants = []
+    for item in result.get("ranked_replay_variants") or []:
+        item_selected = item.get("selected_metrics") or {}
+        variants.append(
+            {
+                "rank_mode": item.get("rank_mode"),
+                "selected_group_count": item.get("selected_group_count") or 0,
+                "selected_managed_win_rate": item_selected.get("managed_win_rate"),
+                "selected_managed_average_return": item_selected.get("managed_average_return"),
+                "selected_win_rate_20d": item_selected.get("win_rate_20d"),
+                "selected_average_return_20d": item_selected.get("average_return_20d"),
+                "opportunity_status": (item.get("opportunity_cost") or {}).get("status"),
+            }
+        )
+    variants.sort(
+        key=lambda row: (
+            float(row.get("selected_managed_average_return") if row.get("selected_managed_average_return") is not None else -999),
+            float(row.get("selected_managed_win_rate") if row.get("selected_managed_win_rate") is not None else -999),
+        ),
+        reverse=True,
+    )
+    return {
+        "status": result.get("status"),
+        "experiment_family": result.get("experiment_family"),
+        "strategy_version": result.get("strategy_version"),
+        "diagnosed": result.get("diagnosed") or 0,
+        "group_sample_count": result.get("group_sample_count") or 0,
+        "next_symbol_after": result.get("next_symbol_after"),
+        "evaluated_anchor_dates": result.get("evaluated_anchor_dates") or [],
+        "anchor_eval_limit": result.get("anchor_eval_limit"),
+        "anchor_eval_offset": result.get("anchor_eval_offset"),
+        "time_budget_reached": result.get("time_budget_reached"),
+        "top_sector_groups": result.get("top_sector_groups"),
+        "best_rank_mode": ranked.get("rank_mode"),
+        "selected_group_count": ranked.get("selected_group_count") or 0,
+        "selected_managed_win_rate": selected.get("managed_win_rate"),
+        "selected_managed_average_return": selected.get("managed_average_return"),
+        "selected_win_rate_20d": selected.get("win_rate_20d"),
+        "selected_average_return_20d": selected.get("average_return_20d"),
+        "skipped_group_count": ranked.get("skipped_group_count") or 0,
+        "skipped_managed_win_rate": skipped.get("managed_win_rate"),
+        "skipped_managed_average_return": skipped.get("managed_average_return"),
+        "opportunity_status": (ranked.get("opportunity_cost") or {}).get("status"),
+        "decision": result.get("decision") or {},
+        "rank_variants": variants,
+        "top_sector_group_segments": group_rows[:8],
+    }
+
+
+def compact_sector_route_paper_replay(result: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "status": result.get("status"),
+        "start": result.get("start"),
+        "end": result.get("end"),
+        "limit": result.get("limit"),
+        "reason": result.get("reason"),
+        "symbol_after": result.get("symbol_after"),
+        "symbol_limit": result.get("symbol_limit"),
+        "allowed_route_regimes": result.get("allowed_route_regimes"),
+        "allowed_sector_groups": result.get("allowed_sector_groups"),
+        "rank_mode_override": result.get("rank_mode_override"),
+        "exit_rule": result.get("exit_rule"),
+        "next_symbol_after": result.get("next_symbol_after"),
+        "time_budget_reached": result.get("time_budget_reached"),
+        "date_count": result.get("date_count") or 0,
+        "created": result.get("created") or 0,
+        "retained": result.get("retained") or 0,
+        "rank_modes": result.get("rank_modes") or [],
+        "sector_group_counts": result.get("sector_group_counts") or {},
+        "dates": [
+            {
+                "signal_date": item.get("signal_date"),
+                "created": item.get("created") or 0,
+                "retained": item.get("retained") or 0,
+                "selected_route_count": item.get("selected_route_count") or 0,
+                "status": item.get("status"),
+                "diagnostic_status": item.get("diagnostic_status"),
+                "diagnostic_sample_count": item.get("diagnostic_sample_count"),
+                "diagnostic_group_sample_count": item.get("diagnostic_group_sample_count"),
+                "diagnostic_allowed_route_regimes": item.get("diagnostic_allowed_route_regimes"),
+                "diagnostic_note": item.get("diagnostic_note"),
+                "rank_mode": item.get("rank_mode"),
+                "allowed_sector_groups": item.get("allowed_sector_groups"),
+                "exit_rule": item.get("exit_rule"),
+                "sector_groups": item.get("sector_groups") or [],
+                "next_symbol_after": item.get("next_symbol_after"),
+                "time_budget_reached": item.get("time_budget_reached"),
+            }
+            for item in result.get("dates") or []
+        ],
+    }
+
+
+def compact_sector_route_exit_diagnostic(result: dict[str, Any]) -> dict[str, Any]:
+    def top_segments(segments: dict[str, Any], variant: str) -> list[dict[str, Any]]:
+        rows = []
+        for key, metrics in (segments.get(variant) or {}).items():
+            rows.append(
+                {
+                    "key": key,
+                    "sample_count": metrics.get("sample_count") or 0,
+                    "win_rate": metrics.get("win_rate"),
+                    "average_return": metrics.get("average_return"),
+                    "average_mae_pct": metrics.get("average_mae_pct"),
+                    "worst_mae_pct": metrics.get("worst_mae_pct"),
+                    "average_mfe_pct": metrics.get("average_mfe_pct"),
+                    "average_holding_days": metrics.get("average_holding_days"),
+                    "average_return_per_holding_day": metrics.get("average_return_per_holding_day"),
+                    "total_holding_days": metrics.get("total_holding_days"),
+                    "max_concurrent_positions": metrics.get("max_concurrent_positions"),
+                    "capacity_exceeded_days": metrics.get("capacity_exceeded_days"),
+                    "average_concurrent_positions": metrics.get("average_concurrent_positions"),
+                    "capacity_status": metrics.get("capacity_status"),
+                    "exit_breakdown": metrics.get("exit_breakdown") or {},
+                }
+            )
+        rows.sort(
+            key=lambda item: (
+                float(item.get("average_return") if item.get("average_return") is not None else -999),
+                float(item.get("win_rate") if item.get("win_rate") is not None else -999),
+                int(item.get("sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        return rows[:8]
+
+    best = result.get("best_variant") or {}
+    best_variant = best.get("variant")
+    def top_selector_variants(variants: dict[str, Any], variant: str) -> list[dict[str, Any]]:
+        rows = []
+        for key, item in (variants.get(variant) or {}).items():
+            metrics = item.get("selected_metrics") or {}
+            rows.append(
+                {
+                    "selector_key": key,
+                    "selector_label": item.get("selector_label"),
+                    "filters": item.get("filters") or {},
+                    "candidate_sample_count": item.get("candidate_sample_count") or 0,
+                    "capacity": item.get("capacity"),
+                    "selected_sample_count": item.get("selected_sample_count") or 0,
+                    "skipped_sample_count": item.get("skipped_sample_count") or 0,
+                    "skipped_reasons": item.get("skipped_reasons") or {},
+                    "selected_win_rate": metrics.get("win_rate"),
+                    "selected_average_return": metrics.get("average_return"),
+                    "selected_average_mae_pct": metrics.get("average_mae_pct"),
+                    "selected_worst_mae_pct": metrics.get("worst_mae_pct"),
+                    "selected_average_holding_days": metrics.get("average_holding_days"),
+                    "selected_total_holding_days": metrics.get("total_holding_days"),
+                    "selected_max_concurrent_positions": metrics.get("max_concurrent_positions"),
+                    "selected_capacity_exceeded_days": metrics.get("capacity_exceeded_days"),
+                    "selected_capacity_status": metrics.get("capacity_status"),
+                    "selected_exit_breakdown": metrics.get("exit_breakdown") or {},
+                }
+            )
+        rows.sort(
+            key=lambda item: (
+                float(item.get("selected_win_rate") if item.get("selected_win_rate") is not None else -999),
+                float(item.get("selected_average_return") if item.get("selected_average_return") is not None else -999),
+                int(item.get("selected_sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        return rows[:8]
+
+    variant_rows = []
+    for key, metrics in (result.get("variant_metrics") or {}).items():
+        variant_rows.append(
+            {
+                "variant": key,
+                "sample_count": metrics.get("sample_count") or 0,
+                "win_rate": metrics.get("win_rate"),
+                "average_return": metrics.get("average_return"),
+                "average_mae_pct": metrics.get("average_mae_pct"),
+                "worst_mae_pct": metrics.get("worst_mae_pct"),
+                "average_mfe_pct": metrics.get("average_mfe_pct"),
+                "average_holding_days": metrics.get("average_holding_days"),
+                "average_return_per_holding_day": metrics.get("average_return_per_holding_day"),
+                "total_holding_days": metrics.get("total_holding_days"),
+                "max_concurrent_positions": metrics.get("max_concurrent_positions"),
+                "capacity_exceeded_days": metrics.get("capacity_exceeded_days"),
+                "average_concurrent_positions": metrics.get("average_concurrent_positions"),
+                "capacity_status": metrics.get("capacity_status"),
+                "exit_breakdown": metrics.get("exit_breakdown") or {},
+            }
+        )
+    variant_rows.sort(
+        key=lambda item: (
+            float(item.get("average_return") if item.get("average_return") is not None else -999),
+            float(item.get("win_rate") if item.get("win_rate") is not None else -999),
+        ),
+        reverse=True,
+    )
+    return {
+        "status": result.get("status"),
+        "strategy_key": result.get("strategy_key"),
+        "route_regimes": result.get("route_regimes"),
+        "sample_count": result.get("sample_count") or 0,
+        "best_variant": best,
+        "variants": variant_rows,
+        "capacity_selected": result.get("capacity_selected_metrics") or {},
+        "top_capacity_selector_variants": top_selector_variants(
+            result.get("capacity_selector_variant_metrics") or {},
+            best_variant,
+        )
+        if best_variant
+        else [],
+        "top_route_segments": top_segments(result.get("route_segments") or {}, best_variant) if best_variant else [],
+        "top_sector_group_segments": top_segments(result.get("sector_group_segments") or {}, best_variant)
+        if best_variant
+        else [],
+        "top_rank_mode_segments": top_segments(result.get("rank_mode_segments") or {}, best_variant)
+        if best_variant
+        else [],
+    }
+
+
+def compact_sector_route_filtered_paper_diagnostic(result: dict[str, Any]) -> dict[str, Any]:
+    def segment_rows(segments: dict[str, Any]) -> list[dict[str, Any]]:
+        rows = []
+        for key, metrics in segments.items():
+            rows.append(
+                {
+                    "key": key,
+                    "sample_count": metrics.get("sample_count") or 0,
+                    "win_rate": metrics.get("win_rate"),
+                    "average_return": metrics.get("average_return"),
+                    "average_mae_pct": metrics.get("average_mae_pct"),
+                    "worst_mae_pct": metrics.get("worst_mae_pct"),
+                    "average_holding_days": metrics.get("average_holding_days"),
+                    "max_concurrent_positions": metrics.get("max_concurrent_positions"),
+                    "capacity_exceeded_days": metrics.get("capacity_exceeded_days"),
+                    "capacity_status": metrics.get("capacity_status"),
+                    "exit_breakdown": metrics.get("exit_breakdown") or {},
+                }
+            )
+        rows.sort(
+            key=lambda item: (
+                float(item.get("average_return") if item.get("average_return") is not None else -999),
+                float(item.get("win_rate") if item.get("win_rate") is not None else -999),
+                int(item.get("sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        return rows[:8]
+
+    def capacity_exit_rows(variants: dict[str, Any]) -> list[dict[str, Any]]:
+        rows = []
+        for key, item in variants.items():
+            rows.append(
+                {
+                    "variant": key,
+                    "selected_sample_count": item.get("selected_sample_count") or 0,
+                    "selected_win_rate": item.get("selected_win_rate"),
+                    "selected_average_return": item.get("selected_average_return"),
+                    "selected_average_mae_pct": item.get("selected_average_mae_pct"),
+                    "selected_worst_mae_pct": item.get("selected_worst_mae_pct"),
+                    "selected_average_holding_days": item.get("selected_average_holding_days"),
+                    "selected_max_concurrent_positions": item.get("selected_max_concurrent_positions"),
+                    "selected_capacity_exceeded_days": item.get("selected_capacity_exceeded_days"),
+                    "selected_capacity_status": item.get("selected_capacity_status"),
+                    "selected_exit_breakdown": item.get("selected_exit_breakdown") or {},
+                    "full_sample_count": ((item.get("full_metrics") or {}).get("sample_count") or 0),
+                    "full_average_return": ((item.get("full_metrics") or {}).get("average_return")),
+                    "full_capacity_status": ((item.get("full_metrics") or {}).get("capacity_status")),
+                }
+            )
+        rows.sort(
+            key=lambda item: (
+                int(item.get("selected_sample_count") or 0),
+                float(item.get("selected_average_return") if item.get("selected_average_return") is not None else -999),
+                float(item.get("selected_win_rate") if item.get("selected_win_rate") is not None else -999),
+            ),
+            reverse=True,
+        )
+        return rows[:8]
+
+    capacity = result.get("capacity_selected") or {}
+    selected_metrics = capacity.get("selected_metrics") or {}
+    return {
+        "status": result.get("status"),
+        "strategy_key": result.get("strategy_key"),
+        "filters": result.get("filters") or {},
+        "sample_count": result.get("sample_count") or 0,
+        "signal_date_count": result.get("signal_date_count") or 0,
+        "decision": result.get("decision") or {},
+        "full_metrics": result.get("full_metrics") or {},
+        "capacity_selected": {
+            "capacity": capacity.get("capacity"),
+            "candidate_sample_count": capacity.get("candidate_sample_count") or 0,
+            "selected_sample_count": capacity.get("selected_sample_count") or 0,
+            "skipped_sample_count": capacity.get("skipped_sample_count") or 0,
+            "skipped_reasons": capacity.get("skipped_reasons") or {},
+            "selected_win_rate": selected_metrics.get("win_rate"),
+            "selected_average_return": selected_metrics.get("average_return"),
+            "selected_average_mae_pct": selected_metrics.get("average_mae_pct"),
+            "selected_worst_mae_pct": selected_metrics.get("worst_mae_pct"),
+            "selected_average_holding_days": selected_metrics.get("average_holding_days"),
+            "selected_max_concurrent_positions": selected_metrics.get("max_concurrent_positions"),
+            "selected_capacity_exceeded_days": selected_metrics.get("capacity_exceeded_days"),
+            "selected_capacity_status": selected_metrics.get("capacity_status"),
+            "selected_exit_breakdown": selected_metrics.get("exit_breakdown") or {},
+            "top_selected": capacity.get("top_selected") or [],
+        },
+        "top_capacity_exit_variants": capacity_exit_rows(result.get("capacity_exit_variants") or {}),
+        "top_sector_group_segments": segment_rows(result.get("sector_group_segments") or {}),
+        "top_rank_mode_segments": segment_rows(result.get("rank_mode_segments") or {}),
+        "top_signal_month_segments": segment_rows(result.get("signal_month_segments") or {}),
     }
 
 
@@ -1600,6 +2001,62 @@ def compact_sample_factor_audit(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def compact_daily_plan_candidate_allocation(result: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "status": result.get("status"),
+        "start": result.get("start"),
+        "end": result.get("end"),
+        "signal_date_count": result.get("signal_date_count"),
+        "decision": result.get("decision"),
+        "candidate_sources": result.get("candidate_sources"),
+        "top_candidates": [
+            {
+                "name": item.get("name"),
+                "gate": item.get("gate"),
+                "decision_metrics": item.get("decision_metrics"),
+                "cash_reserve_ratio": item.get("cash_reserve_ratio"),
+                "blockers": item.get("blockers"),
+            }
+            for item in result.get("top_candidates") or []
+        ],
+    }
+
+
+def compact_daily_plan_candidate_allocation_stability(result: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "status": result.get("status"),
+        "start": result.get("start"),
+        "end": result.get("end"),
+        "window_count": result.get("window_count"),
+        "decision": result.get("decision"),
+        "stability": result.get("stability"),
+        "sector_capacity_exit_variant_summaries": [
+            {
+                "sector_capacity_exit_variant": item.get("sector_capacity_exit_variant"),
+                "combo_variant": item.get("combo_variant"),
+                "status": item.get("status"),
+                "passed_window_count": item.get("passed_window_count"),
+                "average_managed_win_rate": item.get("average_managed_win_rate"),
+                "average_managed_return": item.get("average_managed_return"),
+                "worst_window_return": item.get("worst_window_return"),
+                "minimum_managed_sample_count": item.get("minimum_managed_sample_count"),
+                "sector_rows_by_window": item.get("sector_rows_by_window"),
+            }
+            for item in (result.get("sector_capacity_exit_variant_summaries") or [])[:5]
+        ],
+        "windows": [
+            {
+                "start": item.get("start"),
+                "end": item.get("end"),
+                "top_variant": item.get("top_variant"),
+                "decision_status": item.get("decision_status"),
+                "variants": item.get("variants"),
+            }
+            for item in result.get("windows") or []
+        ],
+    }
+
+
 def _latest_trade_date(db) -> date | None:
     return db.scalar(select(func.max(DailyBarRecord.trade_date)))
 
@@ -1795,6 +2252,85 @@ def main(argv: list[str] | None = None) -> int:
             append_log(args.log_file, {"stage": "sample-factor-audit", "batch": 1, **result})
             return 0
 
+        if command == "daily-plan-research-replay":
+            result = DailyPlanService(db).replay_daily_plan_research_trials(
+                start=args.trial_replay_start or args.strategy_anchor_start,
+                end=args.trial_replay_end,
+                limit=args.trial_replay_limit,
+                mature_through=args.mature_through,
+            )
+            print("[DAILY_PLAN_RESEARCH_REPLAY] " + _json(result))
+            append_log(args.log_file, {"stage": "daily-plan-research-replay", "batch": 1, **result})
+            return 0
+
+        if command == "daily-plan-research-allocation-experiment":
+            start = args.trial_replay_start or args.strategy_anchor_start
+            end = args.trial_replay_end
+            if start is None or end is None:
+                print("daily-plan-research-allocation-experiment requires --trial-replay-start and --trial-replay-end")
+                return 2
+            result = DailyPlanService(db).research_combo_allocation_experiment(start=start, end=end)
+            print("[DAILY_PLAN_RESEARCH_ALLOCATION_EXPERIMENT] " + _json(result))
+            append_log(args.log_file, {"stage": "daily-plan-research-allocation-experiment", "batch": 1, **result})
+            return 0
+
+        if command == "daily-plan-candidate-allocation-experiment":
+            start = args.trial_replay_start or args.strategy_anchor_start
+            end = args.trial_replay_end
+            if start is None or end is None:
+                print("daily-plan-candidate-allocation-experiment requires --trial-replay-start and --trial-replay-end")
+                return 2
+            result = DailyPlanService(db).research_combo_candidate_allocation_experiment(start=start, end=end)
+            output = compact_daily_plan_candidate_allocation(result) if args.summary_compact else result
+            print("[DAILY_PLAN_CANDIDATE_ALLOCATION_EXPERIMENT] " + _json(output))
+            append_log(args.log_file, {"stage": "daily-plan-candidate-allocation-experiment", "batch": 1, **result})
+            return 0
+
+        if command == "daily-plan-candidate-allocation-stability-experiment":
+            start = args.trial_replay_start or args.strategy_anchor_start
+            end = args.trial_replay_end
+            if start is None or end is None:
+                print("daily-plan-candidate-allocation-stability-experiment requires --trial-replay-start and --trial-replay-end")
+                return 2
+            result = DailyPlanService(db).research_combo_candidate_allocation_stability_experiment(
+                start=start,
+                end=end,
+                include_sector_exit_variants=args.include_sector_exit_variants,
+            )
+            output = compact_daily_plan_candidate_allocation_stability(result) if args.summary_compact else result
+            print("[DAILY_PLAN_CANDIDATE_ALLOCATION_STABILITY_EXPERIMENT] " + _json(output))
+            append_log(
+                args.log_file,
+                {"stage": "daily-plan-candidate-allocation-stability-experiment", "batch": 1, **result},
+            )
+            return 0
+
+        if command == "daily-plan-defensive-replacement-experiment":
+            start = args.trial_replay_start or args.strategy_anchor_start
+            end = args.trial_replay_end
+            if start is None or end is None:
+                print("daily-plan-defensive-replacement-experiment requires --trial-replay-start and --trial-replay-end")
+                return 2
+            result = DailyPlanService(db).defensive_replacement_experiment(start=start, end=end)
+            print("[DAILY_PLAN_DEFENSIVE_REPLACEMENT_EXPERIMENT] " + _json(result))
+            append_log(args.log_file, {"stage": "daily-plan-defensive-replacement-experiment", "batch": 1, **result})
+            return 0
+
+        if command == "daily-plan-research-slice-diagnostic":
+            start = args.trial_replay_start or args.strategy_anchor_start
+            end = args.trial_replay_end
+            if start is None or end is None:
+                print("daily-plan-research-slice-diagnostic requires --trial-replay-start and --trial-replay-end")
+                return 2
+            result = DailyPlanService(db).historical_research_replay_slice_diagnostic(
+                start=start,
+                end=end,
+                sleeve=args.research_sleeve,
+            )
+            print("[DAILY_PLAN_RESEARCH_SLICE_DIAGNOSTIC] " + _json(result))
+            append_log(args.log_file, {"stage": "daily-plan-research-slice-diagnostic", "batch": 1, **result})
+            return 0
+
         if command == "trial-paper-replay":
             result = DailyPlanService(db).replay_trial_paper_observations(
                 start=args.trial_replay_start or args.strategy_anchor_start,
@@ -1838,6 +2374,62 @@ def main(argv: list[str] | None = None) -> int:
             )
             print("[OFFLINE_SELECTED_PAPER_REPLAY] " + _json(result))
             append_log(args.log_file, {"stage": "offline-selected-paper-replay", "batch": 1, **result})
+            return 0
+
+        if command == "sector-routing-diagnostic":
+            result = StrategyResearchService(db).experiment_sector_routing_diagnostic(
+                max_symbols=args.strategy_batch_symbols,
+                symbol_after=args.symbol_after,
+                anchor_count=args.strategy_anchor_count or load_strategy_document().active.research.anchor_count,
+                symbol_order=args.strategy_order,
+                anchor_start=args.strategy_anchor_start,
+                preload_cross_sections=args.strategy_preload_cross_sections,
+                anchor_eval_limit=args.strategy_anchor_eval_limit,
+                anchor_eval_offset=args.strategy_anchor_eval_offset,
+                allowed_route_regimes=set(args.route_regime or []) or None,
+                time_budget_seconds=args.strategy_time_budget_seconds,
+            )
+            output = compact_sector_routing_diagnostic(result) if args.summary_compact else result
+            print("[SECTOR_ROUTING_DIAGNOSTIC] " + _json(output))
+            append_log(args.log_file, {"stage": "sector-routing-diagnostic", "batch": 1, **result})
+            return 0
+
+        if command == "sector-route-paper-replay":
+            result = DailyPlanService(db).replay_sector_route_paper_observations(
+                start=args.trial_replay_start or args.strategy_anchor_start,
+                end=args.trial_replay_end,
+                limit=args.trial_replay_limit,
+                symbol_after=args.symbol_after,
+                symbol_limit=args.strategy_batch_symbols,
+                time_budget_seconds=args.strategy_time_budget_seconds,
+                allowed_route_regimes=set(args.route_regime or []) or None,
+                allowed_sector_groups=set(args.sector_group or []) or None,
+                rank_mode_override=args.rank_mode,
+                exit_rule=args.exit_rule,
+            )
+            print("[SECTOR_ROUTE_PAPER_REPLAY] " + _json(compact_sector_route_paper_replay(result)))
+            append_log(args.log_file, {"stage": "sector-route-paper-replay", "batch": 1, **result})
+            return 0
+
+        if command == "sector-route-exit-diagnostic":
+            result = ResearchWorkspaceService(db).sector_route_exit_diagnostic(
+                route_regimes=set(args.route_regime or []) or None,
+            )
+            output = compact_sector_route_exit_diagnostic(result) if args.summary_compact else result
+            print("[SECTOR_ROUTE_EXIT_DIAGNOSTIC] " + _json(output))
+            append_log(args.log_file, {"stage": "sector-route-exit-diagnostic", "batch": 1, **result})
+            return 0
+
+        if command == "sector-route-filtered-paper-diagnostic":
+            result = ResearchWorkspaceService(db).sector_route_filtered_paper_path_diagnostic(
+                route_regimes=set(args.route_regime or []) or None,
+                sector_groups=set(args.sector_group or []) or None,
+                rank_mode=args.rank_mode,
+                exit_rule=args.exit_rule,
+            )
+            output = compact_sector_route_filtered_paper_diagnostic(result) if args.summary_compact else result
+            print("[SECTOR_ROUTE_FILTERED_PAPER_DIAGNOSTIC] " + _json(output))
+            append_log(args.log_file, {"stage": "sector-route-filtered-paper-diagnostic", "batch": 1, **result})
             return 0
 
         if command in {"strategy", "strategy-diagnose", "strategy-experiment"}:

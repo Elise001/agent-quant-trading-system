@@ -81,6 +81,8 @@ class CandidateExperimentSpec:
     maximum_lowvol_rank: float | None = None
     minimum_market_breadth_60: float | None = None
     maximum_market_breadth_60: float | None = None
+    minimum_sector_strength: float | None = None
+    maximum_price_position_60: float | None = None
 
 
 class StrategyResearchService:
@@ -1355,6 +1357,32 @@ class StrategyResearchService:
                 maximum_lowvol_rank=0.40,
             ),
             CandidateExperimentSpec(
+                key="EXPANSION_ADVANCED_MANUFACTURING_RS90_PULLBACK",
+                label="扩张路由先进制造强RS回踩",
+                route_regimes=("EXPANSION",),
+                stop_buffer_pct=0.075,
+                take_profit_r_multiple=1.8,
+                allowed_sector_groups=("先进制造",),
+                minimum_rps_slow=90.0,
+                minimum_lowvol_rank=0.25,
+                maximum_lowvol_rank=0.55,
+            ),
+            CandidateExperimentSpec(
+                key="EXPANSION_SECTOR_GROUP_MOMENTUM_LOWVOL_PULLBACK",
+                label="扩张路由行业组动量低波回踩",
+                route_regimes=("EXPANSION",),
+                stop_buffer_pct=0.075,
+                take_profit_r_multiple=1.8,
+                allowed_sector_groups=("科技成长", "先进制造", "周期资源"),
+                excluded_sectors=("电力", "火力发电", "水务", "港口", "航空", "机场", "银行", "保险"),
+                minimum_rps_fast=78.0,
+                minimum_rps_slow=82.0,
+                minimum_lowvol_rank=0.22,
+                maximum_lowvol_rank=0.48,
+                minimum_sector_strength=0.62,
+                maximum_price_position_60=0.78,
+            ),
+            CandidateExperimentSpec(
                 key="EXPANSION_MEDICAL_LOWVOL_PULLBACK",
                 label="扩张路由医药低波回踩",
                 route_regimes=("EXPANSION",),
@@ -1571,6 +1599,505 @@ class StrategyResearchService:
             "elapsed_seconds": time.monotonic() - started_at,
         }
 
+    def experiment_sector_routing_diagnostic(
+        self,
+        *,
+        max_symbols: int = 180,
+        symbol_after: str | None = None,
+        anchor_count: int | None = None,
+        symbol_order: str = "ranked",
+        anchor_start: Any | None = None,
+        preload_cross_sections: int | None = None,
+        anchor_eval_limit: int | None = None,
+        anchor_eval_offset: int | None = None,
+        exact_anchor_date: Any | None = None,
+        allowed_route_regimes: set[str] | None = None,
+        time_budget_seconds: float | None = None,
+        top_sector_groups: int = 2,
+    ) -> dict[str, Any]:
+        started_at = time.monotonic()
+        route_regimes = {str(item) for item in (allowed_route_regimes or {"REPAIR", "EXPANSION", "HOT"})}
+
+        def budget_reached() -> bool:
+            return time_budget_seconds is not None and time.monotonic() - started_at >= max(0.0, time_budget_seconds)
+
+        plan = self.prepare_backfill_plan(
+            anchor_count=anchor_count,
+            strategy_keys={"TREND_PULLBACK", "WEAK_SUPPORT_RECLAIM"},
+        )
+        plan.filter_anchor_start(anchor_start)
+        exact_anchor = history_date(exact_anchor_date) if exact_anchor_date is not None else None
+        if plan.status != "READY" and exact_anchor is None:
+            return {"status": plan.status, "experiment_family": "SECTOR_ROUTING_DIAGNOSTIC"}
+        anchor_pool = list(plan.anchor_dates)
+        if exact_anchor is not None:
+            if exact_anchor not in anchor_pool:
+                anchor_pool.append(exact_anchor)
+        self._preload_selection_routes(anchor_pool)
+        route_candidates = [
+            value
+            for value in anchor_pool
+            if self._anchor_route(value) in route_regimes
+        ]
+        if exact_anchor is not None:
+            route_candidates = [value for value in route_candidates if history_date(value) == exact_anchor]
+        evaluated_anchor_dates = self._limited_anchor_dates(
+            route_candidates,
+            anchor_eval_limit,
+            anchor_eval_offset=anchor_eval_offset,
+        )
+        if not evaluated_anchor_dates:
+            return {
+                "status": "NO_RUNNABLE_ANCHOR",
+                "experiment_family": "SECTOR_ROUTING_DIAGNOSTIC",
+                "runnable_anchor_dates": plan.runnable_anchor_dates,
+                "evaluated_anchor_dates": [],
+                "anchor_eval_limit": anchor_eval_limit,
+                "anchor_eval_offset": anchor_eval_offset,
+                "exact_anchor_date": exact_anchor_date,
+                "allowed_route_regimes": sorted(route_regimes),
+                "time_budget_seconds": time_budget_seconds,
+                "time_budget_reached": budget_reached(),
+                "elapsed_seconds": time.monotonic() - started_at,
+            }
+        context_preload = self._preload_research_contexts(
+            evaluated_anchor_dates,
+            started_at=started_at,
+            time_budget_seconds=time_budget_seconds,
+            cross_section_limit=preload_cross_sections,
+        )
+        time_budget_reached = budget_reached()
+        rows, selected_symbols = ([], [])
+        if not time_budget_reached:
+            rows, selected_symbols = self._history_rows(
+                min(evaluated_anchor_dates),
+                max(evaluated_anchor_dates),
+                limit=max(1, max_symbols),
+                symbol_after=symbol_after,
+                allowed_sector_groups=None,
+                order=symbol_order,
+            )
+        group_items: defaultdict[tuple[Any, str], list[dict[str, Any]]] = defaultdict(list)
+        diagnosed = 0
+        execution_blockers: Counter[str] = Counter()
+        last_evaluated_symbol: str | None = None
+        for symbol, sector, frame in rows:
+            if budget_reached():
+                time_budget_reached = True
+                break
+            last_evaluated_symbol = symbol
+            date_positions = {value: index for index, value in enumerate(frame["trade_date"].tolist())}
+            positions = [date_positions[value] for value in evaluated_anchor_dates if value in date_positions]
+            context_map = {}
+            for position in positions:
+                if budget_reached():
+                    time_budget_reached = True
+                    break
+                trade_date = frame["trade_date"].iloc[position]
+                context_map[trade_date] = self.contexts.strategy_context(symbol, sector, trade_date)
+            if time_budget_reached:
+                break
+            for position in positions:
+                if budget_reached():
+                    time_budget_reached = True
+                    break
+                history = frame.iloc[max(0, position - self.engine.target_bars + 1) : position + 1].reset_index(
+                    drop=True
+                )
+                future = frame.iloc[position + 1 : position + self.profile.research.horizon_days + 1].reset_index(
+                    drop=True
+                )
+                if len(history) < self.engine.minimum_bars or len(future) < self.profile.research.horizon_days:
+                    continue
+                signal_date = history_date(history["trade_date"].iloc[-1])
+                context = context_map[signal_date]
+                sector_group = context.sector_group or self.contexts._sector_group(sector) or "综合行业"
+                diagnosed += 1
+                proxy = self._sector_routing_symbol_proxy(history, future)
+                if proxy is None:
+                    execution_blockers["SECTOR_PROXY_EXECUTION_BLOCKED"] += 1
+                    continue
+                features = self._complementary_candidate_features(history)
+                group_items[(signal_date, sector_group)].append(
+                    {
+                        "symbol": symbol,
+                        "sector": sector,
+                        "signal_date": signal_date,
+                        "route_regime": context.route_regime,
+                        "sector_group": sector_group,
+                        "sector_strength": context.sector_strength,
+                        "rps_fast": context.rps_fast,
+                        "rps_slow": context.rps_slow,
+                        "market_breadth_60": context.market_breadth_60,
+                        "lowvol_rank": context.lowvol_rank,
+                        "price_position_60": features.get("price_position_60"),
+                        "drawdown_60": features.get("drawdown_60"),
+                        **proxy,
+                    }
+                )
+            if time_budget_reached:
+                break
+        records_by_date: defaultdict[Any, list[dict[str, Any]]] = defaultdict(list)
+        for (signal_date, sector_group), items in sorted(group_items.items()):
+            record = self._sector_routing_group_record(signal_date, sector_group, items)
+            records_by_date[signal_date].append(record)
+        all_records = [record for rows_for_day in records_by_date.values() for record in rows_for_day]
+        ranked_replay_variants = self._sector_routing_ranked_replay_variants(
+            records_by_date,
+            top_n=top_sector_groups,
+        )
+        ranked_replay = self._best_sector_routing_replay(ranked_replay_variants)
+        group_segments = self._sector_routing_group_segments(all_records)
+        return {
+            "status": "COMPLETED",
+            "experiment_family": "SECTOR_ROUTING_DIAGNOSTIC",
+            "strategy_version": self.engine.VERSION,
+            "diagnosed": diagnosed,
+            "group_sample_count": len(all_records),
+            "max_symbols": max_symbols,
+            "symbol_after": symbol_after,
+            "last_evaluated_symbol": last_evaluated_symbol,
+            "next_symbol_after": last_evaluated_symbol if time_budget_reached else None,
+            "selected_symbols": selected_symbols,
+            "runnable_anchor_dates": plan.runnable_anchor_dates,
+            "evaluated_anchor_dates": evaluated_anchor_dates,
+            "anchor_eval_limit": anchor_eval_limit,
+            "anchor_eval_offset": anchor_eval_offset,
+            "exact_anchor_date": exact_anchor_date,
+            "allowed_route_regimes": sorted(route_regimes),
+            "top_sector_groups": top_sector_groups,
+            "preload_cross_sections": preload_cross_sections,
+            "context_preload": context_preload,
+            "time_budget_seconds": time_budget_seconds,
+            "time_budget_reached": time_budget_reached,
+            "stop_reason": "TIME_BUDGET_REACHED" if time_budget_reached else None,
+            "elapsed_seconds": time.monotonic() - started_at,
+            "execution_blockers": dict(execution_blockers.most_common()),
+            "ranked_replay": ranked_replay,
+            "ranked_replay_variants": ranked_replay_variants,
+            "group_segments": group_segments,
+            "daily_routes": [
+                {
+                    "signal_date": signal_date,
+                    "routes": sorted(
+                        rows_for_day,
+                        key=lambda item: self._sector_routing_rank_score(item, rank_mode=ranked_replay.get("rank_mode")),
+                        reverse=True,
+                    )[:5],
+                }
+                for signal_date, rows_for_day in sorted(records_by_date.items())
+            ],
+            "decision": self._sector_routing_decision(ranked_replay, group_segments),
+            "note": "行业/ETF级代理诊断只用于研究路由；历史代理样本不得作为正式forward证据。",
+        }
+
+    def _sector_routing_symbol_proxy(
+        self,
+        history: pd.DataFrame,
+        future: pd.DataFrame,
+    ) -> dict[str, Any] | None:
+        if future.empty:
+            return None
+        first = future.iloc[0]
+        reference_price = float(history["close"].iloc[-1])
+        entry_price = float(first["open"]) * (1 + self.backtest.costs.slippage_rate)
+        signal = SimpleNamespace(
+            reference_price=reference_price,
+            stop_loss=reference_price * 0.925,
+            take_profit_1=reference_price * (1 + 0.075 * 1.8),
+            max_holding_days=self.profile.research.horizon_days,
+        )
+        managed = self._managed_exit(signal, future, entry_price, self.backtest.execution.minimum_holding_days)
+        exit_index = self._exit_index(self.profile.research.horizon_days)
+        return {
+            "managed_return": managed["return_pct"],
+            "return_20d": self._net_return(entry_price, float(future["close"].astype(float).iloc[exit_index])),
+            "holding_days": managed["holding_days"],
+            "exit_reason": managed["exit_reason"],
+        }
+
+    def _sector_routing_group_record(
+        self,
+        signal_date: Any,
+        sector_group: str,
+        items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        managed_returns = [float(item["managed_return"]) for item in items if item.get("managed_return") is not None]
+        return20 = [float(item["return_20d"]) for item in items if item.get("return_20d") is not None]
+        sector_strength = self._average([item.get("sector_strength") for item in items])
+        rps_slow = self._average([item.get("rps_slow") for item in items])
+        rps_fast = self._average([item.get("rps_fast") for item in items])
+        lowvol_rank = self._average([item.get("lowvol_rank") for item in items])
+        price_position = self._average([item.get("price_position_60") for item in items])
+        breadth = self._average([item.get("market_breadth_60") for item in items])
+        route_counts = Counter(str(item.get("route_regime") or "UNKNOWN") for item in items)
+        signal_score = self._sector_routing_signal_score(
+            sector_strength=sector_strength,
+            rps_slow=rps_slow,
+            rps_fast=rps_fast,
+            lowvol_rank=lowvol_rank,
+            price_position_60=price_position,
+            market_breadth_60=breadth,
+            constituent_count=len(items),
+        )
+        return {
+            "signal_date": signal_date,
+            "sector_group": sector_group,
+            "route_regime": route_counts.most_common(1)[0][0] if route_counts else "UNKNOWN",
+            "constituent_count": len(items),
+            "unique_sector_count": len({str(item.get("sector") or "UNKNOWN") for item in items}),
+            "signal_score": signal_score,
+            "sector_strength": sector_strength,
+            "rps_slow": rps_slow,
+            "rps_fast": rps_fast,
+            "lowvol_rank": lowvol_rank,
+            "price_position_60": price_position,
+            "market_breadth_60": breadth,
+            "proxy_managed_return": self._average(managed_returns),
+            "proxy_return_20d": self._average(return20),
+            "proxy_symbol_win_rate": self._win_rate(managed_returns),
+            "proxy_symbol_win_rate_20d": self._win_rate(return20),
+            "visible_representatives": sorted(
+                [
+                    {
+                        "symbol": item.get("symbol"),
+                        "sector": item.get("sector"),
+                        "route_score": self._sector_routing_symbol_visible_score(item),
+                        "sector_strength": item.get("sector_strength"),
+                        "rps_fast": item.get("rps_fast"),
+                        "rps_slow": item.get("rps_slow"),
+                        "lowvol_rank": item.get("lowvol_rank"),
+                        "price_position_60": item.get("price_position_60"),
+                        "market_breadth_60": item.get("market_breadth_60"),
+                    }
+                    for item in items
+                ],
+                key=lambda item: float(item.get("route_score") or -999),
+                reverse=True,
+            )[:5],
+            "top_symbols": sorted(
+                [
+                    {
+                        "symbol": item.get("symbol"),
+                        "sector": item.get("sector"),
+                        "managed_return": item.get("managed_return"),
+                        "return_20d": item.get("return_20d"),
+                    }
+                    for item in items
+                ],
+                key=lambda item: float(item.get("managed_return") or -999),
+                reverse=True,
+            )[:5],
+        }
+
+    @staticmethod
+    def _sector_routing_symbol_visible_score(item: dict[str, Any]) -> float:
+        strength = float(item.get("sector_strength") if item.get("sector_strength") is not None else 0.5)
+        slow = float(item.get("rps_slow") if item.get("rps_slow") is not None else 50.0)
+        fast = float(item.get("rps_fast") if item.get("rps_fast") is not None else 50.0)
+        lowvol = float(item.get("lowvol_rank") if item.get("lowvol_rank") is not None else 0.5)
+        position = float(item.get("price_position_60") if item.get("price_position_60") is not None else 0.5)
+        breadth = float(item.get("market_breadth_60") if item.get("market_breadth_60") is not None else 0.5)
+        return (
+            strength * 70
+            + slow * 0.36
+            + fast * 0.18
+            + max(0.0, 0.65 - lowvol) * 18
+            + max(0.0, 0.85 - position) * 7
+            + breadth * 6
+        )
+
+    @staticmethod
+    def _sector_routing_signal_score(
+        *,
+        sector_strength: float | None,
+        rps_slow: float | None,
+        rps_fast: float | None,
+        lowvol_rank: float | None,
+        price_position_60: float | None,
+        market_breadth_60: float | None,
+        constituent_count: int,
+    ) -> float:
+        strength = float(sector_strength if sector_strength is not None else 0.5)
+        slow = float(rps_slow if rps_slow is not None else 50.0)
+        fast = float(rps_fast if rps_fast is not None else 50.0)
+        lowvol = float(lowvol_rank if lowvol_rank is not None else 0.5)
+        position = float(price_position_60 if price_position_60 is not None else 0.5)
+        breadth = float(market_breadth_60 if market_breadth_60 is not None else 0.5)
+        coverage_bonus = min(max(constituent_count - 2, 0), 8) * 0.7
+        return (
+            strength * 72
+            + slow * 0.42
+            + fast * 0.24
+            + max(0.0, 0.65 - lowvol) * 22
+            + max(0.0, 0.86 - position) * 10
+            + breadth * 8
+            + coverage_bonus
+        )
+
+    def _sector_routing_ranked_replay_variants(
+        self,
+        records_by_date: dict[Any, list[dict[str, Any]]],
+        *,
+        top_n: int,
+    ) -> list[dict[str, Any]]:
+        return [
+            self._sector_routing_ranked_replay(records_by_date, top_n=top_n, rank_mode=rank_mode)
+            for rank_mode in (
+                "sector_visible_score",
+                "core_group_priority",
+                "exclude_growth_drag",
+                "penalize_defensive_weak_groups",
+                "cyclical_medical_manufacturing_priority",
+                "sector_strength_only",
+            )
+        ]
+
+    def _sector_routing_ranked_replay(
+        self,
+        records_by_date: dict[Any, list[dict[str, Any]]],
+        *,
+        top_n: int,
+        rank_mode: str,
+    ) -> dict[str, Any]:
+        selected: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        for rows in records_by_date.values():
+            ranked = sorted(rows, key=lambda item: self._sector_routing_rank_score(item, rank_mode=rank_mode), reverse=True)
+            selected.extend(ranked[:top_n])
+            skipped.extend(ranked[top_n:])
+        selected_metrics = self._sector_routing_record_metrics(selected)
+        skipped_metrics = self._sector_routing_record_metrics(skipped)
+        return {
+            "rank_mode": rank_mode,
+            "top_n": top_n,
+            "selected_group_count": len(selected),
+            "skipped_group_count": len(skipped),
+            "selected_metrics": selected_metrics,
+            "skipped_metrics": skipped_metrics,
+            "opportunity_cost": self._weak_exit_filter_opportunity_cost(selected_metrics, skipped_metrics),
+            "selected_segments": self._sector_routing_group_segments(selected),
+        }
+
+    @staticmethod
+    def _sector_routing_rank_score(record: dict[str, Any], *, rank_mode: str | None) -> float:
+        score = float(record.get("signal_score") or 0.0)
+        sector_group = str(record.get("sector_group") or "UNKNOWN")
+        if rank_mode == "core_group_priority":
+            if sector_group in {"科技成长", "先进制造", "周期资源", "医药健康"}:
+                score += 8
+            if sector_group in {"公用运输", "综合行业", "消费服务", "农业基础"}:
+                score -= 10
+        elif rank_mode == "exclude_growth_drag":
+            if sector_group == "科技成长":
+                score -= 40
+            if sector_group in {"周期资源", "医药健康", "先进制造"}:
+                score += 5
+        elif rank_mode == "penalize_defensive_weak_groups":
+            if sector_group in {"公用运输", "综合行业", "消费服务", "农业基础"}:
+                score -= 30
+        elif rank_mode == "cyclical_medical_manufacturing_priority":
+            if sector_group in {"周期资源", "医药健康", "先进制造"}:
+                score += 18
+            if sector_group in {"科技成长", "公用运输", "综合行业", "消费服务", "农业基础"}:
+                score -= 15
+        elif rank_mode == "sector_strength_only":
+            strength = record.get("sector_strength")
+            rps_slow = record.get("rps_slow")
+            lowvol_rank = record.get("lowvol_rank")
+            score = (
+                float(strength if strength is not None else 0.5) * 100
+                + float(rps_slow if rps_slow is not None else 50.0) * 0.30
+                + max(0.0, 0.70 - float(lowvol_rank if lowvol_rank is not None else 0.5)) * 12
+            )
+        return score
+
+    @staticmethod
+    def _best_sector_routing_replay(variants: list[dict[str, Any]]) -> dict[str, Any]:
+        if not variants:
+            return {}
+        return max(
+            variants,
+            key=lambda item: (
+                float(((item.get("selected_metrics") or {}).get("managed_average_return")) or -999),
+                float(((item.get("selected_metrics") or {}).get("managed_win_rate")) or -999),
+                int(item.get("selected_group_count") or 0),
+            ),
+        )
+
+    def _sector_routing_record_metrics(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        managed_returns = [
+            float(row["proxy_managed_return"])
+            for row in rows
+            if row.get("proxy_managed_return") is not None
+        ]
+        return20 = [
+            float(row["proxy_return_20d"])
+            for row in rows
+            if row.get("proxy_return_20d") is not None
+        ]
+        return {
+            "sample_count": len(rows),
+            "managed_win_rate": self._win_rate(managed_returns),
+            "managed_average_return": self._average(managed_returns),
+            "win_rate_20d": self._win_rate(return20),
+            "average_return_20d": self._average(return20),
+            "average_constituent_count": self._average([row.get("constituent_count") for row in rows]),
+        }
+
+    def _sector_routing_group_segments(self, rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        groups: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in rows:
+            groups[str(row.get("sector_group") or "UNKNOWN")].append(row)
+        output = {}
+        for key, group_rows in sorted(groups.items()):
+            metrics = self._sector_routing_record_metrics(group_rows)
+            metrics["average_signal_score"] = self._average([row.get("signal_score") for row in group_rows])
+            output[key] = metrics
+        return output
+
+    @staticmethod
+    def _sector_routing_decision(
+        ranked_replay: dict[str, Any],
+        group_segments: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        selected = ranked_replay.get("selected_metrics") or {}
+        sample_count = int(selected.get("sample_count") or 0)
+        win_rate = selected.get("managed_win_rate")
+        average_return = selected.get("managed_average_return")
+        positive_groups = [
+            key
+            for key, metrics in group_segments.items()
+            if int(metrics.get("sample_count") or 0) >= 3
+            and (metrics.get("managed_win_rate") or 0) >= 55.0
+            and (metrics.get("managed_average_return") or 0) > 0
+        ]
+        blockers = []
+        if sample_count < 8:
+            blockers.append("ROUTE_SAMPLE_PENDING")
+        if win_rate is None or float(win_rate) < 55.0:
+            blockers.append("ROUTE_WIN_RATE_FAILED")
+        if average_return is None or float(average_return) <= 0:
+            blockers.append("ROUTE_RETURN_FAILED")
+        if not positive_groups:
+            blockers.append("NO_POSITIVE_SECTOR_GROUP")
+        if sample_count < 8:
+            status = "SECTOR_ROUTING_SAMPLE_PENDING"
+        elif not blockers:
+            status = "SECTOR_ROUTING_ROUTE_CANDIDATE"
+        else:
+            status = "SECTOR_ROUTING_REWORK_REQUIRED"
+        return {
+            "status": status,
+            "blockers": blockers,
+            "positive_sector_groups": positive_groups,
+            "next_action": (
+                "BUILD_SECTOR_OR_ETF_PAPER_OBSERVATION"
+                if status == "SECTOR_ROUTING_ROUTE_CANDIDATE"
+                else "REWORK_SECTOR_ROUTING_SCORE_OR_UNIVERSE"
+            ),
+        }
+
     def _collect_experiment_samples(
         self,
         *,
@@ -1680,6 +2207,13 @@ class StrategyResearchService:
             and context.market_breadth_60 > spec.maximum_market_breadth_60
         ):
             failed.append("市场宽度超过过滤上限")
+        if spec.minimum_sector_strength is not None and context.sector_strength < spec.minimum_sector_strength:
+            failed.append("行业强度未达过滤阈值")
+        if (
+            spec.maximum_price_position_60 is not None
+            and features["price_position_60"] > spec.maximum_price_position_60
+        ):
+            failed.append("六十日区间位置过高")
         if spec.key.startswith("REPAIR_"):
             failed.extend(self._repair_candidate_failures(features, context))
         elif spec.key.startswith("EXPANSION_"):
@@ -1820,6 +2354,12 @@ class StrategyResearchService:
         average_return_20d = sum(return_20d) / len(return_20d) if return_20d else None
         concentration = self._sample_concentration(samples)
         capital_replay = self._candidate_capital_replay(spec, samples)
+        capital_replay_variants = self._candidate_capital_replay_variants(
+            spec,
+            samples,
+            default_replay=capital_replay,
+        )
+        best_capital_replay = self._best_candidate_capital_replay(capital_replay_variants)
         period_slices = self._candidate_period_slices(samples)
         regime_slices = self._candidate_regime_slices(samples)
         research_gate = self._candidate_research_gate(
@@ -1852,6 +2392,8 @@ class StrategyResearchService:
             "execution_blockers": dict(execution_blockers.most_common(5)),
             "concentration": concentration,
             "capital_replay": capital_replay,
+            "capital_replay_variants": capital_replay_variants,
+            "best_capital_replay": best_capital_replay,
             "period_slices": period_slices,
             "regime_slices": regime_slices,
             "context_slices": self._candidate_context_slices(samples),
@@ -1890,6 +2432,8 @@ class StrategyResearchService:
         max_positions: int = 5,
         daily_limit: int = 3,
         include_examples: bool = True,
+        rank_mode: str = "candidate_context_rank",
+        execution_mode: str = "hold_until_exit",
     ) -> dict[str, Any]:
         by_day: defaultdict[Any, list[dict[str, Any]]] = defaultdict(list)
         for sample in samples:
@@ -1899,6 +2443,7 @@ class StrategyResearchService:
         skipped_details: list[dict[str, Any]] = []
         open_positions: list[dict[str, Any]] = []
         replacement_events: list[dict[str, Any]] = []
+        executed_replacements: list[dict[str, Any]] = []
         same_symbol_rollover_events: list[dict[str, Any]] = []
         for signal_date in sorted(value for value in by_day if value is not None):
             open_positions = [
@@ -1908,7 +2453,7 @@ class StrategyResearchService:
             selected_today = 0
             ranked = sorted(
                 by_day[signal_date],
-                key=lambda item: self._candidate_rank_key(spec, item),
+                key=lambda item: self._candidate_rank_key(spec, item, rank_mode=rank_mode),
                 reverse=True,
             )
             for sample in ranked:
@@ -1921,13 +2466,19 @@ class StrategyResearchService:
                             reason="DAILY_LIMIT",
                             selected_today=selected_today,
                             open_positions=open_positions,
+                            rank_mode=rank_mode,
                         )
                     )
                     continue
                 duplicate_position = self._candidate_same_symbol_position(open_positions, sample)
                 if duplicate_position:
                     same_symbol_rollover_events.append(
-                        self._candidate_same_symbol_rollover_event(spec, sample, duplicate_position)
+                        self._candidate_same_symbol_rollover_event(
+                            spec,
+                            sample,
+                            duplicate_position,
+                            rank_mode=rank_mode,
+                        )
                     )
                     skipped.append(sample)
                     skipped_details.append(
@@ -1937,15 +2488,28 @@ class StrategyResearchService:
                             reason="DUPLICATE_SYMBOL",
                             selected_today=selected_today,
                             open_positions=open_positions,
+                            rank_mode=rank_mode,
                         )
                     )
                     continue
                 if len(open_positions) >= max_positions:
                     weakest = self._candidate_weakest_position(open_positions)
                     if weakest:
-                        replacement_events.append(
-                            self._candidate_replacement_event(spec, sample, weakest)
-                        )
+                        event = self._candidate_replacement_event(spec, sample, weakest, rank_mode=rank_mode)
+                        replacement_events.append(event)
+                        if self._candidate_should_execute_replacement(
+                            spec,
+                            sample,
+                            weakest,
+                            execution_mode=execution_mode,
+                            rank_mode=rank_mode,
+                        ):
+                            open_positions.remove(weakest)
+                            executed_replacements.append(event)
+                            selected.append(sample)
+                            selected_today += 1
+                            open_positions.append(self._candidate_position(spec, sample, rank_mode=rank_mode))
+                            continue
                     skipped.append(sample)
                     skipped_details.append(
                         self._candidate_skip_detail(
@@ -1955,16 +2519,18 @@ class StrategyResearchService:
                             selected_today=selected_today,
                             open_positions=open_positions,
                             weakest=weakest,
+                            rank_mode=rank_mode,
                         )
                     )
                     continue
                 selected.append(sample)
                 selected_today += 1
-                open_positions.append(self._candidate_position(spec, sample))
+                open_positions.append(self._candidate_position(spec, sample, rank_mode=rank_mode))
         selected_metrics = self._candidate_sample_metrics(selected)
         skipped_metrics = self._candidate_sample_metrics(skipped)
         return {
-            "rank_mode": "candidate_context_rank",
+            "rank_mode": rank_mode,
+            "execution_mode": execution_mode,
             "max_positions": max_positions,
             "daily_limit": daily_limit,
             "selected_sample_count": len(selected),
@@ -1976,7 +2542,15 @@ class StrategyResearchService:
                 replacement_events,
                 include_examples=include_examples,
             ),
+            "executed_replacement_quality": self._weak_exit_filter_replacement_quality(
+                executed_replacements,
+                include_examples=include_examples,
+            ),
             "same_symbol_rollover_quality": self._weak_exit_filter_replacement_quality(
+                same_symbol_rollover_events,
+                include_examples=include_examples,
+            ),
+            "same_symbol_rollover_policy": self._candidate_same_symbol_rollover_policy(
                 same_symbol_rollover_events,
                 include_examples=include_examples,
             ),
@@ -1985,6 +2559,51 @@ class StrategyResearchService:
                 include_examples=include_examples,
             ),
         }
+
+    def _candidate_capital_replay_variants(
+        self,
+        spec: CandidateExperimentSpec,
+        samples: list[dict[str, Any]],
+        *,
+        default_replay: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        variants = [default_replay]
+        for rank_mode in (
+            "candidate_rps_slow_priority",
+            "candidate_lowvol_mid_guard",
+            "candidate_return_capture",
+            "candidate_sector_strength_priority",
+        ):
+            variants.append(
+                self._candidate_capital_replay(
+                    spec,
+                    samples,
+                    include_examples=False,
+                    rank_mode=rank_mode,
+                )
+            )
+        for execution_mode in self._candidate_execution_modes():
+            if execution_mode == "hold_until_exit":
+                continue
+            variants.append(
+                self._candidate_capital_replay(
+                    spec,
+                    samples,
+                    include_examples=False,
+                    rank_mode="candidate_context_rank",
+                    execution_mode=execution_mode,
+                )
+            )
+        return variants
+
+    @staticmethod
+    def _candidate_execution_modes() -> tuple[str, ...]:
+        return (
+            "hold_until_exit",
+            "replace_signal_visible_advantage",
+            "replace_signal_visible_advantage_strict",
+            "replace_early_volume_rank_advantage",
+        )
 
     @staticmethod
     def _candidate_sample_date(value: Any) -> Any:
@@ -2001,26 +2620,58 @@ class StrategyResearchService:
                 return None
         return value
 
-    def _candidate_rank_key(self, spec: CandidateExperimentSpec, sample: dict[str, Any]) -> tuple[float, str, str]:
+    def _candidate_rank_key(
+        self,
+        spec: CandidateExperimentSpec,
+        sample: dict[str, Any],
+        *,
+        rank_mode: str = "candidate_context_rank",
+    ) -> tuple[float, str, str]:
         context = sample.get("strategy_context") or {}
+        score = self._as_float(sample.get("score")) or 0.0
+        rank_score = self._candidate_context_rank_score(spec, context, score=score, rank_mode=rank_mode)
+        signal_date = self._candidate_sample_date(sample.get("signal_date"))
+        return (rank_score, str(signal_date), str(sample.get("symbol") or ""))
+
+    def _candidate_context_rank_score(
+        self,
+        spec: CandidateExperimentSpec,
+        context: dict[str, Any],
+        *,
+        score: float,
+        rank_mode: str = "candidate_context_rank",
+    ) -> float:
         rps_fast = self._as_float(context.get("rps_fast")) or 50.0
         rps_slow = self._as_float(context.get("rps_slow")) or 50.0
         lowvol = self._as_float(context.get("lowvol_rank")) or 0.5
         sector_strength = self._as_float(context.get("sector_strength")) or 0.5
-        score = self._as_float(sample.get("score")) or 0.0
         lowvol_anchor = 0.40 if spec.key.startswith("REPAIR_") else 0.35
         mid_lowvol = 1 - abs(lowvol - lowvol_anchor)
-        rank_score = (
-            rps_slow * 0.38
-            + rps_fast * 0.18
-            + mid_lowvol * 24
-            + sector_strength * 10
-            + score * 0.06
-        )
-        signal_date = self._candidate_sample_date(sample.get("signal_date"))
-        return (rank_score, str(signal_date), str(sample.get("symbol") or ""))
+        if rank_mode == "candidate_rps_slow_priority":
+            rank_score = rps_slow * 0.54 + rps_fast * 0.10 + mid_lowvol * 18 + sector_strength * 6 + score * 0.04
+        elif rank_mode == "candidate_lowvol_mid_guard":
+            rank_score = rps_slow * 0.28 + rps_fast * 0.14 + mid_lowvol * 38 + sector_strength * 8 + score * 0.05
+        elif rank_mode == "candidate_return_capture":
+            rank_score = rps_slow * 0.34 + rps_fast * 0.16 + mid_lowvol * 16 + sector_strength * 24 + score * 0.06
+        elif rank_mode == "candidate_sector_strength_priority":
+            rank_score = rps_slow * 0.30 + rps_fast * 0.14 + mid_lowvol * 18 + sector_strength * 34 + score * 0.04
+        else:
+            rank_score = (
+                rps_slow * 0.38
+                + rps_fast * 0.18
+                + mid_lowvol * 24
+                + sector_strength * 10
+                + score * 0.06
+            )
+        return rank_score
 
-    def _candidate_position(self, spec: CandidateExperimentSpec, sample: dict[str, Any]) -> dict[str, Any]:
+    def _candidate_position(
+        self,
+        spec: CandidateExperimentSpec,
+        sample: dict[str, Any],
+        *,
+        rank_mode: str = "candidate_context_rank",
+    ) -> dict[str, Any]:
         managed = sample.get("managed_exit") or {}
         signal_date = self._candidate_sample_date(sample.get("signal_date"))
         exit_date = self._candidate_sample_date(managed.get("exit_date"))
@@ -2031,7 +2682,7 @@ class StrategyResearchService:
             "symbol": sample.get("symbol"),
             "signal_date": signal_date,
             "score": self._as_float(sample.get("score")) or 0.0,
-            "rank_score": self._candidate_rank_key(spec, sample)[0],
+            "rank_score": self._candidate_rank_key(spec, sample, rank_mode=rank_mode)[0],
             "reference_price": self._as_float(sample.get("reference_price")),
             "managed_return": self._as_float(managed.get("return_pct")),
             "exit_reason": managed.get("exit_reason"),
@@ -2071,6 +2722,71 @@ class StrategyResearchService:
             return None
         return next((item for item in open_positions if item.get("symbol") == symbol), None)
 
+    def _candidate_should_execute_replacement(
+        self,
+        spec: CandidateExperimentSpec,
+        sample: dict[str, Any],
+        weakest: dict[str, Any],
+        *,
+        execution_mode: str,
+        rank_mode: str,
+    ) -> bool:
+        if execution_mode == "hold_until_exit":
+            return False
+        context = sample.get("strategy_context") or {}
+        held_context = weakest.get("strategy_context") or {}
+        candidate_rank = self._candidate_rank_key(spec, sample, rank_mode=rank_mode)[0]
+        held_rank = self._candidate_context_rank_score(
+            spec,
+            held_context,
+            score=float(weakest.get("score") or 0.0),
+            rank_mode=rank_mode,
+        )
+        rank_advantage = candidate_rank - held_rank
+        candidate_slow = self._as_float(context.get("rps_slow")) or 0.0
+        held_slow = self._as_float(held_context.get("rps_slow")) or 0.0
+        candidate_lowvol = self._as_float(context.get("lowvol_rank"))
+        candidate_volume = self._as_float(context.get("volume_ratio_5_60"))
+        held_age_days = self._weak_exit_filter_held_age_days(
+            self._candidate_sample_date(sample.get("signal_date")),
+            weakest.get("signal_date"),
+        )
+        candidate_score = self._as_float(sample.get("score")) or 0.0
+        held_score = self._as_float(weakest.get("score")) or 0.0
+        if execution_mode == "replace_signal_visible_advantage":
+            return (
+                held_age_days >= 10
+                and candidate_slow >= 78.0
+                and candidate_slow >= held_slow - 1.0
+                and candidate_lowvol is not None
+                and candidate_lowvol <= 0.60
+                and rank_advantage >= 1.5
+                and candidate_score >= held_score - 3.0
+            )
+        if execution_mode == "replace_signal_visible_advantage_strict":
+            return (
+                held_age_days >= 12
+                and candidate_slow >= 82.0
+                and candidate_slow >= held_slow
+                and candidate_lowvol is not None
+                and 0.30 <= candidate_lowvol <= 0.55
+                and rank_advantage >= 3.0
+                and candidate_score >= held_score - 1.0
+            )
+        if execution_mode == "replace_early_volume_rank_advantage":
+            return (
+                held_age_days >= 5
+                and candidate_slow >= 84.0
+                and candidate_slow >= held_slow + 4.0
+                and candidate_lowvol is not None
+                and 0.30 <= candidate_lowvol <= 0.42
+                and candidate_volume is not None
+                and 1.9 <= candidate_volume <= 2.2
+                and rank_advantage >= 4.0
+                and candidate_score >= held_score - 1.5
+            )
+        return False
+
     def _candidate_skip_detail(
         self,
         spec: CandidateExperimentSpec,
@@ -2080,6 +2796,7 @@ class StrategyResearchService:
         selected_today: int,
         open_positions: list[dict[str, Any]],
         weakest: dict[str, Any] | None = None,
+        rank_mode: str = "candidate_context_rank",
     ) -> dict[str, Any]:
         managed = sample.get("managed_exit") or {}
         return {
@@ -2087,7 +2804,7 @@ class StrategyResearchService:
             "symbol": sample.get("symbol"),
             "signal_date": self._candidate_sample_date(sample.get("signal_date")),
             "reason": reason,
-            "rank_score": self._candidate_rank_key(spec, sample)[0],
+            "rank_score": self._candidate_rank_key(spec, sample, rank_mode=rank_mode)[0],
             "score": self._as_float(sample.get("score")),
             "managed_return": self._as_float(managed.get("return_pct")),
             "return_20d": self._as_float(sample.get("return_20d")),
@@ -2107,6 +2824,8 @@ class StrategyResearchService:
         spec: CandidateExperimentSpec,
         sample: dict[str, Any],
         held_position: dict[str, Any],
+        *,
+        rank_mode: str = "candidate_context_rank",
     ) -> dict[str, Any]:
         managed = sample.get("managed_exit") or {}
         candidate_return = self._as_float(managed.get("return_pct"))
@@ -2129,7 +2848,7 @@ class StrategyResearchService:
             "candidate_symbol": sample.get("symbol"),
             "candidate_signal_date": signal_date.isoformat() if hasattr(signal_date, "isoformat") else signal_date,
             "candidate_score": self._as_float(sample.get("score")) or 0.0,
-            "candidate_rank_score": self._candidate_rank_key(spec, sample)[0],
+            "candidate_rank_score": self._candidate_rank_key(spec, sample, rank_mode=rank_mode)[0],
             "candidate_managed_return": candidate_return,
             "candidate_exit_reason": managed.get("exit_reason"),
             "candidate_holding_days": managed.get("holding_days"),
@@ -2160,14 +2879,150 @@ class StrategyResearchService:
         spec: CandidateExperimentSpec,
         sample: dict[str, Any],
         held_position: dict[str, Any],
+        *,
+        rank_mode: str = "candidate_context_rank",
     ) -> dict[str, Any]:
-        event = self._candidate_replacement_event(spec, sample, held_position)
+        event = self._candidate_replacement_event(spec, sample, held_position, rank_mode=rank_mode)
         event["source"] = "SAME_SYMBOL_DUPLICATE_SIGNAL"
         event["skip_reason"] = "DUPLICATE_SYMBOL"
         event["replacement_advantage"] = event.get("advantage")
         event["replacement_verdict"] = event.get("verdict")
         event["rollover_verdict"] = event.get("replacement_verdict")
+        policy = self._candidate_same_symbol_rollover_decision(
+            spec,
+            sample,
+            held_position,
+            rank_mode=rank_mode,
+        )
+        event.update(policy)
         return event
+
+    def _candidate_same_symbol_rollover_decision(
+        self,
+        spec: CandidateExperimentSpec,
+        sample: dict[str, Any],
+        held_position: dict[str, Any],
+        *,
+        rank_mode: str = "candidate_context_rank",
+    ) -> dict[str, Any]:
+        context = sample.get("strategy_context") or {}
+        held_context = held_position.get("strategy_context") or {}
+        candidate_rank = self._candidate_rank_key(spec, sample, rank_mode=rank_mode)[0]
+        held_rank = self._candidate_context_rank_score(
+            spec,
+            held_context,
+            score=float(held_position.get("score") or 0.0),
+            rank_mode=rank_mode,
+        )
+        rank_advantage = candidate_rank - held_rank
+        candidate_slow = self._as_float(context.get("rps_slow")) or 0.0
+        held_slow = self._as_float(held_context.get("rps_slow")) or 0.0
+        candidate_fast = self._as_float(context.get("rps_fast")) or 0.0
+        held_fast = self._as_float(held_context.get("rps_fast")) or 0.0
+        candidate_lowvol = self._as_float(context.get("lowvol_rank"))
+        held_lowvol = self._as_float(held_context.get("lowvol_rank"))
+        candidate_score = self._as_float(sample.get("score")) or 0.0
+        held_score = self._as_float(held_position.get("score")) or 0.0
+        held_age_days = self._weak_exit_filter_held_age_days(
+            self._candidate_sample_date(sample.get("signal_date")),
+            held_position.get("signal_date"),
+        )
+        slow_advantage = candidate_slow - held_slow
+        fast_advantage = candidate_fast - held_fast
+        lowvol_delta = (
+            candidate_lowvol - held_lowvol
+            if candidate_lowvol is not None and held_lowvol is not None
+            else None
+        )
+        candidate_volume = self._as_float(context.get("volume_ratio_5_60"))
+        reasons: list[str] = []
+        if held_age_days < 5:
+            reasons.append("HELD_TOO_SHORT")
+        if rank_advantage < 2.0:
+            reasons.append("RANK_ADVANTAGE_WEAK")
+        if slow_advantage < 2.0:
+            reasons.append("RPS_SLOW_ADVANTAGE_WEAK")
+        if candidate_lowvol is None or not 0.30 <= candidate_lowvol <= 0.55:
+            reasons.append("LOWVOL_OUT_OF_ROLLOVER_BAND")
+        if candidate_score < held_score - 1.0:
+            reasons.append("SCORE_ADVANTAGE_WEAK")
+        decision = "ROLL_CANDIDATE" if not reasons else "KEEP_CURRENT"
+        if decision == "KEEP_CURRENT" and (rank_advantage <= 0 or slow_advantage <= 0):
+            decision = "IGNORE_WEAK_DUPLICATE"
+        return {
+            "rollover_policy_decision": decision,
+            "rollover_policy_reasons": reasons or ["VISIBLE_ADVANTAGE_CONFIRMED"],
+            "visible_rank_advantage": rank_advantage,
+            "visible_rps_slow_advantage": slow_advantage,
+            "visible_rps_fast_advantage": fast_advantage,
+            "visible_lowvol_delta": lowvol_delta,
+            "visible_score_advantage": candidate_score - held_score,
+            "candidate_volume_ratio_5_60": candidate_volume,
+            "held_age_days": held_age_days,
+        }
+
+    def _candidate_same_symbol_rollover_policy(
+        self,
+        events: list[dict[str, Any]],
+        *,
+        include_examples: bool = True,
+    ) -> dict[str, Any]:
+        decision_counts = Counter(str(event.get("rollover_policy_decision") or "UNKNOWN") for event in events)
+        roll_candidates = [
+            event for event in events
+            if event.get("rollover_policy_decision") == "ROLL_CANDIDATE"
+        ]
+        keep_or_ignore = [
+            event for event in events
+            if event.get("rollover_policy_decision") != "ROLL_CANDIDATE"
+        ]
+        roll_advantages = [
+            float(event["advantage"])
+            for event in roll_candidates
+            if event.get("advantage") is not None
+        ]
+        keep_advantages = [
+            float(event["advantage"])
+            for event in keep_or_ignore
+            if event.get("advantage") is not None
+        ]
+        helpful_rolls = [value for value in roll_advantages if value > 0]
+        harmful_kept = [value for value in keep_advantages if value <= 0]
+        roll_count = len(roll_candidates)
+        status = "ROLLOVER_RULE_NO_EVENTS"
+        if events:
+            if roll_count == 0:
+                status = "ROLLOVER_RULE_KEEP_ONLY"
+            elif roll_advantages and len(helpful_rolls) == len(roll_advantages):
+                status = "ROLLOVER_RULE_ROLL_CANDIDATES_HELPFUL"
+            else:
+                status = "ROLLOVER_RULE_REWORK_REQUIRED"
+        summary = {
+            "status": status,
+            "event_count": len(events),
+            "decision_counts": dict(decision_counts.most_common()),
+            "roll_candidate_count": roll_count,
+            "roll_comparable_event_count": len(roll_advantages),
+            "roll_helpful_count": len(helpful_rolls),
+            "roll_helpful_rate": len(helpful_rolls) / len(roll_advantages) * 100 if roll_advantages else None,
+            "roll_average_advantage": sum(roll_advantages) / len(roll_advantages) if roll_advantages else None,
+            "keep_or_ignore_count": len(keep_or_ignore),
+            "avoided_harmful_count": len(harmful_kept),
+            "keep_or_ignore_average_advantage": sum(keep_advantages) / len(keep_advantages)
+            if keep_advantages
+            else None,
+        }
+        if include_examples:
+            summary["roll_examples"] = sorted(
+                roll_candidates,
+                key=lambda item: float(item.get("visible_rank_advantage") or 0.0),
+                reverse=True,
+            )[:5]
+            summary["kept_or_ignored_examples"] = sorted(
+                keep_or_ignore,
+                key=lambda item: float(item.get("advantage") or 0.0),
+            )[:5]
+        return summary
 
     def _candidate_sample_metrics(self, samples: list[dict[str, Any]]) -> dict[str, Any]:
         managed_returns = [
@@ -3283,6 +4138,41 @@ class StrategyResearchService:
             win_rate = float(selected.get("managed_win_rate") or -999.0)
             advantage = float(replacement.get("average_advantage") or -999.0)
             return (acceptable, enough_selected, average_return, win_rate, advantage, comparable)
+
+        return max(variants, key=score)
+
+    @staticmethod
+    def _best_candidate_capital_replay(variants: list[dict[str, Any]]) -> dict[str, Any]:
+        if not variants:
+            return {}
+
+        def score(variant: dict[str, Any]) -> tuple[int, int, float, float, float, int]:
+            opportunity = variant.get("opportunity_cost") or {}
+            selected = variant.get("selected_metrics") or {}
+            replacement = variant.get("replacement_quality") or {}
+            executed = variant.get("executed_replacement_quality") or {}
+            selected_count = int(variant.get("selected_sample_count") or 0)
+            comparable = int(replacement.get("replacement_comparable_event_count") or 0)
+            executed_comparable = int(executed.get("replacement_comparable_event_count") or 0)
+            acceptable = 1 if opportunity.get("status") == "OPPORTUNITY_COST_ACCEPTABLE" else 0
+            enough_selected = 1 if selected_count >= 10 else 0
+            average_return = float(selected.get("managed_average_return") or -999.0)
+            win_rate = float(selected.get("managed_win_rate") or -999.0)
+            replacement_advantage = float(
+                executed.get("average_replacement_advantage")
+                if executed.get("average_replacement_advantage") is not None
+                else replacement.get("average_replacement_advantage")
+                if replacement.get("average_replacement_advantage") is not None
+                else -999.0
+            )
+            return (
+                acceptable,
+                enough_selected,
+                average_return,
+                win_rate,
+                replacement_advantage,
+                executed_comparable or comparable,
+            )
 
         return max(variants, key=score)
 

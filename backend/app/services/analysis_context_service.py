@@ -52,7 +52,7 @@ class AnalysisContextService:
     def latest_signal_date(self, requested_date: date) -> date | None:
         return self.db.scalar(
             select(func.max(DailyBarRecord.trade_date)).where(
-                DailyBarRecord.trade_date <= requested_date,
+                DailyBarRecord.trade_date < requested_date,
                 DailyBarRecord.quality_status == "VALID",
             )
         )
