@@ -10,6 +10,11 @@ class DailyPlanRunRequest(ContractModel):
     refresh_history: bool = True
 
 
+class DailyPlanQuoteSnapshotRefreshRequest(ContractModel):
+    trade_date: date | None = None
+    symbols: list[str] = Field(default_factory=list, max_length=30)
+
+
 class ConfirmBuyRequest(ContractModel):
     price: float = Field(gt=0)
     quantity: int = Field(gt=0)

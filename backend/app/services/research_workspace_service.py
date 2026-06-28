@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict
 from datetime import date, timedelta
 from statistics import mean
 
 import pandas as pd
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.db.models import (
@@ -674,7 +674,10 @@ class ResearchWorkspaceService:
             select(TradeThesisRecord, RecommendationOutcomeRecord)
             .join(RecommendationOutcomeRecord, RecommendationOutcomeRecord.thesis_id == TradeThesisRecord.thesis_id)
             .where(
-                TradeThesisRecord.strategy_key == "SECTOR_ROUTE_PAPER",
+                or_(
+                    TradeThesisRecord.strategy_key == "SECTOR_ROUTE_PAPER",
+                    TradeThesisRecord.strategy_family == "SECTOR_ROUTE_PAPER",
+                ),
                 TradeThesisRecord.origin == "PAPER_OBSERVATION",
                 RecommendationOutcomeRecord.maturity_status == "MATURE",
             )
@@ -769,7 +772,10 @@ class ResearchWorkspaceService:
             select(TradeThesisRecord, RecommendationOutcomeRecord)
             .join(RecommendationOutcomeRecord, RecommendationOutcomeRecord.thesis_id == TradeThesisRecord.thesis_id)
             .where(
-                TradeThesisRecord.strategy_key == "SECTOR_ROUTE_PAPER",
+                or_(
+                    TradeThesisRecord.strategy_key == "SECTOR_ROUTE_PAPER",
+                    TradeThesisRecord.strategy_family == "SECTOR_ROUTE_PAPER",
+                ),
                 TradeThesisRecord.origin == "PAPER_OBSERVATION",
                 RecommendationOutcomeRecord.maturity_status == "MATURE",
             )
@@ -836,6 +842,7 @@ class ResearchWorkspaceService:
         capacity_selected = self._sector_route_capacity_selected_variant(selected_rows)
         capacity_exit_variants = self._sector_route_filtered_capacity_exit_variant_metrics(variant_rows)
         sector_group_left_tail = self._sector_route_left_tail_mechanism_summary(selected_rows, variant_rows)
+        selector_repair = self._sector_route_execution_left_tail_selector_repair(variant_rows)
         decision = self._sector_route_filtered_paper_path_decision(
             rows=selected_rows,
             full_metrics=full_metrics,
@@ -860,6 +867,7 @@ class ResearchWorkspaceService:
             "rank_mode_segments": self._sector_route_rows_segments(selected_rows, "rank_mode"),
             "route_segments": self._sector_route_rows_segments(selected_rows, "route_regime"),
             "sector_group_left_tail_mechanisms": sector_group_left_tail,
+            "execution_left_tail_selector_repair": selector_repair,
             "execution_return_sensitivity": self._sector_route_execution_return_sensitivity(
                 variant_rows,
                 preferred_variants={"cat_stop_8_time_exit_20d", "cat_stop_8_time_exit_10d"},
@@ -1422,6 +1430,324 @@ class ResearchWorkspaceService:
                 variant_output[selector["key"]] = selected
             output[key] = variant_output
         return output
+
+    def _sector_route_execution_left_tail_selector_repair(self, variants: dict[str, list[dict]]) -> dict:
+        rows = variants.get("cat_stop_8_time_exit_20d") or []
+        if not rows:
+            return {"status": "NO_STOP8_ROWS", "rows": []}
+        full_stop_market = self._sector_route_stop_market_metrics(rows)
+        candidate_rows = []
+        for selector in self._sector_route_capacity_selector_filters():
+            filtered = [row for row in rows if self._sector_route_row_matches_selector(row, selector)]
+            if not filtered:
+                continue
+            selected = self._sector_route_capacity_selected_variant(filtered)
+            selected_rows = selected.get("selected_rows") or []
+            conservative = self._sector_route_stop_market_metrics(selected_rows)
+            formal_gate = self._sector_route_execution_formal_gate(conservative)
+            residual_profile = self._sector_route_residual_left_tail_profile(
+                selected_rows=selected_rows,
+                floor=float(formal_gate.get("worst_return_floor") or -8.25),
+            )
+            candidate_rows.append(
+                {
+                    "selector_key": selector["key"],
+                    "selector_label": selector["label"],
+                    "filters": {
+                        item: sorted(selector[item])
+                        for item in ("rank_modes", "sector_groups")
+                        if selector.get(item)
+                    },
+                    "candidate_sample_count": len(filtered),
+                    "selected_sample_count": selected.get("selected_sample_count") or 0,
+                    "skipped_reasons": selected.get("skipped_reasons") or {},
+                    "stop_market_win_rate": conservative.get("win_rate"),
+                    "stop_market_average_return": conservative.get("average_return"),
+                    "stop_market_worst_return": conservative.get("worst_return"),
+                    "gap_through_stop_count": (conservative.get("execution_risk_audit") or {}).get(
+                        "gap_through_stop_count"
+                    ),
+                    "intraday_penetration_count": (conservative.get("execution_risk_audit") or {}).get(
+                        "intraday_penetration_count"
+                    ),
+                    "formal_gate_status": formal_gate.get("status"),
+                    "formal_gate_blockers": formal_gate.get("blockers") or [],
+                    "residual_left_tail_profile": residual_profile,
+                    "worst_return_improvement_vs_full": (
+                        float(conservative["worst_return"]) - float(full_stop_market["worst_return"])
+                        if conservative.get("worst_return") is not None
+                        and full_stop_market.get("worst_return") is not None
+                        else None
+                    ),
+                    "average_return_delta_vs_full": (
+                        float(conservative["average_return"]) - float(full_stop_market["average_return"])
+                        if conservative.get("average_return") is not None
+                        and full_stop_market.get("average_return") is not None
+                        else None
+                    ),
+                }
+            )
+        candidate_rows.sort(
+            key=lambda item: (
+                1 if item.get("formal_gate_status") == "EXECUTION_FORMAL_GATE_PASSED" else 0,
+                float(item.get("worst_return_improvement_vs_full") or -999),
+                float(item.get("stop_market_average_return") or -999),
+                int(item.get("selected_sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        best = candidate_rows[0] if candidate_rows else {}
+        status = (
+            "EXECUTION_SELECTOR_REPAIR_CANDIDATE"
+            if best.get("formal_gate_status") == "EXECUTION_FORMAL_GATE_PASSED"
+            else "EXECUTION_SELECTOR_REPAIR_BLOCKED"
+            if candidate_rows
+            else "NO_SELECTOR_ROWS"
+        )
+        return {
+            "status": status,
+            "base_variant": "cat_stop_8_time_exit_20d",
+            "full_stop_market_metrics": full_stop_market,
+            "best_selector": best,
+            "residual_left_tail_profile": best.get("residual_left_tail_profile") or {},
+            "execution_visible_filter_sweep": self._sector_route_execution_visible_filter_sweep(
+                rows=rows,
+                base_selector=best,
+            ),
+            "rows": candidate_rows[:8],
+            "decision_note": (
+                "selector can repair stop-market formal gate"
+                if status == "EXECUTION_SELECTOR_REPAIR_CANDIDATE"
+                else "no existing selector repairs stop-market worst enough for production"
+            ),
+        }
+
+    def _sector_route_execution_visible_filter_sweep(self, *, rows: list[dict], base_selector: dict) -> dict:
+        selector_key = base_selector.get("selector_key")
+        if not rows or not selector_key:
+            return {"status": "NO_BASE_SELECTOR", "rows": []}
+        selector = next(
+            (item for item in self._sector_route_capacity_selector_filters() if item.get("key") == selector_key),
+            None,
+        )
+        if selector is None:
+            return {"status": "UNKNOWN_BASE_SELECTOR", "rows": []}
+        minimum_selected_count = 12
+        threshold_rows = []
+        for threshold in (75.0, 80.0, 85.0, 90.0, 95.0, 100.0, 110.0, 120.0):
+            filtered = [
+                row
+                for row in rows
+                if self._sector_route_row_matches_selector(row, selector)
+                and row.get("route_rank_score") is not None
+                and float(row["route_rank_score"]) >= threshold
+            ]
+            if not filtered:
+                continue
+            selected = self._sector_route_capacity_selected_variant(filtered)
+            selected_rows = selected.get("selected_rows") or []
+            conservative = self._sector_route_stop_market_metrics(selected_rows)
+            formal_gate = self._sector_route_execution_formal_gate(conservative)
+            sample_blockers = []
+            if int(selected.get("selected_sample_count") or 0) < minimum_selected_count:
+                sample_blockers.append("SIGNAL_VISIBLE_FILTER_SAMPLE_BELOW_12")
+            threshold_rows.append(
+                {
+                    "filter_key": f"route_rank_score_gte_{int(threshold)}",
+                    "selector_key": selector_key,
+                    "rank_score_min": threshold,
+                    "candidate_sample_count": len(filtered),
+                    "selected_sample_count": selected.get("selected_sample_count") or 0,
+                    "skipped_reasons": selected.get("skipped_reasons") or {},
+                    "stop_market_win_rate": conservative.get("win_rate"),
+                    "stop_market_average_return": conservative.get("average_return"),
+                    "stop_market_worst_return": conservative.get("worst_return"),
+                    "formal_gate_status": formal_gate.get("status"),
+                    "formal_gate_blockers": formal_gate.get("blockers") or [],
+                    "sample_gate_blockers": sample_blockers,
+                    "residual_left_tail_profile": self._sector_route_residual_left_tail_profile(
+                        selected_rows=selected_rows,
+                        floor=float(formal_gate.get("worst_return_floor") or -8.25),
+                    ),
+                    "cross_segment_stability": self._sector_route_cross_segment_stability_profile(selected_rows),
+                }
+            )
+        threshold_rows.sort(
+            key=lambda item: (
+                1
+                if item.get("formal_gate_status") == "EXECUTION_FORMAL_GATE_PASSED"
+                and not item.get("sample_gate_blockers")
+                else 0,
+                1 if item.get("formal_gate_status") == "EXECUTION_FORMAL_GATE_PASSED" else 0,
+                float(item.get("stop_market_worst_return") or -999),
+                float(item.get("stop_market_average_return") or -999),
+                int(item.get("selected_sample_count") or 0),
+            ),
+            reverse=True,
+        )
+        best = threshold_rows[0] if threshold_rows else {}
+        status = (
+            "EXECUTION_VISIBLE_FILTER_CANDIDATE"
+            if best.get("formal_gate_status") == "EXECUTION_FORMAL_GATE_PASSED"
+            and not best.get("sample_gate_blockers")
+            else "EXECUTION_VISIBLE_FILTER_NEAR_SAMPLE"
+            if best.get("formal_gate_status") == "EXECUTION_FORMAL_GATE_PASSED"
+            else "EXECUTION_VISIBLE_FILTER_BLOCKED"
+            if threshold_rows
+            else "NO_SIGNAL_VISIBLE_FILTER_ROWS"
+        )
+        return {
+            "status": status,
+            "base_selector_key": selector_key,
+            "filter_family": "route_rank_score_min",
+            "minimum_selected_count": minimum_selected_count,
+            "best_filter": best,
+            "rows": threshold_rows[:8],
+            "decision_note": (
+                "signal-date-visible score filter repairs stop-market formal gate"
+                if status == "EXECUTION_VISIBLE_FILTER_CANDIDATE"
+                else "score filter needs more sample before promotion review"
+                if status == "EXECUTION_VISIBLE_FILTER_NEAR_SAMPLE"
+                else "score filter does not repair stop-market formal gate"
+            ),
+        }
+
+    def _sector_route_cross_segment_stability_profile(self, selected_rows: list[dict]) -> dict:
+        minimum_segment_sample_count = 3
+
+        def segment_profile(field: str, *, key_func=None) -> list[dict]:
+            grouped: dict[str, list[dict]] = defaultdict(list)
+            for row in selected_rows:
+                key = str(key_func(row) if key_func else row.get(field) or "UNKNOWN")
+                grouped[key].append(row)
+            output = []
+            for key, rows in sorted(grouped.items()):
+                metrics = self._sector_route_stop_market_metrics(rows)
+                formal_gate = self._sector_route_execution_formal_gate(metrics)
+                sample_blockers = []
+                if len(rows) < minimum_segment_sample_count:
+                    sample_blockers.append("SEGMENT_SAMPLE_BELOW_3")
+                output.append(
+                    {
+                        "key": key,
+                        "sample_count": len(rows),
+                        "stop_market_win_rate": metrics.get("win_rate"),
+                        "stop_market_average_return": metrics.get("average_return"),
+                        "stop_market_worst_return": metrics.get("worst_return"),
+                        "formal_gate_status": formal_gate.get("status"),
+                        "formal_gate_blockers": formal_gate.get("blockers") or [],
+                        "sample_gate_blockers": sample_blockers,
+                        "residual_tail_count": self._sector_route_residual_left_tail_profile(
+                            selected_rows=rows,
+                            floor=float(formal_gate.get("worst_return_floor") or -8.25),
+                        ).get("tail_count"),
+                    }
+                )
+            output.sort(
+                key=lambda item: (
+                    int(item.get("sample_count") or 0),
+                    float(item.get("stop_market_worst_return") or -999),
+                ),
+                reverse=True,
+            )
+            return output
+
+        sector_segments = segment_profile("sector_group")
+        month_segments = segment_profile(
+            "signal_month",
+            key_func=lambda row: row["signal_date"].strftime("%Y-%m") if row.get("signal_date") else "UNKNOWN",
+        )
+        blockers = []
+        for prefix, segments in (("SECTOR", sector_segments), ("MONTH", month_segments)):
+            if any(row.get("sample_gate_blockers") for row in segments):
+                blockers.append(f"{prefix}_SEGMENT_SAMPLE_PENDING")
+            if any(row.get("formal_gate_status") == "EXECUTION_FORMAL_GATE_BLOCKED" for row in segments):
+                blockers.append(f"{prefix}_SEGMENT_FORMAL_GATE_BLOCKED")
+        return {
+            "status": "CROSS_SEGMENT_STABILITY_PASSED" if not blockers else "CROSS_SEGMENT_STABILITY_PENDING",
+            "minimum_segment_sample_count": minimum_segment_sample_count,
+            "blockers": blockers,
+            "sector_group_segments": sector_segments,
+            "signal_month_segments": month_segments,
+        }
+
+    def _sector_route_stop_market_metrics(self, rows: list[dict]) -> dict:
+        stop_market_rows = [
+            {
+                **row,
+                "stop_market_or_model_return_pct": (
+                    row.get("stop_market_return_pct")
+                    if row.get("stop_market_return_pct") is not None
+                    else row.get("return_pct")
+                ),
+            }
+            for row in rows
+        ]
+        return self._sector_route_exit_metrics(
+            stop_market_rows,
+            return_field="stop_market_or_model_return_pct",
+        )
+
+    def _sector_route_residual_left_tail_profile(self, *, selected_rows: list[dict], floor: float = -8.25) -> dict:
+        tail_rows = []
+        for row in selected_rows:
+            conservative_return = (
+                row.get("stop_market_return_pct")
+                if row.get("stop_market_return_pct") is not None
+                else row.get("return_pct")
+            )
+            if conservative_return is None or float(conservative_return) >= floor:
+                continue
+            tail_rows.append(
+                {
+                    "symbol": row.get("symbol"),
+                    "name": row.get("name"),
+                    "signal_date": row.get("signal_date"),
+                    "exit_date": row.get("exit_date"),
+                    "sector_group": row.get("sector_group"),
+                    "rank_mode": row.get("rank_mode"),
+                    "route_regime": row.get("route_regime"),
+                    "route_rank_score": row.get("route_rank_score"),
+                    "holding_days": row.get("holding_days"),
+                    "return_pct": row.get("return_pct"),
+                    "stop_market_return_pct": row.get("stop_market_return_pct"),
+                    "stop_gap_through_pct": row.get("stop_gap_through_pct"),
+                    "stop_intraday_penetration_pct": row.get("stop_intraday_penetration_pct"),
+                    "mae_pct": row.get("mae_pct"),
+                    "mfe_pct": row.get("mfe_pct"),
+                }
+            )
+        tail_rows.sort(
+            key=lambda item: float(
+                item.get("stop_market_return_pct")
+                if item.get("stop_market_return_pct") is not None
+                else item.get("return_pct")
+                if item.get("return_pct") is not None
+                else 999
+            )
+        )
+        sector_groups = Counter(str(row.get("sector_group") or "UNKNOWN") for row in tail_rows)
+        signal_months = Counter(
+            str(row.get("signal_date"))[:7] if row.get("signal_date") else "UNKNOWN" for row in tail_rows
+        )
+        return {
+            "status": "RESIDUAL_LEFT_TAIL_OBSERVED" if tail_rows else "NO_RESIDUAL_LEFT_TAIL",
+            "floor": floor,
+            "sample_count": len(selected_rows),
+            "tail_count": len(tail_rows),
+            "gap_through_stop_count": sum(1 for row in tail_rows if float(row.get("stop_gap_through_pct") or 0) < 0),
+            "intraday_penetration_count": sum(
+                1 for row in tail_rows if float(row.get("stop_intraday_penetration_pct") or 0) < 0
+            ),
+            "sector_group_counts": dict(sorted(sector_groups.items())),
+            "signal_month_counts": dict(sorted(signal_months.items())),
+            "worst_rows": tail_rows[:5],
+            "next_filter_hypothesis": (
+                "test execution-visible filters on these residual stop-market rows before changing exit thresholds"
+                if tail_rows
+                else "selector has no residual stop-market rows below the formal floor"
+            ),
+        }
 
     @staticmethod
     def _sector_route_capacity_selector_filters() -> list[dict]:

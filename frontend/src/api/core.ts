@@ -20,6 +20,8 @@ export const startHistoryBackfill = async () =>
   (await http.post('/api/data-coverage/backfill-history/start')).data;
 export const backfillTrialMonitoringBars = async (tradeDate?: string) =>
   (await http.post('/api/daily-plan/trial-monitoring/backfill-bars', null, { params: { trade_date: tradeDate }, timeout: 120000 })).data;
+export const refreshDailyPlanQuoteSnapshots = async (payload: { trade_date?: string; symbols?: string[] } = {}) =>
+  (await http.post('/api/daily-plan/quote-snapshots/refresh', payload, { timeout: 120000 })).data;
 export const getDataSourceQuota = async () => (await http.get('/api/data-sources/quota')).data;
 export const getMarketOverview = async () => (await http.get('/api/market-overview')).data;
 export const getSectors = async () => (await http.get('/api/sectors')).data;

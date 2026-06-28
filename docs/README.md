@@ -5,11 +5,12 @@
 ## 新会话启动顺序
 
 1. 运行 `git status --short --branch`，确认分支、提交和工作区状态。
-2. 阅读 `docs/README.md`、`docs/project_constraints.md`、`docs/system_design.md`。
-3. 阅读 `references/current-snapshot.md`，获取当前目标快照；其中所有事实仍需用配置、代码和数据库复核。
-4. 阅读 `docs/change_log.md` 和 `docs/research_decision_archive.md` 的当前窗口。
-5. 核验 `backend/app/configs/strategy_profiles.yaml`、运行库数据库样本、回放样本、真实前向样本和数据覆盖状态。
-6. 涉及策略推进时，继续按设计、数据验证、落地、回归、文档记录的顺序执行。
+2. 涉及策略状态、账本或接力时，优先运行只读快速检查：`python scripts/agent_quant_quick_check.py`。
+3. 阅读 `docs/README.md`、`docs/project_constraints.md`、`docs/system_design.md`。
+4. 阅读 `references/current-snapshot.md`，获取当前目标快照；其中所有事实仍需用配置、代码和数据库复核。
+5. 阅读 `docs/change_log.md` 和 `docs/research_decision_archive.md` 的顶部压缩记录；不要默认打开 archive 长文。
+6. 按任务需要核验 `backend/app/configs/strategy_profiles.yaml`、相关服务/测试、运行库数据库样本、回放样本、真实前向样本和数据覆盖状态。
+7. 涉及策略推进时，继续按设计、数据验证、落地、回归、文档记录的顺序执行。
 
 ## 文档地图
 
@@ -17,8 +18,8 @@
 | --- | --- | --- |
 | `project_constraints.md` | 稳定产品、前端、数据、策略和工程约束。 | 必读。 |
 | `system_design.md` | 当前系统架构、数据表、API、运行与验证入口。 | 必读，并用代码/数据库复核。 |
-| `change_log.md` | 当前推进窗口的变更记录和接力摘要。 | 必读；完整历史见归档。 |
-| `research_decision_archive.md` | 当前推进窗口的研究决策、否决方案和指标证据。 | 必读；完整历史见归档。 |
+| `change_log.md` | 当前推进窗口的压缩变更记录和接力摘要。 | 读顶部；完整历史见归档。 |
+| `research_decision_archive.md` | 当前推进窗口的压缩研究决策、否决方案和指标证据。 | 读顶部；完整历史见归档。 |
 | `../references/current-snapshot.md` | 当前目标、组合基线、证据状态和下一步。 | 必读；只作为快照，必须复核。 |
 | `../references/project-rules.md` | 可复用运行问题手册。 | 命令、测试、DB、构建或数据流程异常时读取。 |
 | `archive/` | 压缩前完整日志和研究决策历史。 | 需要追溯旧实验时再读。 |
@@ -29,6 +30,7 @@
 - 唯一项目级硬约束是每一次策略研究实验和决策必须写入本地文档；产品形态、推荐数量、工作流、门禁和策略池规则都可以在证据支持下修正。
 - 复发性运行问题必须写入 `references/project-rules.md`，不能只留在聊天上下文。
 - 当前短期目标、组合基线和下一步统一维护在 `references/current-snapshot.md`，不要把 skill 或旧归档当成当前事实。
+- 本项目默认由一个会话连续推进；dirty worktree 是本会话累积工作状态，不作为多人冲突处理。每轮保持文档和验证，阶段完成后再统一提交。
 - 系统真正方向是“一个统一研究/执行框架 + 多策略互补 sleeve + 市场状态路由 + 持仓替换管理”，不是单一策略通吃 A 股。
 - 今日计划主链路不应同步补近端日线、不应被慢外部 API 或历史补齐阻塞；缺口补齐应走后台或手动流程。
 - `20日胜率` 是统一研究窗口指标，不等同于要求用户机械持有 20 个交易日。
@@ -44,7 +46,8 @@
 
 ## 归档规则
 
-- 主文档保留当前推进窗口、接力摘要、最新变更和最新研究决策。
-- 完整历史保留在 `docs/archive/change_log_2026-06-full.md`、`docs/archive/research_decision_archive_2026-06-full.md`、`docs/archive/change_log_2026-06-28_pre_slim.md` 和 `docs/archive/research_decision_archive_2026-06-28_pre_slim.md`。
+- 主文档只保留当前推进窗口的压缩接力摘要、最新变更和最新研究决策。
+- 完整历史只保留一套归档：`docs/archive/change_log_2026-06-full.md` 和 `docs/archive/research_decision_archive_2026-06-full.md`。
+- 不再保留 `*_pre_slim.md` 这类重复备份；需要旧流水时读 `*-full.md`。
 - 新增代码、配置或文档变更仍记录到 `docs/change_log.md`。
 - 新增否决方案、实验样本、指标和决策依据仍记录到 `docs/research_decision_archive.md`。

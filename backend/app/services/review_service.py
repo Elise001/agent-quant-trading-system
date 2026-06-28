@@ -62,6 +62,8 @@ class ReviewService:
                     thesis_id=thesis.thesis_id, maturity_status="PENDING", details_json={}
                 )
                 self.db.add(outcome)
+            elif self._mature_outcome_after_through_date(outcome, through_date):
+                continue
             for horizon in self.HORIZONS:
                 if len(bars) >= horizon:
                     setattr(
@@ -98,6 +100,19 @@ class ReviewService:
             "forward_gate": forward_gate,
         }
 
+    @staticmethod
+    def _mature_outcome_after_through_date(outcome: RecommendationOutcomeRecord, through_date: date) -> bool:
+        if outcome.maturity_status != "MATURE":
+            return False
+        raw_exit_date = (outcome.details_json or {}).get("managed_exit_date")
+        if not raw_exit_date:
+            return False
+        try:
+            exit_date = date.fromisoformat(str(raw_exit_date)[:10])
+        except ValueError:
+            return False
+        return exit_date > through_date
+
     def _deferred_review_backfill(self, theses: list[TradeThesisRecord], through_date: date) -> dict:
         pending = []
         for thesis in theses:
@@ -116,7 +131,7 @@ class ReviewService:
                     DailyBarRecord.quality_status == "VALID",
                 )
             )
-            expected = min(max(1, (through_date - thesis.signal_date).days), 20)
+            expected = self._expected_review_bars(thesis.signal_date, through_date)
             if int(covered or 0) < expected:
                 pending.append(
                     {
@@ -128,9 +143,14 @@ class ReviewService:
                         "expected_bars": expected,
                     }
                 )
+        ready = not pending
         return {
-            "status": "DEFERRED",
-            "reason": "今日计划主链路不同步补齐复盘日线，缺口交由后台补齐或手动复盘任务处理。",
+            "status": "READY" if ready else "DEFERRED",
+            "reason": (
+                "本地复盘日线覆盖已满足当前 through_date。"
+                if ready
+                else "今日计划主链路不同步补齐复盘日线，缺口交由后台补齐或手动复盘任务处理。"
+            ),
             "requested": len(pending),
             "completed": 0,
             "failed": 0,
@@ -183,7 +203,7 @@ class ReviewService:
                     DailyBarRecord.quality_status == "VALID",
                 )
             )
-            if int(covered or 0) >= min(max(1, (through_date - thesis.signal_date).days), 20):
+            if int(covered or 0) >= self._expected_review_bars(thesis.signal_date, through_date):
                 continue
             result = self.data.backfill_symbol_range(
                 thesis.symbol,
@@ -221,6 +241,12 @@ class ReviewService:
                 .order_by(DailyBarRecord.trade_date)
             ).all()
         )
+
+    def _expected_review_bars(self, signal_date: date, through_date: date) -> int:
+        market_days = self._review_market_days(signal_date, through_date)
+        if market_days:
+            return min(len(market_days), 20)
+        return min(max(1, (through_date - signal_date).days), 20)
 
     def sync_forward_gate(self) -> dict:
         document = load_strategy_document()

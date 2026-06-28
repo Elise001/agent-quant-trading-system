@@ -1,205 +1,218 @@
 # Project Runtime Rules
 
-This file is the reusable runtime issue handbook. It should not carry the current strategy objective; use `references/current-snapshot.md` for volatile current state.
+This is a compact runtime issue handbook. Keep only recurring or high-impact pitfalls here. Put volatile strategy state in `references/current-snapshot.md`; put long history in `docs/archive/*_2026-06-full.md`.
 
-When a recurring problem is discovered, add a concise entry with:
+## Agent Execution Friction
 
-- Symptom or exact error text.
-- Trigger command or workflow.
-- Likely cause or confirmed root cause.
-- Workaround or next action.
-- Verification command or observable success condition.
+### Historical Mature Samples Count For Research Gates
 
-## One-Off DB And ORM Scripts
+- Symptom: Progress stalls because the workflow waits for a future real-forward review date even though historical mature replay evidence already exists.
+- Trigger: Quick check reports `due_count=0` while `HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY` has mature samples relevant to the current combo/sleeve.
+- Cause: The workflow used "true mature" too narrowly and treated only future-arriving review samples as usable for research gating.
+- Workaround: Count historical mature replay samples as valid research-maturity evidence for strategy iteration, sleeve screening, combo-level promotion review, and downgrade/pivot decisions. Do not relabel them as real forward, real trade, or official production validation. If no review sample is due, immediately use historical mature evidence, compact replay, paper observation, or Daily Plan expression diagnostics instead of waiting.
+- Verification: The final note states the evidence provenance explicitly, for example `historical mature research evidence`, `paper observation`, or `real forward`; no historical row is reported as real forward.
 
-### Database Session Import
+### Two-Lane Goal Filter
 
-- Symptom: `ImportError: cannot import name 'SessionLocal' from 'app.db'`.
-- Trigger: Running an inline validation script with `from app.db import SessionLocal`.
-- Cause: `backend/app/db/__init__.py` only declares the package; the session factory is exported from `app.db.session`.
-- Workaround: Run backend one-off scripts from `backend/` and import with `from app.db.session import SessionLocal`.
-- Verification: A script using `with SessionLocal() as db:` can read `DailyPlanService(db).get(date(...))` and `ResearchWorkspaceService(db).review_quality()`.
+- Symptom: Progress looks busy but does not clearly improve the current research combo's production readiness or discover a replacement combo that can move toward production.
+- Trigger: A turn spends most of its effort on explanation, audit scaffolding, UI/API plumbing, documentation, or process rules without stating which production-readiness lane it advances.
+- Cause: Supporting work is necessary, but in this single-session project it can masquerade as goal progress if it is not tied to combo iteration, combo completion, left-tail reduction, mature sample generation, or replacement-combo discovery.
+- Workaround: Before finalizing any increment, classify it as one of two lanes: current-combo optimization/onboarding, or replacement-combo discovery/onboarding. If it is neither, downgrade it to auxiliary work and immediately choose the smallest strategy/replay/review/Daily Plan increment that does fit.
+- Verification: Change logs and final answers name the lane, the concrete artifact, and the remaining promotion blocker.
 
-### Backend Inline Script Imports
+### Pace Self-Check
 
-- Symptom: `ModuleNotFoundError: No module named 'app.models'` or PowerShell cannot find `.\.venv\Scripts\python.exe`.
-- Trigger: Running one-off validation scripts from the repository root while importing ORM records or using the backend virtualenv path.
-- Cause: ORM records live in `app.db.models`, and the working virtualenv is under `backend\.venv` from the repo root, or `.\.venv` only after `workdir=backend`.
-- Workaround: Import records with `from app.db.models import ...`; run scripts from `backend/` with `.\.venv\Scripts\python.exe`, or from the repo root with `backend\.venv\Scripts\python.exe`.
-- Verification: An inline script can import `DailyPlanRunRecord` and `TradeThesisRecord`, then read `DailyPlanService(db).get(date(...))`.
+- Symptom: A turn spends too long on setup, context reconstruction, repeated probes, or explanation without producing a verifiable increment.
+- Trigger: Progress feels slow, one turn yields no validation/research/workflow increment, or several work batches pass without moving a strategy sample, replay, review, code path, or Daily Plan usability forward.
+- Workaround: Stop and run a pace self-check: name the bottleneck, choose the shortest verifiable increment, remove local friction immediately when possible, and record recurring lessons in this file or the skill. During long turns, repeat this check after each extended setup/read/patch/test loop; if the current branch is not the shortest verifiable increment, cut scope and land a smaller auditable artifact.
+- Verification: The same turn ends with at least one concrete artifact: a sample, replay/backtest/review result, code/workflow fix, or updated local rule.
 
-### Trade Thesis Date Field
+### Pace Sentinel Mandatory Branch
 
-- Symptom: Inline DB scripts fail with `AttributeError: type object 'TradeThesisRecord' has no attribute 'trade_date'`.
-- Trigger: Querying Daily Plan thesis rows with `TradeThesisRecord.trade_date == ...`.
-- Cause: Thesis records store the signal date in `signal_date`; the plan run date lives on `DailyPlanRunRecord.trade_date` and in Daily Plan service payloads.
-- Workaround: For recommendation rows, filter `TradeThesisRecord.signal_date` plus `origin`/feature fields, or read the plan through `DailyPlanService(db).get(trade_date)` when the run date matters.
-- Verification: Querying `signal_date=2026-06-25` and `origin='DAILY_PLAN'` returns the 2026-06-26 research trial candidates.
+- Symptom: The agent correctly knows the project goal but spends the turn answering process questions, rereading context, or planning the ideal next experiment while no sample, replay, review, code path, UI/API usability, or local rule actually changes.
+- Trigger: The turn begins with a process/friction question; quick check shows no real review sample is due; or the current branch has already consumed one read/patch/test cycle without a finished artifact.
+- Cause: The system is single-session and can be submitted once at the end, so excessive multi-user handoff caution, duplicated history preservation, and broad context reconstruction add little value.
+- Workaround: Treat the pace sentinel as a mandatory branch, not optional reflection. After Fast Startup, pick one of four landing lanes: due mature/review, existing compact replay/backtest/preview, small Daily Plan usability/API/frontend/workflow fix, or local rule/docs hardening. If a second exploratory branch is tempting, first land the smallest artifact from the current lane.
+- Verification: The final note names the landed artifact and the validation command. If only documentation/rule hardening was possible, it must still modify the skill or local project rule and record why no mature sample/replay was due.
 
-### Trade Thesis Paper Observation Provenance
+### Process Friction Turns Must Land Artifact
 
-- Symptom: Inline DB scripts fail with `AttributeError: 'TradeThesisRecord' object has no attribute 'provenance'`.
-- Trigger: Querying `SECTOR_ROUTE_PAPER` or other paper thesis rows and trying to read `row.provenance`.
-- Cause: Paper replay metadata is stored in `TradeThesisRecord.features_json["paper_observation"]`, with forward markers such as `features_json["forward_validation_source"]`.
-- Workaround: Read `features = row.features_json or {}` and then `paper = features.get("paper_observation") or {}`.
-- Verification: Filtering `paper["allowed_route_regimes"]`, `paper["allowed_sector_groups"]`, `paper["sector_route_rank_mode"]`, and `paper["sector_route_exit_rule"]` returns the same rows used by `sector_route_filtered_paper_path_diagnostic()`.
+- Symptom: The user asks why progress is slow, what lessons were missed, whether skill meta-rules broke, or whether recurring friction can be optimized away, and the agent risks spending the turn only explaining process.
+- Trigger: Any user message about slow progress, repeated friction, redundant records, missing lessons, or skill/rule maintenance.
+- Cause: Process retrospectives are useful only if converted into local constraints or a smaller verifiable system increment.
+- Workaround: Treat the question as an immediate pace-sentinel trigger. Answer through action: run quick check, choose the shortest landing lane, modify the relevant skill/project rule or Daily Plan workflow, and run a focused validation. Do not open a second research branch until one artifact has landed.
+- Verification: The same turn leaves a changed local rule or code path, a compact preview/replay/review result, and a change-log/research-archive entry.
 
-### Outcome Managed Return Fields
+### Do Not Re-Announce Old Rule Fixes
 
-- Symptom: Inline DB diagnostics fail with `AttributeError: 'RecommendationOutcomeRecord' object has no attribute 'managed_return_pct'`.
-- Trigger: Querying `RecommendationOutcomeRecord` as if managed path fields were ORM columns.
-- Cause: Managed exit fields are stored under `RecommendationOutcomeRecord.details_json`, commonly `managed_return_pct`, `managed_exit_reason`, and `managed_holding_days`; table columns only include fixed horizons such as `return_20d`.
-- Workaround: Read `details = outcome.details_json or {}` and use `details.get("managed_return_pct")` with a deliberate fallback to `return_20d` only when the managed field is absent.
-- Verification: A sleeve distribution script can join `TradeThesisRecord` to `RecommendationOutcomeRecord` and compute managed win/return without AttributeError.
+- Symptom: The agent repeatedly answers with the same paragraph saying the pace sentinel or skill rule has been fixed, even after that fix was already recorded locally.
+- Trigger: A later turn asks status/progress/why this happened, or the agent tries to reassure the user by restating prior workflow repairs.
+- Cause: The assistant conflates "prove I followed the meta-rule" with "advance the quant system"; repeated reassurance becomes a new form of slowdown.
+- Workaround: Mention prior rule fixes only as a short reference when relevant. The final answer must lead with current artifact, current evidence, and next action. If the repeated wording itself becomes the issue, record the output-style lesson once and stop repeating it.
+- Verification: Subsequent final answers do not paste the old "已按你的要求..." paragraph; they summarize only current deltas and validations.
 
-### Direct FastAPI Route Calls With Query Defaults
+### Existing Entry Point Discovery
 
-- Symptom: Inline validation script fails with `psycopg2.ProgrammingError: can't adapt type 'Query'`.
-- Trigger: Calling a FastAPI route function directly without passing parameters whose defaults are `Query(default=None)`, for example `strategy_research_combo_allocation_evidence(include_defensive=True, db=db)`.
-- Cause: Direct Python calls bypass FastAPI dependency parsing, so the default value is the `Query` object rather than `None`.
-- Workaround: Pass explicit `start=None, end=None` in one-off scripts, or normalize route parameters before using them in database queries.
-- Verification: The route-level test calls `strategy_research_combo_allocation_evidence(include_defensive=True, db=db)` and confirms window dates are resolved without leaking `Query` into SQL.
+- Symptom: Progress slows because a new one-off probe or patch is started before checking whether a CLI/service/test already exists.
+- Cause: The repo already has many strategy commands and diagnostics; skipping discovery creates duplicate paths and extra validation work.
+- Workaround: Before adding a new probe, run targeted `rg` over scripts, services, CLI registrations, and tests for the strategy key, route, source, or metric. Reuse the existing entry point when it is close enough.
+- Verification: The chosen command/service/test is named in the change note before new code is added.
 
-## Strategy Research Helpers
+### Read-Only Parallelism Only
 
-### Anchor Route Helper Return Shape
+- Symptom: Parallel runs create duplicate paper rows, lock contention, or confusing partial evidence.
+- Cause: Write-capable replay/backfill/mature commands can overlap on the same `symbol + signal_date + strategy_key` or outcome rows.
+- Workaround: Parallelize only reads, `rg`, doc excerpts, git inspection, and quick checks. Run overlapping writes sequentially and verify duplicates afterward.
+- Verification: Duplicate checks return zero and the change log states whether commands were read-only or write-capable.
 
-- Symptom: Inline route probes fail with `AttributeError: 'str' object has no attribute 'get'`.
-- Trigger: Calling `StrategyResearchService._anchor_route(date)` and reading the result as a dict, for example `route.get("route_regime")`.
-- Cause: The helper may return a plain route string such as `WEAK`, not always a mapping.
-- Workaround: Normalize with `route if isinstance(route, str) else route.get("route_regime")` before using it.
-- Verification: A small probe over `2026-05-26..2026-06-24` prints `WEAK` route dates without error.
+### One-Off Probe Graduation
 
-### Exact Anchor Sector Route Replay
+- Symptom: The same ledger, BOM, duplicate, or mature-state checks are hand-written in multiple turns.
+- Cause: Temporary probes were useful once but stayed in chat instead of becoming a local helper.
+- Workaround: When a probe repeats twice, graduate it into `scripts/` or a focused backend CLI, then validate it and use it as the default entry point.
+- Verification: `python scripts/agent_quant_quick_check.py` covers common startup checks; add future repeated probes beside it instead of copying snippets.
 
-- Symptom: `sector-route-paper-replay` returns `NO_RUNNABLE_ANCHOR` for a date whose `StrategyResearchService._anchor_route(date)` is `WEAK`.
-- Trigger: Running exact-anchor replay with `anchor_start` equal to a date later than the sampled mature anchor grid.
-- Cause: `prepare_backfill_plan().filter_anchor_start()` can make the sampled plan empty before `exact_anchor_date` is appended; future changes should preserve the exact-anchor bypass.
-- Workaround: In exact-anchor diagnostics, append/check `exact_anchor_date` before treating `NO_RUNNABLE_ANCHOR` as a strategy/data failure.
-- Verification: `pytest tests/test_core_trading.py -q -k "sector_routing_diagnostic_exact_anchor"` and a small real replay window such as `2026-05-20..2026-05-22` should create or retain sector-route paper rows instead of returning all-zero anchors.
+### Focused Reads Over Full Log Fanout
 
-### Sector Route Exact Replay With No Daily Routes
+- Symptom: Tool output truncates or the agent spends a turn reconstructing context from long logs.
+- Cause: Full current logs, archives, or skill files are read together when a quick check plus targeted `rg` would answer the question.
+- Workaround: Use quick check, `references/current-snapshot.md`, and targeted `rg`/short excerpts first. Open full archives only when tracing old evidence.
+- Verification: A turn can state current ledger, dirty interpretation, and next experiment without reading archived full history.
 
-- Symptom: `sector-route-paper-replay` returns `COMPLETED` but `created=0`, `selected_route_count=0`, `diagnostic_group_sample_count=0`, and `diagnostic_note=NO_DAILY_ROUTES` for a WEAK date.
-- Trigger: Exact-anchor SECTOR_ROUTE replay on recent June 2026 dates such as `2026-05-29`, `2026-06-01`, or `2026-06-09`, even with `--strategy-batch-symbols 600`.
-- Cause: The route diagnostic completed, but the upstream daily route builder emitted no `daily_routes`; increasing the symbol batch is not enough once `diagnostic_group_sample_count` remains 0.
-- Workaround: First rerun one exact date with a larger symbol batch to rule out scan truncation, then inspect `daily_routes` / `diagnostic_group_sample_count`. If they remain 0, switch to adjacent mature windows or repair upstream route generation instead of repeatedly widening the same empty dates.
-- Verification: `sector-route-paper-replay --trial-replay-start 2026-06-09 --trial-replay-end 2026-06-09 --trial-replay-limit 1 --route-regime WEAK --strategy-batch-symbols 600 --summary-compact` remains all-zero, while an adjacent usable replay such as `2026-03-23` creates or retains sector-route paper rows.
+### Compact CLI Output Must Stay Compact
 
-### Strategy Experiment Order Argument
+- Symptom: A `--summary-compact` research command still prints `sample_symbols`, `capacity_by_date`, `daily_counts`, or other row-level payloads and floods the tool output.
+- Cause: The CLI branch prints the raw service result or the compact helper forwards heavy diagnostic fields.
+- Workaround: Add or fix a compact helper that keeps gate, blockers, metrics, top candidates, and decision notes only. Keep full row-level evidence in JSONL logs.
+- Verification: Focused compact tests assert heavy fields are absent; a narrow CLI smoke run prints a short JSON summary.
 
-- Symptom: `backfill_research_data.py` exits with `argument --strategy-order: invalid choice: 'amount_desc'`.
-- Trigger: Running `strategy-experiment` or related research commands with `--strategy-order amount_desc`.
-- Cause: The script argparse choices are `ranked`, `trend`, `amount`, and `symbol`; amount ordering is already encoded by the service and has no `_desc` suffix.
-- Workaround: Use `--strategy-order amount` for liquidity/amount-prioritized research batches.
-- Verification: `strategy-experiment --strategy-key WEAK_EXIT_FILTER --strategy-order amount --summary-compact` reaches `[STRATEGY_EXPERIMENT_COMPACT]` instead of argparse usage output.
+### Single-Sleeve Gate Is Not Cash-Replacement Gate
 
-## Replay And Review Runtime
+- Symptom: A sleeve passes standalone win/return gates, then consumes time as a cash-slot replacement candidate even though cash is the controlled left-tail baseline.
+- Cause: Standalone sleeve quality ignores the opportunity cost and left-tail profile of replacing `CASH_RESERVE` slots, where cash has average/worst/MAE all equal to 0.
+- Workaround: Test cash replacement only through the combo replacement matrix. A replacement must beat cash on average return without worsening worst return or MAE; otherwise downgrade or pivot instead of tuning thresholds inside the same sleeve family.
+- Verification: `defensive_core_lowvol_rs` standalone passed, but the cash-slot matrix rejected it because `base_fill` had worst -5.94 and average MAE -3.83 versus cash 0/0/0.
+
+## DB And ORM Probes
+
+### Quick State Check
+
+- Symptom: Each turn repeats ad hoc git, ledger, BOM, and duplicate-paper checks.
+- Workaround: From repo root, run `python scripts/agent_quant_quick_check.py`. It is read-only and returns JSON for git dirty state, key doc file sizes/BOM, strict Daily Plan research ledger, non-historical trial count, and `SECTOR_ROUTE_PAPER` duplicate identities.
+- Single-session rule: A dirty worktree is expected during active research and should be treated as accumulated session work. Do not repeatedly try to "clean" it unless the user asks to commit, split, or revert.
+- Verification: The command exits 0 and reports `database.status=OK`.
+
+### Session And Model Imports
+
+- Symptom: `ImportError: cannot import name 'SessionLocal' from 'app.db'`, `ModuleNotFoundError: No module named 'app.models'`, or PowerShell cannot find `.\.venv\Scripts\python.exe`.
+- Cause: Session factory lives in `app.db.session`; ORM records live in `app.db.models`; `.\.venv` is valid only from `backend/`.
+- Workaround: Run one-off probes from `backend/` with `$env:PYTHONPATH='.'; .\.venv\Scripts\python.exe ...`; import `from app.db.session import SessionLocal` and records from `app.db.models`.
+- Verification: A script can open `with SessionLocal() as db:` and query `TradeThesisRecord`.
+
+### Trade Thesis JSON Column Names
+
+- Symptom: Raw SQL fails with `字段 t.forward_validation_source 不存在` or `字段 t.details_json 不存在`; ORM probes fail with `RecommendationOutcomeRecord has no attribute status`.
+- Cause: `TradeThesisRecord` stores provenance in `features_json`; it has no physical `forward_validation_source` or `details_json` columns. Outcomes use `RecommendationOutcomeRecord.maturity_status` and `details_json`.
+- Workaround: Use `TradeThesisRecord.features_json["forward_validation_source"].astext`, `features_json["recommendation_tier"].astext`, and `RecommendationOutcomeRecord.maturity_status`; join by business `thesis_id`.
+- Verification: Correct strict ledger reports `HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY: MATURE=87, PENDING=18` and `non_historical_research_trials=0`.
+
+### Outcome Join Uses Business Thesis ID
+
+- Symptom: Ledger scripts report all replay trials as `NO_OUTCOME` despite mature diagnostics.
+- Cause: `RecommendationOutcomeRecord.thesis_id` stores `TradeThesisRecord.thesis_id`, not primary key `TradeThesisRecord.id`.
+- Workaround: Join `TradeThesisRecord.thesis_id == RecommendationOutcomeRecord.thesis_id`.
+- Verification: Historical replay ledger matches slice diagnostics.
+
+### Paper Observation Provenance
+
+- Symptom: `TradeThesisRecord` has no `provenance` field.
+- Cause: Paper metadata lives in `features_json["paper_observation"]`; forward markers live in `features_json["forward_validation_source"]`.
+- Workaround: Read `features = row.features_json or {}; paper = features.get("paper_observation") or {}`.
+- Verification: Filtering paper fields matches `sector_route_filtered_paper_path_diagnostic()` rows.
+
+## Replay And Review
+
+### Sector Route Paper Replay Write Concurrency
+
+- Symptom: Same `SECTOR_ROUTE_PAPER` paper observation appears twice for one `symbol + signal_date + strategy_key`.
+- Trigger: Running overlapping write-capable `sector-route-paper-replay` jobs concurrently, such as top1 and top2 for the same date.
+- Cause: Existence check and insert can race without a physical unique constraint.
+- Workaround: Do not parallelize overlapping write replays. `_create_paper_observation()` now takes a PostgreSQL advisory lock keyed by `paper_observation:{symbol}:{signal_date}:{strategy_key}`.
+- Verification: Duplicate identity check grouped by `symbol, signal_date, strategy_key, origin` returns `duplicate_count=0`.
 
 ### Daily Plan Research Replay Timeout
 
-- Symptom: `daily-plan-research-replay` times out in the Codex shell, no JSONL log is written, but some historical Daily Plan research trial rows are already persisted.
-- Trigger: Running a wider replay window such as `2026-04-01..2026-05-07` with `--trial-replay-limit 12 --mature-through 2026-06-26`, or `2026-05-15..2026-05-29` with `--trial-replay-limit 11`.
-- Cause: The command calls Daily Plan repeatedly and then matures outcomes at the end; when the wrapper times out, child Python processes may keep running and partially written rows may remain before the log append stage.
-- Workaround: Prefer smaller replay batches of 2-3 trading dates. After a timeout, inspect `Win32_Process` for `daily-plan-research-replay`, stop only matching replay processes, query actual persisted `TradeThesisRecord` counts by signal date/sleeve/source, run `ReviewService.mature(..., backfill_missing=False)` if partial rows need matured diagnostics, and record that the window is partial.
-- Verification: Query `TradeThesisRecord` counts by `signal_date` with `forward_validation_source=HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY`, confirm `RecommendationOutcomeRecord` exists for each row, and re-run the slice diagnostic on the actual persisted window.
+- Symptom: Replay command times out, no JSONL log appears, but rows may have been persisted.
+- Cause: Daily Plan replay writes rows during execution; wrapper timeout can happen before final log append.
+- Workaround: Use small batches. After timeout, inspect matching Python processes, query actual persisted rows by signal date/source, and mature narrowly only when needed.
+- Verification: Query persisted thesis/outcome counts and rerun slice diagnostic on actual saved window.
 
-### Review Mature API On Real Database
+### Review Mature Must Not Rewind Outcomes
 
-- Symptom: A one-off inline script calling `mature_reviews(through_date=date(2026, 6, 26), db=db)` can time out in the Codex shell.
-- Trigger: Running the review mature API directly against the real database with a broad date that causes `ReviewService.mature()` to inspect many historical `TradeThesisRecord` rows.
-- Cause: `ReviewService.mature()` scans all thesis rows with `signal_date < through_date`; even with `backfill_missing=False`, a broad real-database call may be too large for a quick validation command.
-- Workaround: For Daily Plan trial scheduling checks, validate `research_combo_summary.review_schedule` first and only call the mature API when `status=REVIEW_DUE`; for tests, use transactional fixtures with a tiny thesis set.
-- Verification: `DailyPlanService(db).get(date(...))["research_combo_summary"]["review_schedule"]` returns the next due date, and the focused transactional API test covers the mature endpoint without scanning the full database.
+- Symptom: Older replay reduces mature counts or moves existing mature outcomes back to `PENDING`.
+- Cause: A broad `ReviewService.mature(old_date)` can recalculate rows with managed exit dates after the older through date.
+- Workaround: Keep monotonic guard: skip existing `MATURE` outcomes whose `details_json.managed_exit_date` is later than current `through_date`.
+- Verification: `pytest tests/test_core_trading.py -q -k "review_does_not_rewind_mature_outcome_with_earlier_through_date" --tb=short`.
 
-## Candidate Allocation Experiments
+### Review Expected Bars Use Market Days
 
-### Candidate Allocation Experiment Output Size
+- Symptom: `ReviewService.mature(..., backfill_missing=False)` reports many deferred symbols when `through_date` is a weekend/non-trading day, even though valid bars exist through the latest trading day.
+- Cause: Counting natural days between `signal_date` and `through_date` overstates expected review bars and turns weekend gaps into false data-missing work.
+- Workaround: Expected review bars must use local valid market days from `daily_bars`, capped at the review horizon. If `backfill.status=READY` and `requested=0`, do not chase bar backfill; inspect managed-horizon pending or run an offline replay instead.
+- Verification: `ReviewService.mature(2026-06-28, backfill_missing=False)` returns `backfill_status=READY`, `requested=0`, `symbols=[]`; focused test `review_deferred_backfill_counts_local_market_days_for_weekend_through` passes.
 
-- Symptom: `daily-plan-candidate-allocation-experiment` emits a very large JSON payload and PowerShell pipe output can show Chinese text as mojibake.
-- Trigger: Running candidate allocation or stability experiments against the real database without `--summary-compact`.
-- Cause: Full payload includes sample symbols, variant diagnostics, path/risk comparisons, and nested window results.
-- Workaround: Use `--summary-compact` for terminal validation, and rely on JSONL logs or direct service calls only when full sample rows are needed.
-- Verification: `daily-plan-candidate-allocation-stability-experiment --trial-replay-start 2026-03-23 --trial-replay-end 2026-06-25 --summary-compact` prints a compact decision/stability/window summary and completes successfully.
+### Broad Review/Experiment Runtime
 
-### Candidate Allocation Path Grid Runtime
+- Symptom: Broad mature, defensive replacement, or candidate-allocation experiments exceed normal shell timeouts.
+- Workaround: Check review schedule before broad mature; prefer compact focused commands, single-window probes, and small batches. Stop only matching residual Python processes after timeout.
+- Verification: Focused command completes and returns compact JSON.
 
-- Symptom: Inline SECTOR_ROUTE trailing-parameter grid times out after several minutes.
-- Trigger: Recomputing `candidate_allocation_defensive_rows`, `candidate_allocation_sector_route_rows`, and signal dates for every `(profit_trigger, trailing_drawdown)` pair across all stability windows.
-- Cause: The expensive candidate rows are independent of trailing parameters but were recomputed inside the innermost grid loop.
-- Workaround: Precompute and cache signal dates, dynamic defensive rows, and sector route rows once per stability window; then apply each path rule to cached sector rows.
-- Verification: A cached grid should print every parameter result within the command timeout and avoid repeated full candidate-allocation DB scans.
+### Empty Experiment Window
 
-### Candidate Allocation Stability Runtime
+- Symptom: A replay/experiment completes but reports zero samples, producing no usable strategy evidence.
+- Cause: The chosen date window came from the previous research direction instead of the actual sample distribution for the current sleeve/source.
+- Workaround: Before rerunning or widening blindly, query grouped `TradeThesisRecord.signal_date`, `features_json["research_sleeve"]`, `strategy_key`, source, and outcome status. Re-run only on windows with real samples.
+- Verification: The rerun reports nonzero sample_count/managed_sample_count or explicitly records that the direction has no current sample base.
 
-- Symptom: `daily-plan-candidate-allocation-stability-experiment --summary-compact` can exceed a 180 second Codex command timeout after adding more variant combinations.
-- Trigger: Running the full `2026-03-23..2026-06-25` three-window stability experiment from `backend/`.
-- Cause: Each window rebuilds offline defensive rows, sector-route capacity rows, path rules, and risk/path combination variants against the real database.
-- Workaround: For quick code validation, run focused unit tests plus a single-window service call with explicit `windows=[(...)]`; for full evidence, use a longer timeout or log-file run and stop only matching residual `backfill_research_data.py daily-plan-candidate-allocation-stability-experiment` process if the shell wrapper times out.
-- Verification: Single-window service call returns `decision.top_executable_variant` / `top_diagnostic_variant`; full run should emit `[DAILY_PLAN_CANDIDATE_ALLOCATION_STABILITY_EXPERIMENT]` compact JSON.
+### Candidate Allocation Stability Rerun Gate
 
-### Candidate Allocation Sector Exit Matrix Runtime
+- Symptom: Combo-level candidate allocation stability gets rerun even though an equivalent artifact already exists, consuming time without adding a new strategic fact.
+- Trigger: After a direction is downgraded or a Daily Plan preview is needed, the workflow falls back to rerunning the broad stability experiment instead of first checking the latest valid stability artifact.
+- Cause: The latest stability result is recorded in logs/docs, but there was no explicit reuse gate distinguishing "candidate universe changed" from "only expression/actionability changed".
+- Workaround: Reuse the latest valid `daily_plan_allocation_stability*.jsonl` when the strategy code, sample window, candidate universe, and core downgrade decisions are unchanged. Rerun stability only when at least one is true: selection/exit/candidate code changed; the sample window or source changed; a strategy/sleeve was promoted/downgraded in a way that changes the candidate universe; or the prior artifact is missing/ambiguous. For Daily Plan current-date usability, run preview/expression coverage instead of stability.
+- Verification: The turn cites the reused artifact path and the specific change that justifies any rerun; otherwise it produces a preview/review/diagnostic artifact rather than another stability rerun.
 
-- Symptom: Comparing multiple `SECTOR_ROUTE` capacity exit variants across all Daily Plan candidate-allocation stability windows can exceed a 120 second inline-script timeout.
-- Trigger: Recomputing `cat_stop_15_time_exit_10d`, `cat_stop_8_time_exit_20d`, `cat_stop_8_time_exit_12d`, and `cat_stop_8_time_exit_10d` for each stability window in one real-database run.
-- Cause: Every exit variant rebuilds sector-route capacity rows and then recomputes the candidate-allocation variant set, multiplying the already expensive three-window stability experiment.
-- Workaround: Keep the matrix behind the explicit `--include-sector-exit-variants` switch, use `--summary-compact`, or run a direct service script with a long timeout and progress prints. Do not put this matrix on default Strategy Research page-load paths.
-- Verification: The compact result includes `sector_capacity_exit_variant_summaries`; the top executable row should show the exit variant, combo variant, average return, worst window return, and sector-row counts.
+## Strategy Research CLI
 
-## Tests And Build Commands
+### Exact Anchor Sector Route Replay
 
-### Full Ruff Check Existing Debt
+- Symptom: Exact date replay returns `NO_RUNNABLE_ANCHOR` or completed with zero daily routes.
+- Cause: Sampled anchor grid and exact anchor handling can differ; no daily routes means scan/generation produced no sector group records.
+- Workaround: Use exact-anchor bypass, inspect `diagnostic_group_sample_count` and `diagnostic_note`, then pivot instead of repeatedly widening empty dates.
+- Verification: Known usable anchor creates or retains sector-route paper rows; empty anchor reports `NO_DAILY_ROUTES`.
 
-- Symptom: `python -m ruff check app tests` currently reports hundreds of existing violations, mostly `E501` long lines in `app/api/routes_core_trading.py` and `tests/test_core_trading.py`, plus at least one existing unused local in the large test file.
-- Trigger: Running full-project Ruff from `backend/` after unrelated cleanup work.
-- Cause: The repository has pre-existing formatting debt in large route/test modules; this is broader than focused cleanup changes and should not be fixed incidentally during unrelated strategy or dead-code work.
-- Workaround: For cleanup verification, run Ruff on the files touched by the change plus focused tests. Handle full-project Ruff as a separate formatting task, preferably after splitting `tests/test_core_trading.py`.
-- Verification: Touched-file Ruff command passed after cleanup, while full-project Ruff still reports existing long-line debt.
+### EXPANSION Candidate Entry Point
+
+- Symptom: `trial-coverage-diagnostic` fails with unknown `TREND_PULLBACK/EXPANSION_*` candidate.
+- Cause: Current `EXPANSION_*` keys are `COMPLEMENTARY_CANDIDATES` offline specs, not Daily Plan trial filters.
+- Workaround: Use `strategy-experiment --strategy-key COMPLEMENTARY_CANDIDATES ...` for individual-stock EXPANSION diagnostics, or `sector-routing-diagnostic` / `sector-route-paper-replay` for industry/ETF proxy.
+- Verification: Correct command prints compact experiment output instead of candidate-key error.
+
+### Strategy Order Argument
+
+- Symptom: `--strategy-order amount_desc` is rejected.
+- Cause: Valid choices are `ranked`, `trend`, `amount`, and `symbol`.
+- Workaround: Use `--strategy-order amount`.
+- Verification: Command reaches compact output.
+
+## Lint And Test Runtime
+
+### Ruff Selector
+
+- Symptom: `ruff check --select F821,F841,E999` fails because `E999` was removed.
+- Workaround: Use valid selectors such as `--select F821,F841`, and use `python -m py_compile` for syntax checks.
 
 ### Full Core Test Runtime
 
-- Symptom: `pytest tests/test_core_trading.py -q --tb=short` can exceed a 10 minute Codex command timeout and may leave a Python child process running.
-- Trigger: Running the entire 437-test `test_core_trading.py` integration-style suite in one Codex command.
-- Cause: The file mixes unit, API-contract, database, replay, strategy research, and slow integration tests; a full run is too broad for quick cleanup verification.
-- Workaround: Use focused `-k` groups tied to the change under test, and after a timeout inspect `Win32_Process` for the exact pytest command before stopping only that process.
-- Verification: The cleanup-focused group `baostock or strict_agent_schema or confirm_buy_schema or only_new_business_routes_are_exposed or data_coverage_summary_skips_slow_history_backfill_status or start_recent_daily_backfill_worker_api or strategy_backfill_api_defaults` passed with `15 passed, 423 deselected`.
-
-### Pytest Keyword Scope
-
-- Symptom: `pytest tests/test_core_trading.py -q -k "forward_validation or research_trial_source or live_plan_source or quality_gate_routes_insufficient or research_trial_recommendation or research_combo_summary"` times out after 180 seconds.
-- Trigger: Combining broad `-k` terms in the large core trading test file.
-- Cause: The keyword expression selects too many integration-style tests, including slower database and strategy research paths.
-- Workaround: Split into narrow groups, for example first run `-k "research_trial_source or live_plan_source or forward_validation_allows or forward_validation_rejects or quality_gate_routes_insufficient"`, then separately run targeted combo summary or Daily Plan visibility tests.
-- Verification: The narrow provenance group completed with `5 passed, 362 deselected`.
-
-### Backend Pytest App Import Path
-
-- Symptom: `ModuleNotFoundError: No module named 'app'` during test collection.
-- Trigger: Running `pytest tests/test_core_trading.py ...` from `backend/` in a shell that has not set the backend source path.
-- Cause: In some Codex PowerShell sessions the current directory is not automatically placed on `PYTHONPATH` for pytest collection.
-- Workaround: From `backend/`, run `$env:PYTHONPATH='.'; pytest tests/test_core_trading.py -q -k "..."`.
-- Verification: Focused Daily Plan research combo regression completed with `5 passed, 393 deselected`.
-
-### Date-Sensitive Daily Plan Bridge Tests
-
-- Symptom: `test_strategy_research_daily_plan_bridge_full_mode_keeps_full_combo_snapshot` fails after midnight/current-date rollover with `datetime.date(2026, 6, 28) != datetime.date(2026, 6, 27)`.
-- Trigger: Running focused Strategy Research bridge tests after the system date changes while the test expects a hard-coded current Daily Plan date.
-- Cause: The route uses `_default_daily_plan_trade_date()` / Beijing current date semantics, but the test fixture expected a fixed historical day.
-- Workaround: In route-level bridge tests, monkeypatch `app.api.routes_core_trading.beijing_today` and assert against that fixed date; use `_default_daily_plan_trade_date(db)` only for tests that explicitly exercise DB/default-date fallback.
-- Verification: `$env:PYTHONPATH='.'; pytest tests/test_core_trading.py -q -k "strategy_research_daily_plan_bridge" --tb=short` passes across date rollovers.
-
-### Frontend Pnpm Build In Codex Shell
-
-- Symptom: `pnpm build` fails with `[ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY] Aborted removal of modules directory due to no TTY`.
-- Trigger: Running frontend build from the Codex PowerShell shell when pnpm decides dependency status requires an install/purge prompt.
-- Cause: pnpm refuses to remove/recreate `node_modules` without an interactive TTY unless CI mode or confirm settings are explicit.
-- Workaround: Run frontend validation with `$env:CI='true'; pnpm build`, or set pnpm `confirmModulesPurge=false` for the command environment.
-- Verification: The build should proceed past dependency status check and reach `vue-tsc` / `vite build`.
-
-### Frontend Pnpm Build-Script Approval
-
-- Symptom: After dependency recreation, `pnpm build` fails with `[ERR_PNPM_IGNORED_BUILDS] Ignored build scripts: esbuild@..., vue-demi@...`.
-- Trigger: pnpm 10 supply-chain policy blocks dependency build scripts in a non-interactive Codex shell.
-- Cause: The install step needs explicit build-script approval before the package-manager wrapper proceeds.
-- Workaround: If dependencies are already installed, validate code with `.\node_modules\.bin\vue-tsc --noEmit` and `.\node_modules\.bin\vite build`. If a full pnpm workflow is required, approve or configure allowed builds before running `pnpm build`.
-- Verification: Direct `vue-tsc --noEmit` and `vite build` both complete successfully.
+- Symptom: Full `pytest tests/test_core_trading.py` can exceed normal timeout.
+- Workaround: Run focused `-k` tests for the touched behavior unless doing a full validation pass with longer timeout.

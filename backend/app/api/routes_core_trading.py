@@ -12,6 +12,7 @@ from app.db.models import DailyBarRecord, DailyPlanRunRecord, RecommendationOutc
 from app.db.session import get_db
 from app.schemas.core_trading import (
     ConfirmBuyRequest,
+    DailyPlanQuoteSnapshotRefreshRequest,
     DailyPlanRunRequest,
     DeepAnalysisQuestionRequest,
     DeepAnalysisRequest,
@@ -366,6 +367,17 @@ def backfill_daily_plan_trial_monitoring_bars(
     db: Session = Depends(get_db),
 ):
     return DailyPlanService(db).backfill_trial_monitoring_daily_bars(trade_date)
+
+
+@router.post("/daily-plan/quote-snapshots/refresh")
+def refresh_daily_plan_quote_snapshots(
+    payload: DailyPlanQuoteSnapshotRefreshRequest,
+    db: Session = Depends(get_db),
+):
+    return DailyPlanService(db).refresh_quote_snapshots(
+        trade_date=payload.trade_date,
+        symbols=payload.symbols,
+    )
 
 
 @router.post("/recommendations/{thesis_id}/confirm-buy")

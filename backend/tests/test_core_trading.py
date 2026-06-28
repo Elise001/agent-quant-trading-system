@@ -27,6 +27,7 @@ from app.db.models import (
     MarketRegimeRecord,
     NewsMaterialRecord,
     PositionRecord,
+    QuoteSnapshotRecord,
     RecommendationOutcomeRecord,
     StrategyResearchSampleRecord,
     StrategyVersionRecord,
@@ -40,6 +41,7 @@ from app.api.routes_core_trading import (
     data_coverage,
     data_coverage_summary,
     mature_reviews,
+    refresh_daily_plan_quote_snapshots,
     run_daily_plan,
     get_daily_plan,
     start_recent_daily_backfill_worker,
@@ -51,9 +53,16 @@ from app.api.routes_core_trading import (
     _default_daily_plan_trade_date,
 )
 from app.main import create_app
-from app.schemas.core_trading import ConfirmBuyRequest, DailyPlanRunRequest
+from app.schemas.core_trading import ConfirmBuyRequest, DailyPlanQuoteSnapshotRefreshRequest, DailyPlanRunRequest
 from app.scripts.backup_core_database import build_pg_dump_command, core_table_names, main as backup_core_database_main
 from app.scripts.backfill_research_data import (
+    compact_daily_plan_candidate_allocation_stability,
+    compact_daily_plan_defensive_replacement_experiment,
+    compact_daily_plan_research_slice_diagnostic,
+    compact_daily_plan_research_downshift_experiment,
+    compact_daily_plan_research_downshift_preview,
+    compact_sector_route_filtered_paper_diagnostic,
+    daily_plan_research_preview_audit_artifact,
     compact_sector_routing_diagnostic,
     main as backfill_research_data_main,
     print_status,
@@ -64,6 +73,7 @@ from app.services.agents.model_router import ModelRouter
 from app.services.analysis_context_service import AnalysisContextService
 from app.services.core_market_data_service import CoreMarketDataService, invalidate_market_data_metrics_cache
 from app.services.data_fetcher.baostock_daily import BaoStockDailyFetcher
+from app.services.data_fetcher.tickflow_realtime import TickFlowRealtimeFetcher
 from app.services.daily_plan_service import DailyPlanService
 from app.services.deep_analysis_service import AI_CONFIG_PATH, DeepAnalysisService
 from app.services.history_backfill_worker import HistoryBackfillWorker
@@ -6184,6 +6194,44 @@ def test_review_marks_managed_exit_mature_before_20d_window(db):
     assert "第一止盈" in detail["maturity_explanation"]["message"]
 
 
+def test_review_does_not_rewind_mature_outcome_with_earlier_through_date(db):
+    item = thesis("test-review-no-rewind", "009907")
+    item.signal_date = date(2098, 2, 1)
+    item.reference_price = 10
+    item.take_profit_1 = 11
+    item.stop_loss = 8
+    item.max_holding_days = 10
+    db.add(item)
+    for offset in range(1, 8):
+        db.add(
+            DailyBarRecord(
+                symbol=item.symbol,
+                trade_date=item.signal_date + timedelta(days=offset),
+                open=10,
+                high=10.4 if offset < 6 else 11.2,
+                low=9.8,
+                close=10.1,
+                volume=1_000_000,
+                source="TEST",
+                quality_status="VALID",
+                raw_json={},
+            )
+        )
+    db.commit()
+
+    ReviewService(db).mature(item.signal_date + timedelta(days=6), backfill_missing=False)
+    row = db.scalar(select(RecommendationOutcomeRecord).where(RecommendationOutcomeRecord.thesis_id == item.thesis_id))
+    mature_details = dict(row.details_json)
+
+    ReviewService(db).mature(item.signal_date + timedelta(days=3), backfill_missing=False)
+    row = db.scalar(select(RecommendationOutcomeRecord).where(RecommendationOutcomeRecord.thesis_id == item.thesis_id))
+
+    assert row.maturity_status == "MATURE"
+    assert row.details_json["managed_exit_reason"] == "TAKE_PROFIT_1"
+    assert row.details_json["managed_exit_date"] == mature_details["managed_exit_date"]
+    assert row.details_json["managed_return"] == pytest.approx(mature_details["managed_return"])
+
+
 def test_review_backfills_missing_symbol_range_before_maturing(db, monkeypatch):
     db.execute(delete(RecommendationOutcomeRecord))
     db.execute(delete(TradeThesisRecord))
@@ -6262,6 +6310,65 @@ def test_review_can_defer_missing_backfill_for_daily_plan_main_path(db, monkeypa
     assert result["backfill"]["requested"] == 1
     assert result["updated"] == 1
     assert row.maturity_status == "PENDING"
+
+
+def test_review_deferred_backfill_counts_local_market_days_for_weekend_through(db, monkeypatch):
+    db.execute(delete(RecommendationOutcomeRecord))
+    db.execute(delete(TradeThesisRecord))
+    db.flush()
+    item = thesis("test-review-weekend-market-days", "009921")
+    item.signal_date = date(2026, 6, 17)
+    item.reference_price = 10
+    item.take_profit_1 = 99
+    item.stop_loss = 1
+    item.max_holding_days = 7
+    db.add(item)
+    for index, trade_date in enumerate(
+        [
+            date(2026, 6, 18),
+            date(2026, 6, 19),
+            date(2026, 6, 22),
+            date(2026, 6, 23),
+            date(2026, 6, 24),
+            date(2026, 6, 25),
+            date(2026, 6, 26),
+        ]
+    ):
+        db.add(
+            DailyBarRecord(
+                symbol=item.symbol,
+                trade_date=trade_date,
+                open=10,
+                high=10.2,
+                low=9.8,
+                close=10 + index * 0.1,
+                qfq_open=10,
+                qfq_high=10.2,
+                qfq_low=9.8,
+                qfq_close=10 + index * 0.1,
+                volume=1_000_000,
+                source="TEST",
+                quality_status="VALID",
+            )
+        )
+    db.flush()
+
+    monkeypatch.setattr(
+        CoreMarketDataService,
+        "backfill_symbol_range",
+        lambda *_args, **_kwargs: pytest.fail("weekend through must not request non-trading-day bars"),
+    )
+
+    result = ReviewService(db).mature(date(2026, 6, 28), backfill_missing=False)
+    row = db.scalar(
+        select(RecommendationOutcomeRecord).where(RecommendationOutcomeRecord.thesis_id == item.thesis_id)
+    )
+
+    assert result["backfill"]["status"] == "READY"
+    assert result["backfill"]["requested"] == 0
+    assert result["backfill"]["symbols"] == []
+    assert row.maturity_status == "MATURE"
+    assert row.details_json["managed_exit_reason"] == "TIME_EXIT"
 
 
 def test_mature_reviews_api_uses_safe_non_backfill_default(db, monkeypatch):
@@ -7725,6 +7832,8 @@ def test_daily_plan_research_replay_summarizes_historical_trial_sources(db, monk
     assert result["sleeve_counts"] == {"SECTOR_ROUTE": 2}
     assert result["forward_validation_source_counts"] == {"HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY": 2}
     assert all(item["historical_research_trials"] == 1 for item in result["runs_detail"])
+    assert result["outcome_summary"]["start"] == "2098-03-09"
+    assert result["outcome_summary"]["end"] == "2098-03-10"
 
 
 def test_daily_plan_research_replay_remarks_existing_live_trial_as_historical(db, monkeypatch):
@@ -8183,6 +8292,1195 @@ def test_daily_plan_research_replay_stop_loss_experiment_rejects_thin_remaining_
     assert variants["exclude_entry_slice:sector_group:公用运输"]["gate"] == "SAMPLE_THIN"
     assert variants["exclude_entry_slice:sector_group:公用运输"]["metrics"]["managed_sample_count"] == 3
     assert result["stop_loss_experiments"]["recommended_action"] == "DO_NOT_ADOPT_STOP_LOSS_FILTER_YET_REWORK_EXIT_OR_REPLACE"
+
+
+def test_compact_daily_plan_research_slice_diagnostic_keeps_decision_without_samples():
+    result = {
+        "status": "COMPLETED",
+        "sleeve": "SECTOR_ROUTE",
+        "start": "2098-01-01",
+        "end": "2098-01-31",
+        "summary": {
+            "sample_count": 10,
+            "managed_sample_count": 8,
+            "managed_win_rate": 25.0,
+            "managed_average_return": -2.5,
+            "managed_worst_return": -8.0,
+            "average_mae": -12.0,
+            "average_mfe": 5.0,
+            "exit_reasons": {"STOP_LOSS": 5, "TIME_EXIT": 3},
+        },
+        "dimensions": {
+            "sector_group": {
+                "top_risk": [
+                    {
+                        "key": "先进制造",
+                        "gate": "QUALITY_FAILED",
+                        "sample_count": 5,
+                        "managed_sample_count": 5,
+                        "managed_win_rate": 0.0,
+                        "managed_average_return": -8.0,
+                        "managed_worst_return": -8.0,
+                        "average_mae": -20.0,
+                        "average_mfe": 3.0,
+                        "exit_reasons": {"STOP_LOSS": 5},
+                    }
+                ],
+                "top_positive": [],
+            }
+        },
+        "filter_experiments": {
+            "recommended_action": "DO_NOT_ADOPT_FILTER_YET_EXPAND_OR_REPAIR_SIGNAL",
+            "baseline": {"metrics": {"sample_count": 10, "managed_sample_count": 8}},
+            "top_candidates": [],
+        },
+        "signal_experiments": {
+            "recommended_action": "DO_NOT_ADOPT_SIGNAL_REPAIR_YET_REWORK_EXIT_OR_REPLACE",
+            "baseline": {"metrics": {"sample_count": 10, "managed_sample_count": 8}},
+            "top_candidates": [],
+        },
+        "stop_loss_experiments": {
+            "recommended_action": "DO_NOT_ADOPT_STOP_LOSS_FILTER_YET_REWORK_EXIT_OR_REPLACE",
+            "density_slices": {
+                "top_stop_loss_density": [
+                    {
+                        "dimension": "sector_group",
+                        "key": "先进制造",
+                        "gate": "HIGH_STOP_LOSS_DENSITY",
+                        "stop_loss_count": 5,
+                        "stop_loss_rate": 100.0,
+                        "sample_count": 5,
+                        "managed_sample_count": 5,
+                        "managed_average_return": -8.0,
+                    }
+                ]
+            },
+            "top_candidates": [
+                {
+                    "name": "exclude_entry_slice:sector_group:先进制造",
+                    "gate": "QUALITY_FAILED",
+                    "blockers": ["RETURN_TOO_LOW"],
+                    "removed_sample_count": 5,
+                    "removed_stop_loss_count": 5,
+                    "removed_stop_loss_rate": 100.0,
+                    "metrics": {"sample_count": 5, "managed_sample_count": 3},
+                    "sample_symbols": [{"symbol": "009001"}],
+                }
+            ],
+        },
+        "decision": {"status": "REWORK_REQUIRED"},
+        "samples": [{"symbol": "009001"}],
+    }
+
+    compact = compact_daily_plan_research_slice_diagnostic(result)
+
+    assert compact["summary"]["managed_average_return"] == pytest.approx(-2.5)
+    assert compact["top_risk_slices"]["sector_group"][0]["key"] == "先进制造"
+    assert compact["stop_loss_experiments"]["top_density"][0]["stop_loss_rate"] == pytest.approx(100.0)
+    assert compact["stop_loss_experiments"]["top_candidates"][0]["removed_stop_loss_count"] == 5
+    assert "samples" not in compact
+    assert "sample_symbols" not in compact["stop_loss_experiments"]["top_candidates"][0]
+
+
+def test_historical_research_replay_downshift_experiment_marks_cash_replacement_candidate(db):
+    service = DailyPlanService(db)
+    signal_date = date(2098, 6, 1)
+    specs = [
+        ("risk-1", "010021", "航空", 92.0, -8.0),
+        ("risk-2", "010022", "机床制造", 91.0, -7.0),
+        ("risk-3", "010023", "小金属", 90.0, -15.0),
+        ("risk-4", "010024", "煤炭开采", 89.0, -14.0),
+        ("good-1", "010025", "小金属", 83.0, 6.0),
+        ("good-2", "010026", "软件服务", 82.0, 5.0),
+        ("good-3", "010027", "元器件", 81.0, 7.0),
+        ("good-4", "010028", "软件服务", 80.0, 4.0),
+        ("good-5", "010029", "元器件", 79.0, 3.0),
+    ]
+    for index, (thesis_id, symbol, sector, score, managed_return) in enumerate(specs):
+        item = thesis(thesis_id, symbol, sector=sector, strategy_key="SECTOR_ROUTE_RESEARCH")
+        item.signal_date = signal_date + timedelta(days=index)
+        item.score = score
+        item.features_json = {
+            "recommendation_tier": "RESEARCH_TRIAL",
+            "forward_validation_source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+            "forward_validation_eligible": False,
+            "fallback_research_signal": True,
+            "research_sleeve": "SECTOR_ROUTE",
+        }
+        db.add(item)
+        db.add(
+            RecommendationOutcomeRecord(
+                thesis_id=item.thesis_id,
+                return_20d=managed_return,
+                maturity_status="MATURE",
+                mae_pct=min(managed_return - 2.0, -1.0),
+                mfe_pct=max(managed_return + 2.0, 1.0),
+                details_json={
+                    "managed_return": managed_return,
+                    "managed_exit_reason": "TIME_EXIT" if managed_return > 0 else "STOP_LOSS",
+                    "managed_holding_days": 8,
+                },
+            )
+        )
+    db.flush()
+
+    result = service.historical_research_replay_downshift_experiment(
+        start=signal_date,
+        end=signal_date + timedelta(days=12),
+    )
+
+    variants = {item["name"]: item for item in result["variants"]}
+    risk_variant = variants["cash_replace_risk_slice"]
+    assert risk_variant["gate"] == "DOWNSHIFT_CANDIDATE"
+    assert risk_variant["cash_replacement_count"] == 4
+    assert risk_variant["metrics"]["managed_sample_count"] == 5
+    assert risk_variant["metrics"]["managed_average_return"] == pytest.approx(5.0)
+    assert risk_variant["cash_adjusted_metrics"]["managed_sample_count"] == 9
+    assert risk_variant["cash_adjusted_metrics"]["managed_average_return"] == pytest.approx(25 / 9)
+    assert risk_variant["delta_vs_baseline"]["managed_average_return"] > 0
+    assert result["recommended_action"] == "TEST_TOP_DOWNSHIFT_IN_DAILY_PLAN_RESEARCH_SELECTION"
+
+
+def test_historical_research_replay_downshift_experiment_compares_first_loss_reclaim_wait(db):
+    service = DailyPlanService(db)
+    signal_date = date(2098, 7, 1)
+    specs = [
+        ("drop-no-reclaim-1", "010111", -8.0, [99.0, 98.0, 97.0]),
+        ("drop-no-reclaim-2", "010112", -7.0, [98.0, 97.0, 96.0]),
+        ("drop-no-reclaim-3", "010113", -6.0, [99.0, 99.0, 99.0]),
+        ("drop-no-reclaim-4", "010114", -5.0, [97.0, 98.0, 99.0]),
+        ("drop-reclaim-1", "010115", 6.0, [98.0, 101.0, 102.0]),
+        ("drop-reclaim-2", "010116", 5.0, [99.0, 100.5, 101.0]),
+        ("positive-first-day", "010117", 4.0, [101.0, 102.0, 103.0]),
+        ("steady-positive", "010118", 3.0, [100.0, 101.0, 102.0]),
+    ]
+    for index, (thesis_id, symbol, managed_return, closes) in enumerate(specs):
+        item = thesis(thesis_id, symbol, sector="机床制造", strategy_key="SECTOR_ROUTE_RESEARCH")
+        item.signal_date = signal_date + timedelta(days=index * 5)
+        item.score = 92 - index
+        item.reference_price = 100
+        item.features_json = {
+            "recommendation_tier": "RESEARCH_TRIAL",
+            "forward_validation_source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+            "forward_validation_eligible": False,
+            "fallback_research_signal": True,
+            "research_sleeve": "SECTOR_ROUTE",
+        }
+        db.add(item)
+        db.add(
+            RecommendationOutcomeRecord(
+                thesis_id=item.thesis_id,
+                return_20d=managed_return,
+                maturity_status="MATURE",
+                mae_pct=min(managed_return - 1.0, -1.0),
+                mfe_pct=max(managed_return + 1.0, 1.0),
+                details_json={
+                    "managed_return": managed_return,
+                    "managed_exit_reason": "TIME_EXIT" if managed_return > 0 else "STOP_LOSS",
+                    "managed_holding_days": 8,
+                },
+            )
+        )
+        db.add(
+            DailyBarRecord(
+                symbol=symbol,
+                trade_date=item.signal_date,
+                open=100,
+                high=101,
+                low=99,
+                close=100,
+                volume=1000,
+                amount=100000,
+                source="TEST",
+                quality_status="VALID",
+            )
+        )
+        for day_offset, close in enumerate(closes, start=1):
+            db.add(
+                DailyBarRecord(
+                    symbol=symbol,
+                    trade_date=item.signal_date + timedelta(days=day_offset),
+                    open=close,
+                    high=close,
+                    low=close,
+                    close=close,
+                    volume=1000,
+                    amount=100000,
+                    source="TEST",
+                    quality_status="VALID",
+                )
+            )
+    db.flush()
+
+    result = service.historical_research_replay_downshift_experiment(
+        start=signal_date,
+        end=signal_date + timedelta(days=45),
+    )
+
+    variants = {item["name"]: item for item in result["variants"]}
+    reclaim_variant = variants["first_loss_no_reclaim_3d_to_cash"]
+    assert reclaim_variant["gate"] == "DOWNSHIFT_CANDIDATE"
+    assert reclaim_variant["cash_replacement_count"] == 4
+    assert reclaim_variant["metrics"]["managed_sample_count"] == 4
+    assert reclaim_variant["metrics"]["managed_average_return"] == pytest.approx(4.5)
+    assert reclaim_variant["cash_adjusted_metrics"]["managed_sample_count"] == 8
+    assert reclaim_variant["cash_adjusted_metrics"]["managed_average_return"] == pytest.approx(18 / 8)
+    assert reclaim_variant["delta_vs_baseline"]["managed_average_return"] > 0
+    assert reclaim_variant["delta_vs_baseline"]["managed_worst_return"] > 0
+    assert "first_loss_no_reclaim_3d_to_cash" in result["risk_slice_definition"]["path_gate"]
+
+
+def test_historical_research_replay_downshift_experiment_compares_first_day_severity(db):
+    service = DailyPlanService(db)
+    signal_date = date(2098, 8, 1)
+    specs = [
+        ("severe-1", "010121", -12.0, 95.0),
+        ("severe-2", "010122", -9.0, 96.0),
+        ("severe-3", "010123", -8.0, 95.5),
+        ("severe-4", "010124", -7.0, 94.0),
+        ("mild-1", "010125", 5.0, 99.0),
+        ("mild-2", "010126", 6.0, 100.5),
+        ("mild-3", "010127", 7.0, 101.0),
+        ("mild-4", "010128", 4.0, 98.5),
+    ]
+    for index, (thesis_id, symbol, managed_return, first_close) in enumerate(specs):
+        item = thesis(thesis_id, symbol, sector="机床制造", strategy_key="SECTOR_ROUTE_RESEARCH")
+        item.signal_date = signal_date + timedelta(days=index * 4)
+        item.score = 92 - index
+        item.reference_price = 100
+        item.features_json = {
+            "recommendation_tier": "RESEARCH_TRIAL",
+            "forward_validation_source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+            "forward_validation_eligible": False,
+            "fallback_research_signal": True,
+            "research_sleeve": "SECTOR_ROUTE",
+        }
+        db.add(item)
+        db.add(
+            RecommendationOutcomeRecord(
+                thesis_id=item.thesis_id,
+                return_20d=managed_return,
+                maturity_status="MATURE",
+                mae_pct=min(managed_return - 1.0, -1.0),
+                mfe_pct=max(managed_return + 1.0, 1.0),
+                details_json={
+                    "managed_return": managed_return,
+                    "managed_exit_reason": "TIME_EXIT" if managed_return > 0 else "STOP_LOSS",
+                    "managed_holding_days": 8,
+                },
+            )
+        )
+        for trade_date, close in [
+            (item.signal_date, 100.0),
+            (item.signal_date + timedelta(days=1), first_close),
+        ]:
+            db.add(
+                DailyBarRecord(
+                    symbol=symbol,
+                    trade_date=trade_date,
+                    open=close,
+                    high=close,
+                    low=close,
+                    close=close,
+                    volume=1000,
+                    amount=100000,
+                    source="TEST",
+                    quality_status="VALID",
+                )
+            )
+    db.flush()
+
+    result = service.historical_research_replay_downshift_experiment(
+        start=signal_date,
+        end=signal_date + timedelta(days=40),
+    )
+
+    variants = {item["name"]: item for item in result["variants"]}
+    severity_variant = variants["first_day_loss_le4_to_cash"]
+    assert severity_variant["gate"] == "DOWNSHIFT_CANDIDATE"
+    assert severity_variant["cash_replacement_count"] == 4
+    assert severity_variant["metrics"]["managed_sample_count"] == 4
+    assert severity_variant["metrics"]["managed_average_return"] == pytest.approx(5.5)
+    assert severity_variant["cash_adjusted_metrics"]["managed_sample_count"] == 8
+    assert severity_variant["cash_adjusted_metrics"]["managed_worst_return"] == pytest.approx(0.0)
+    assert severity_variant["delta_vs_baseline"]["managed_worst_return"] > 0
+    assert result["risk_slice_definition"]["severity_gate"] == "first_day_loss_le4_to_cash"
+
+
+def test_historical_research_replay_downshift_experiment_compares_cyclical_resources(db):
+    service = DailyPlanService(db)
+    signal_date = date(2098, 9, 1)
+    specs = [
+        ("cycle-1", "010131", "小金属", 94.0, -15.0),
+        ("cycle-2", "010132", "煤炭开采", 92.0, -12.0),
+        ("cycle-3", "010133", "贵金属", 90.0, -8.0),
+        ("cycle-4", "010134", "小金属", 88.0, -6.0),
+        ("advanced-1", "010135", "机床制造", 91.0, 5.0),
+        ("advanced-2", "010136", "航空", 89.0, 4.0),
+        ("advanced-3", "010137", "机床制造", 87.0, 3.0),
+        ("advanced-4", "010138", "航空", 86.0, 6.0),
+    ]
+    for index, (thesis_id, symbol, sector, score, managed_return) in enumerate(specs):
+        item = thesis(thesis_id, symbol, sector=sector, strategy_key="SECTOR_ROUTE_RESEARCH")
+        item.signal_date = signal_date + timedelta(days=index)
+        item.score = score
+        item.features_json = {
+            "recommendation_tier": "RESEARCH_TRIAL",
+            "forward_validation_source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+            "forward_validation_eligible": False,
+            "fallback_research_signal": True,
+            "research_sleeve": "SECTOR_ROUTE",
+        }
+        db.add(item)
+        db.add(
+            RecommendationOutcomeRecord(
+                thesis_id=item.thesis_id,
+                return_20d=managed_return,
+                maturity_status="MATURE",
+                mae_pct=min(managed_return - 1.0, -1.0),
+                mfe_pct=max(managed_return + 1.0, 1.0),
+                details_json={
+                    "managed_return": managed_return,
+                    "managed_exit_reason": "TIME_EXIT" if managed_return > 0 else "STOP_LOSS",
+                    "managed_holding_days": 8,
+                },
+            )
+        )
+    db.flush()
+
+    result = service.historical_research_replay_downshift_experiment(
+        start=signal_date,
+        end=signal_date + timedelta(days=12),
+    )
+
+    variants = {item["name"]: item for item in result["variants"]}
+    cycle_variant = variants["cash_replace_cyclical_resources"]
+    assert cycle_variant["gate"] == "DOWNSHIFT_CANDIDATE"
+    assert cycle_variant["cash_replacement_count"] == 4
+    assert cycle_variant["metrics"]["managed_sample_count"] == 4
+    assert cycle_variant["metrics"]["managed_average_return"] == pytest.approx(4.5)
+    assert cycle_variant["cash_adjusted_metrics"]["managed_sample_count"] == 8
+    assert cycle_variant["cash_adjusted_metrics"]["managed_worst_return"] == pytest.approx(0.0)
+    assert cycle_variant["delta_vs_baseline"]["managed_worst_return"] > 0
+    assert result["risk_slice_definition"]["separate_sector_gate"] == "cash_replace_cyclical_resources"
+    route_matrix = result["sector_route_decision_matrix"]
+    assert route_matrix["baseline"] == "cash_replace_risk_slice"
+    assert route_matrix["recommended_action"] == "KEEP_FULL_RISK_SLICE_CASH_BUILD_REPLACEMENT_OR_INDEPENDENT_ROUTE"
+    route_rows = {item["name"]: item for item in route_matrix["rows"]}
+    assert route_rows["both_risk_sectors_to_cash"]["decision"] == "CURRENT_CASH_BASELINE"
+    assert route_rows["advanced_manufacturing_stock_cycle_cash"]["decision"] == "REJECT_MAE_BELOW_FULL_CASH"
+    assert route_rows["cyclical_resources_stock_advanced_cash"]["decision"] == "REJECT_LEFT_TAIL_BELOW_FULL_CASH"
+
+
+def test_historical_research_replay_downshift_experiment_rejects_mae_degrading_cash_slot_replacement(db):
+    service = DailyPlanService(db)
+    signal_date = date(2098, 10, 1)
+    for day_offset in range(4):
+        current = signal_date + timedelta(days=day_offset)
+        for slot in range(2):
+            item = thesis(
+                f"risk-{day_offset}-{slot}",
+                f"011{day_offset}{slot}1",
+                sector="机床制造",
+                strategy_key="SECTOR_ROUTE_RESEARCH",
+            )
+            item.signal_date = current
+            item.score = 92.0 - slot
+            item.features_json = {
+                "recommendation_tier": "RESEARCH_TRIAL",
+                "forward_validation_source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+                "forward_validation_eligible": False,
+                "fallback_research_signal": True,
+                "research_sleeve": "SECTOR_ROUTE",
+            }
+            db.add(item)
+            db.add(
+                RecommendationOutcomeRecord(
+                    thesis_id=item.thesis_id,
+                    return_20d=-8.0,
+                    maturity_status="MATURE",
+                    mae_pct=-12.0,
+                    mfe_pct=2.0,
+                    details_json={
+                        "managed_return": -8.0,
+                        "managed_exit_reason": "STOP_LOSS",
+                        "managed_holding_days": 8,
+                    },
+                )
+            )
+        defensive = thesis(
+            f"defensive-{day_offset}",
+            f"012{day_offset}01",
+            sector="公路铁路",
+            strategy_key="DEFENSIVE_REPLACEMENT",
+        )
+        defensive.signal_date = current
+        defensive.score = 98.0
+        defensive.features_json = {
+            "recommendation_tier": "RESEARCH_TRIAL",
+            "forward_validation_source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+            "forward_validation_eligible": False,
+            "research_sleeve": "DEFENSIVE_REPLACEMENT",
+            "dynamic_defensive_source_rule": "public_utility_lowvol",
+            "price_position_60": 0.5,
+        }
+        db.add(defensive)
+        db.add(
+            RecommendationOutcomeRecord(
+                thesis_id=defensive.thesis_id,
+                return_20d=4.0,
+                maturity_status="MATURE",
+                mae_pct=-2.0,
+                mfe_pct=6.0,
+                details_json={
+                    "managed_return": 4.0,
+                    "managed_exit_reason": "TIME_EXIT",
+                    "managed_holding_days": 8,
+                },
+            )
+        )
+        weak = thesis(
+            f"weak-{day_offset}",
+            f"013{day_offset}01",
+            sector="软件服务",
+            strategy_key="WEAK_SUPPORT_RECLAIM",
+        )
+        weak.signal_date = current
+        weak.score = 80.0
+        weak.features_json = {
+            "recommendation_tier": "RESEARCH_TRIAL",
+            "forward_validation_source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+            "forward_validation_eligible": False,
+            "research_sleeve": "WEAK_REPAIR",
+        }
+        db.add(weak)
+        db.add(
+            RecommendationOutcomeRecord(
+                thesis_id=weak.thesis_id,
+                return_20d=-3.0,
+                maturity_status="MATURE",
+                mae_pct=-6.0,
+                mfe_pct=2.0,
+                details_json={
+                    "managed_return": -3.0,
+                    "managed_exit_reason": "STOP_LOSS",
+                    "managed_holding_days": 8,
+                },
+            )
+        )
+    db.flush()
+
+    result = service.historical_research_replay_downshift_experiment(
+        start=signal_date,
+        end=signal_date + timedelta(days=6),
+    )
+
+    matrix = result["cash_slot_replacement_matrix"]
+    assert matrix["baseline"]["slot_count"] == 8
+    assert matrix["recommended_action"] == "KEEP_CASH_RESERVE_NO_REPLACEMENT_SLEEVE_PASSES"
+    variants = {item["name"]: item for item in matrix["variants"]}
+    defensive = variants["same_date_defensive_replacement"]
+    assert defensive["replacement_count"] == 4
+    assert defensive["cash_reserve_slot_count"] == 4
+    assert defensive["decision"] == "REJECT_MAE_BELOW_CASH"
+    assert defensive["delta_vs_cash"]["managed_average_return"] == pytest.approx(2.0)
+    assert defensive["delta_vs_cash"]["average_mae"] == pytest.approx(-1.0)
+    public_utility = variants["same_date_public_utility_dynamic_defensive"]
+    assert public_utility["replacement_count"] == 4
+    assert public_utility["decision"] == "REJECT_MAE_BELOW_CASH"
+    assert public_utility["active_replacement_metrics"]["managed_average_return"] == pytest.approx(4.0)
+    assert public_utility["sample_symbols"][0]["research_sleeve"] == "DEFENSIVE_REPLACEMENT"
+    weak = variants["same_date_weak_repair"]
+    assert weak["decision"] == "REJECT_LEFT_TAIL_BELOW_CASH"
+    any_replacement = variants["same_date_any_non_sector_route"]
+    assert any_replacement["replacement_count"] == 8
+    assert any_replacement["decision"] == "REJECT_LEFT_TAIL_BELOW_CASH"
+
+
+def test_historical_research_replay_public_utility_expansion_matrix_compares_visible_guards(db, monkeypatch):
+    service = DailyPlanService(db)
+    signal_date = date(2098, 11, 1)
+    risk_by_date = {
+        signal_date.isoformat(): [{"signal_date": signal_date.isoformat()}, {"signal_date": signal_date.isoformat()}],
+        (signal_date + timedelta(days=1)).isoformat(): [
+            {"signal_date": (signal_date + timedelta(days=1)).isoformat()},
+            {"signal_date": (signal_date + timedelta(days=1)).isoformat()},
+        ],
+    }
+    baseline_rows = [
+        service._research_combo_cash_row(signal_date=key, slot_index=index + 1)
+        for key, rows in risk_by_date.items()
+        for index, _row in enumerate(rows)
+    ]
+
+    def fake_candidates(self, *, signal_date, rule, limit):
+        specs_by_date = {
+            date(2098, 11, 1): [
+                ("012001", 6.0, -2.0, 0.55, -0.06, 78.0, 72.0, 0.80, 2.8, 22.0),
+                ("012002", -8.0, -9.0, 0.35, -0.12, 75.0, 55.0, 0.85, 4.2, 30.0),
+            ],
+            date(2098, 11, 2): [
+                ("012003", 5.0, -1.5, 0.57, -0.05, 82.0, 74.0, 0.76, 2.6, 24.0),
+                ("012004", -7.0, -8.0, 0.45, -0.14, 79.0, 58.0, 0.82, 4.0, 31.0),
+            ],
+        }
+        rows = []
+        for (
+            symbol,
+            managed_return,
+            mae,
+            position,
+            drawdown,
+            rps_slow,
+            rps_fast,
+            lowvol,
+            atr20,
+            range60,
+        ) in specs_by_date[signal_date]:
+            rows.append(
+                {
+                    "thesis_id": f"DEF:{signal_date}:{symbol}",
+                    "symbol": symbol,
+                    "name": "公用运输",
+                    "signal_date": signal_date.isoformat(),
+                    "strategy_key": "DEFENSIVE_REPLACEMENT",
+                    "research_sleeve": "DEFENSIVE_REPLACEMENT",
+                    "score": 100.0 - len(rows),
+                    "managed_return": managed_return,
+                    "exit_reason": "TIME_EXIT" if managed_return > 0 else "STOP_LOSS",
+                    "holding_days": 8,
+                    "mae_pct": mae,
+                    "mfe_pct": max(1.0, managed_return + 2.0),
+                    "price_position_60": position,
+                    "drawdown_60": drawdown,
+                    "rps_fast": rps_fast,
+                    "rps_slow": rps_slow,
+                    "lowvol_rank": lowvol,
+                    "atr20_pct": atr20,
+                    "range60_pct": range60,
+                }
+            )
+        return rows[:limit]
+
+    monkeypatch.setattr(DailyPlanService, "_defensive_replacement_candidates", fake_candidates)
+
+    def fake_signal_context(self, signal_date):
+        if signal_date == date(2098, 11, 1):
+            return {
+                "market_regime": "NEUTRAL",
+                "market_breadth": 0.45,
+                "route_regime": "WEAK",
+                "route_breadth_60": 0.36,
+            }
+        return {
+            "market_regime": "RISK_OFF",
+            "market_breadth": 0.22,
+            "route_regime": "WEAK",
+            "route_breadth_60": 0.28,
+        }
+
+    monkeypatch.setattr(DailyPlanService, "_public_utility_signal_context", fake_signal_context)
+
+    matrix = service._historical_research_replay_public_utility_expansion_matrix(
+        risk_by_date=risk_by_date,
+        baseline_rows=baseline_rows,
+    )
+
+    assert matrix["status"] == "COMPLETED"
+    assert matrix["candidate_count"] == 4
+    assert matrix["recommended_action"] == "DO_NOT_FILL_CASH_WITH_PUBLIC_UTILITY_YET_EXPAND_OR_REWORK"
+    variants = {item["name"]: item for item in matrix["variants"]}
+    base = variants["public_utility_base_fill"]
+    assert base["replacement_count"] == 4
+    assert base["decision"] == "REJECT_LEFT_TAIL_BELOW_CASH"
+    position = variants["public_utility_position_ge_050"]
+    assert position["replacement_count"] == 2
+    assert position["cash_reserve_slot_count"] == 2
+    assert position["delta_vs_cash"]["managed_average_return"] == pytest.approx(2.75)
+    assert position["decision"] == "REJECT_MAE_BELOW_CASH"
+    route_guard = variants["public_utility_route_breadth_ge_032"]
+    assert route_guard["replacement_count"] == 2
+    assert route_guard["cash_reserve_slot_count"] == 2
+    assert route_guard["delta_vs_cash"]["managed_average_return"] == pytest.approx(-0.5)
+    assert route_guard["decision"] == "REJECT_LEFT_TAIL_BELOW_CASH"
+    fast_guard = variants["public_utility_route_breadth_ge_032_rps_fast_ge_070"]
+    assert fast_guard["replacement_count"] == 1
+    assert fast_guard["delta_vs_cash"]["managed_average_return"] == pytest.approx(1.5)
+    assert fast_guard["delta_vs_cash"]["managed_worst_return"] == pytest.approx(0.0)
+    assert fast_guard["decision"] == "REJECT_MAE_BELOW_CASH"
+    range_guard = variants["public_utility_route_breadth_ge_032_rps_fast_ge_070_range60_le_025"]
+    assert range_guard["replacement_count"] == 1
+    assert range_guard["decision"] == "REJECT_MAE_BELOW_CASH"
+    assert matrix["top_candidates"][0]["name"] == "public_utility_route_breadth_ge_032_position_ge_050"
+
+
+def test_historical_research_replay_defensive_sleeve_expansion_matrix_compares_non_utility_rules(
+    db, monkeypatch
+):
+    service = DailyPlanService(db)
+    signal_date = date(2098, 12, 1)
+    risk_by_date = {
+        signal_date.isoformat(): [{"signal_date": signal_date.isoformat()}, {"signal_date": signal_date.isoformat()}],
+        (signal_date + timedelta(days=1)).isoformat(): [
+            {"signal_date": (signal_date + timedelta(days=1)).isoformat()},
+            {"signal_date": (signal_date + timedelta(days=1)).isoformat()},
+        ],
+    }
+    baseline_rows = [
+        service._research_combo_cash_row(signal_date=key, slot_index=index + 1)
+        for key, rows in risk_by_date.items()
+        for index, _row in enumerate(rows)
+    ]
+
+    monkeypatch.setattr(
+        DailyPlanService,
+        "_defensive_replacement_rules",
+        staticmethod(
+            lambda: [
+                {"name": "public_utility_lowvol", "description": "公用运输应被该矩阵排除。"},
+                {"name": "defensive_finance_lowvol_rs", "description": "金融地产低波 RS 对照。"},
+                {"name": "health_consumer_lowvol", "description": "医药消费农业防守对照。"},
+            ]
+        ),
+    )
+
+    def fake_candidates(self, *, signal_date, rule, limit):
+        specs_by_rule = {
+            "defensive_finance_lowvol_rs": {
+                date(2098, 12, 1): [
+                    ("013001", 3.0, 0.0, "金融地产", 72.0, 0.70, 2.8, 22.0, 0.8, 0.48, 8.0),
+                    ("013002", -6.0, -7.0, "金融地产", 52.0, 0.86, 4.1, 31.0, 3.2, 0.68, 16.0),
+                ],
+                date(2098, 12, 2): [
+                    ("013003", 2.0, 0.0, "金融地产", 74.0, 0.68, 2.6, 21.0, 0.6, 0.46, 7.0),
+                    ("013004", -5.0, -6.0, "金融地产", 55.0, 0.88, 4.3, 32.0, 2.8, 0.66, 15.0),
+                ],
+            },
+            "health_consumer_lowvol": {
+                date(2098, 12, 1): [
+                    ("013101", 6.0, -3.0, "医药健康", 70.0, 0.72, 2.7, 23.0, 0.7, 0.50, 9.0),
+                    ("013102", -8.0, -9.0, "消费服务", 75.0, 0.75, 2.9, 24.0, 2.6, 0.65, 14.0),
+                ],
+                date(2098, 12, 2): [
+                    ("013103", 5.0, -2.0, "农业基础", 72.0, 0.74, 2.8, 22.0, 0.9, 0.52, 9.5),
+                    ("013104", -7.0, -8.0, "医药健康", 76.0, 0.73, 2.9, 23.0, 2.4, 0.64, 13.5),
+                ],
+            },
+        }
+        rows = []
+        for (
+            symbol,
+            managed_return,
+            mae,
+            group,
+            rps_fast,
+            lowvol,
+            atr20,
+            range60,
+            entry_gap,
+            entry_position60,
+            entry_to_low20,
+        ) in specs_by_rule.get(rule["name"], {}).get(signal_date, []):
+            rows.append(
+                {
+                    "thesis_id": f"DEF:{rule['name']}:{signal_date}:{symbol}",
+                    "symbol": symbol,
+                    "name": "防守候选",
+                    "signal_date": signal_date.isoformat(),
+                    "strategy_key": "DEFENSIVE_REPLACEMENT",
+                    "research_sleeve": "DEFENSIVE_REPLACEMENT",
+                    "score": 100.0 - len(rows),
+                    "managed_return": managed_return,
+                    "exit_reason": "TIME_EXIT" if managed_return >= 0 else "STOP_LOSS",
+                    "holding_days": 8,
+                    "mae_pct": mae,
+                    "mfe_pct": max(1.0, managed_return + 2.0),
+                    "sector_group": group,
+                    "price_position_60": 0.50,
+                    "drawdown_60": -0.05,
+                    "rps_fast": rps_fast,
+                    "rps_slow": 78.0,
+                    "lowvol_rank": lowvol,
+                    "atr20_pct": atr20,
+                    "range60_pct": range60,
+                    "entry_gap_pct": entry_gap,
+                    "entry_position_20": min(1.0, entry_position60 + 0.05),
+                    "entry_position_60": entry_position60,
+                    "entry_to_low20_pct": entry_to_low20,
+                    "entry_to_low60_pct": entry_to_low20 + 4.0,
+                    "close_to_low20_pct": max(0.0, entry_to_low20 - 0.8),
+                }
+            )
+        return rows[:limit]
+
+    monkeypatch.setattr(DailyPlanService, "_defensive_replacement_candidates", fake_candidates)
+    monkeypatch.setattr(
+        DailyPlanService,
+        "_public_utility_signal_context",
+        lambda self, signal_date: {
+            "market_regime": "NEUTRAL",
+            "market_breadth": 0.45,
+            "route_regime": "WEAK",
+            "route_breadth_60": 0.36,
+        },
+    )
+
+    matrix = service._historical_research_replay_defensive_sleeve_expansion_matrix(
+        risk_by_date=risk_by_date,
+        baseline_rows=baseline_rows,
+    )
+
+    assert matrix["status"] == "COMPLETED"
+    assert matrix["source"] == "OFFLINE_NON_PUBLIC_UTILITY_DEFENSIVE_EXPANSION"
+    assert matrix["candidate_count"] == 8
+    assert matrix["recommended_action"] == "TEST_DEFENSIVE_SLEEVE_IN_DAILY_PLAN_RESEARCH_SELECTION"
+    variants = {item["name"]: item for item in matrix["variants"]}
+    assert "defensive_sleeve_public_utility_lowvol_base_fill" not in variants
+    finance = variants["defensive_sleeve_defensive_finance_lowvol_rs_base_fill"]
+    assert finance["replacement_count"] == 4
+    assert finance["cash_reserve_slot_count"] == 0
+    assert finance["decision"] == "REJECT_LEFT_TAIL_BELOW_CASH"
+    guarded = variants["defensive_sleeve_defensive_finance_lowvol_rs_route_breadth_ge_032_rps_fast_ge_070"]
+    assert guarded["replacement_count"] == 2
+    assert guarded["cash_reserve_slot_count"] == 2
+    assert guarded["decision"] == "BEATS_CASH_BASELINE"
+    assert guarded["delta_vs_cash"]["managed_average_return"] == pytest.approx(1.25)
+    assert guarded["delta_vs_cash"]["managed_worst_return"] == pytest.approx(0.0)
+    assert guarded["delta_vs_cash"]["average_mae"] == pytest.approx(0.0)
+    range_guarded = variants[
+        "defensive_sleeve_defensive_finance_lowvol_rs_route_breadth_ge_032_rps_fast_ge_070_range60_le_025"
+    ]
+    assert range_guarded["replacement_count"] == 2
+    assert range_guarded["decision"] == "BEATS_CASH_BASELINE"
+    entry_gap_guarded = variants[
+        "defensive_sleeve_defensive_finance_lowvol_rs_route_breadth_ge_032_rps_fast_ge_070_entry_gap_abs_le_015"
+    ]
+    assert entry_gap_guarded["replacement_count"] == 2
+    assert entry_gap_guarded["decision"] == "BEATS_CASH_BASELINE"
+    entry_position_guarded = variants[
+        "defensive_sleeve_defensive_finance_lowvol_rs_route_breadth_ge_032_rps_fast_ge_070_entry_position60_le_055"
+    ]
+    assert entry_position_guarded["replacement_count"] == 2
+    assert entry_position_guarded["decision"] == "BEATS_CASH_BASELINE"
+    low20_guarded = variants[
+        "defensive_sleeve_defensive_finance_lowvol_rs_route_breadth_ge_032_rps_fast_ge_070_entry_to_low20_le_010"
+    ]
+    assert low20_guarded["replacement_count"] == 2
+    assert low20_guarded["decision"] == "BEATS_CASH_BASELINE"
+    health = variants["defensive_sleeve_health_consumer_lowvol_base_fill"]
+    assert health["replacement_count"] == 4
+    assert health["decision"] == "REJECT_LEFT_TAIL_BELOW_CASH"
+    assert matrix["top_candidates"][0]["name"].startswith("defensive_sleeve_defensive_finance_lowvol_rs_")
+
+
+def test_compact_daily_plan_research_downshift_experiment_omits_rows():
+    result = {
+        "status": "COMPLETED",
+        "start": "2098-01-01",
+        "end": "2098-01-31",
+        "source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+        "risk_slice_definition": {"research_sleeve": "SECTOR_ROUTE"},
+        "baseline": {
+            "name": "baseline_sector_route",
+            "gate": "BASELINE",
+            "metrics": {"sample_count": 4, "managed_sample_count": 4, "managed_average_return": -5.0},
+            "rows": [{"symbol": "010001"}],
+        },
+        "variants": [
+            {
+                "name": f"cash_replace_risk_slice_{index}",
+                "gate": "DOWNSHIFT_CANDIDATE",
+                "cash_replacement_count": 2,
+                "metrics": {"sample_count": 2, "managed_sample_count": 2, "managed_average_return": 4.0},
+                "cash_adjusted_metrics": {"sample_count": 4, "managed_sample_count": 4, "managed_average_return": 2.0},
+                "cash_replacement_metrics": {"sample_count": 2, "managed_sample_count": 2},
+                "delta_vs_baseline": {"managed_average_return": 9.0},
+                "description": "verbose description should not appear",
+                "rows": [{"symbol": "010002"}],
+                "removed_rows": [{"symbol": "010001"}],
+            }
+            for index in range(4)
+        ],
+        "top_candidates": [],
+        "sector_route_decision_matrix": {
+            "baseline": "cash_replace_risk_slice",
+            "recommended_action": "KEEP_FULL_RISK_SLICE_CASH_BUILD_REPLACEMENT_OR_INDEPENDENT_ROUTE",
+            "rows": [
+                {
+                    "name": "advanced_manufacturing_stock_cycle_cash",
+                    "variant": "cash_replace_cyclical_resources",
+                    "stock_route": "先进制造",
+                    "cash_route": "周期资源",
+                    "decision": "REJECT_LEFT_TAIL_BELOW_FULL_CASH",
+                    "cash_replacement_count": 2,
+                    "cash_adjusted_metrics": {
+                        "sample_count": 4,
+                        "managed_sample_count": 4,
+                        "managed_average_return": -1.0,
+                    },
+                    "delta_vs_full_cash": {"managed_average_return": -1.0},
+                    "rows": [{"symbol": "SHOULD_NOT_APPEAR"}],
+                }
+            ],
+            "note": "matrix note",
+        },
+        "cash_slot_replacement_matrix": {
+            "baseline": {
+                "name": "full_risk_slice_cash_slots",
+                "decision": "CURRENT_CASH_BASELINE",
+                "slot_count": 2,
+                "metrics": {"sample_count": 2, "managed_sample_count": 2, "managed_average_return": 0.0},
+            },
+            "recommended_action": "KEEP_CASH_RESERVE_NO_REPLACEMENT_SLEEVE_PASSES",
+            "variants": [
+                {
+                    "name": "same_date_defensive_replacement",
+                    "decision": "REJECT_MAE_BELOW_CASH",
+                    "slot_count": 2,
+                    "replacement_count": 1,
+                    "cash_reserve_slot_count": 1,
+                    "signal_date_count": 1,
+                    "metrics": {"sample_count": 2, "managed_sample_count": 2, "managed_average_return": 2.0},
+                    "active_replacement_metrics": {
+                        "sample_count": 1,
+                        "managed_sample_count": 1,
+                        "managed_average_return": 4.0,
+                    },
+                    "delta_vs_cash": {"managed_average_return": 2.0, "average_mae": -1.0},
+                    "description": "verbose description should not appear",
+                    "capacity_by_date": {"2098-01-01": {"replacement_count": 1}},
+                    "sample_symbols": [{"symbol": "SHOULD_NOT_APPEAR"}],
+                },
+                {
+                    "name": "same_date_public_utility_dynamic_defensive",
+                    "decision": "REJECT_MAE_BELOW_CASH",
+                    "slot_count": 2,
+                    "replacement_count": 1,
+                    "cash_reserve_slot_count": 1,
+                    "signal_date_count": 1,
+                    "metrics": {"sample_count": 2, "managed_sample_count": 2, "managed_average_return": 2.0},
+                    "active_replacement_metrics": {
+                        "sample_count": 1,
+                        "managed_sample_count": 1,
+                        "managed_average_return": 4.0,
+                    },
+                    "delta_vs_cash": {"managed_average_return": 2.0, "average_mae": -1.0},
+                    "description": "verbose description should not appear",
+                    "sample_symbols": [{"symbol": "SHOULD_NOT_APPEAR"}],
+                }
+            ],
+            "public_utility_expansion_matrix": {
+                "status": "COMPLETED",
+                "source": "OFFLINE_PUBLIC_UTILITY_LOWVOL_EXPANSION",
+                "risk_signal_date_count": 1,
+                "candidate_count": 2,
+                "baseline": {
+                    "name": "full_risk_slice_cash_slots",
+                    "slot_count": 2,
+                    "metrics": {"sample_count": 2, "managed_sample_count": 2, "managed_average_return": 0.0},
+                },
+                "recommended_action": "DO_NOT_FILL_CASH_WITH_PUBLIC_UTILITY_YET_EXPAND_OR_REWORK",
+                "top_candidates": [
+                    {
+                        "name": "public_utility_position_ge_050",
+                        "decision": "REJECT_MAE_BELOW_CASH",
+                        "slot_count": 2,
+                        "replacement_count": 1,
+                        "cash_reserve_slot_count": 1,
+                        "metrics": {"sample_count": 2, "managed_sample_count": 2, "managed_average_return": 2.0},
+                        "active_replacement_metrics": {
+                            "sample_count": 1,
+                            "managed_sample_count": 1,
+                            "managed_average_return": 4.0,
+                        },
+                        "delta_vs_cash": {"managed_average_return": 2.0, "average_mae": -1.0},
+                        "sample_symbols": [{"symbol": "SHOULD_NOT_APPEAR"}],
+                        "capacity_by_date": {"2098-01-01": {"replacement_count": 1}},
+                    }
+                ],
+                "variants": [
+                    {
+                        "name": f"public_utility_position_ge_050_{index}",
+                        "decision": "REJECT_MAE_BELOW_CASH",
+                        "slot_count": 2,
+                        "replacement_count": 1,
+                        "cash_reserve_slot_count": 1,
+                        "metrics": {"sample_count": 2, "managed_sample_count": 2, "managed_average_return": 2.0},
+                        "active_replacement_metrics": {
+                            "sample_count": 1,
+                            "managed_sample_count": 1,
+                            "managed_average_return": 4.0,
+                        },
+                        "delta_vs_cash": {"managed_average_return": 2.0, "average_mae": -1.0},
+                        "description": "verbose description should not appear",
+                        "sample_symbols": [{"symbol": "SHOULD_NOT_APPEAR"}],
+                    }
+                    for index in range(6)
+                ],
+                "note": "public utility note",
+            },
+            "defensive_sleeve_expansion_matrix": {
+                "status": "COMPLETED",
+                "source": "OFFLINE_NON_PUBLIC_UTILITY_DEFENSIVE_EXPANSION",
+                "risk_signal_date_count": 1,
+                "candidate_count": 2,
+                "baseline": {
+                    "name": "full_risk_slice_cash_slots",
+                    "slot_count": 2,
+                    "metrics": {"sample_count": 2, "managed_sample_count": 2, "managed_average_return": 0.0},
+                },
+                "recommended_action": "DO_NOT_FILL_CASH_WITH_DEFENSIVE_SLEEVE_YET_REWORK",
+                "top_candidates": [
+                    {
+                        "name": "defensive_sleeve_health_consumer_lowvol_base_fill",
+                        "decision": "REJECT_LEFT_TAIL_BELOW_CASH",
+                        "slot_count": 2,
+                        "replacement_count": 1,
+                        "cash_reserve_slot_count": 1,
+                        "metrics": {"sample_count": 2, "managed_sample_count": 2, "managed_average_return": -2.0},
+                        "active_replacement_metrics": {
+                            "sample_count": 1,
+                            "managed_sample_count": 1,
+                            "managed_average_return": -4.0,
+                        },
+                        "delta_vs_cash": {"managed_average_return": -2.0, "average_mae": -3.0},
+                        "description": "verbose description should not appear",
+                        "sample_symbols": [{"symbol": "SHOULD_NOT_APPEAR"}],
+                        "capacity_by_date": {"2098-01-01": {"replacement_count": 1}},
+                    }
+                ],
+                "variants": [
+                    {
+                        "name": f"defensive_sleeve_health_consumer_lowvol_base_fill_{index}",
+                        "decision": "REJECT_LEFT_TAIL_BELOW_CASH",
+                        "slot_count": 2,
+                        "replacement_count": 1,
+                        "cash_reserve_slot_count": 1,
+                        "metrics": {"sample_count": 2, "managed_sample_count": 2, "managed_average_return": -2.0},
+                        "active_replacement_metrics": {
+                            "sample_count": 1,
+                            "managed_sample_count": 1,
+                            "managed_average_return": -4.0,
+                        },
+                        "delta_vs_cash": {"managed_average_return": -2.0, "average_mae": -3.0},
+                        "sample_symbols": [{"symbol": "SHOULD_NOT_APPEAR"}],
+                        "capacity_by_date": {"2098-01-01": {"replacement_count": 1}},
+                    }
+                    for index in range(7)
+                ],
+                "note": "defensive sleeve note",
+            },
+            "note": "replacement note",
+        },
+        "recommended_action": "TEST_TOP_DOWNSHIFT_IN_DAILY_PLAN_RESEARCH_SELECTION",
+    }
+
+    compact = compact_daily_plan_research_downshift_experiment(result)
+
+    assert compact["baseline"]["metrics"]["managed_average_return"] == pytest.approx(-5.0)
+    assert compact["variant_count"] == 4
+    assert len(compact["variants"]) == 3
+    assert compact["variants"][0]["cash_replacement_count"] == 2
+    assert compact["variants"][0]["cash_adjusted_metrics"]["managed_average_return"] == pytest.approx(2.0)
+    assert compact["variants"][0]["delta_vs_baseline"]["managed_average_return"] == pytest.approx(9.0)
+    matrix = compact["sector_route_decision_matrix"]
+    assert matrix["recommended_action"] == "KEEP_FULL_RISK_SLICE_CASH_BUILD_REPLACEMENT_OR_INDEPENDENT_ROUTE"
+    assert matrix["rows"][0]["decision"] == "REJECT_LEFT_TAIL_BELOW_FULL_CASH"
+    assert matrix["rows"][0]["cash_adjusted_metrics"]["managed_average_return"] == pytest.approx(-1.0)
+    assert "rows" not in matrix["rows"][0]
+    replacement = compact["cash_slot_replacement_matrix"]
+    assert replacement["baseline"]["slot_count"] == 2
+    assert replacement["variant_count"] == 2
+    assert replacement["variants"][0]["decision"] == "REJECT_MAE_BELOW_CASH"
+    assert replacement["variants"][0]["active_replacement_metrics"]["managed_average_return"] == pytest.approx(4.0)
+    assert replacement["variants"][1]["name"] == "same_date_public_utility_dynamic_defensive"
+    utility = replacement["public_utility_expansion_matrix"]
+    assert utility["candidate_count"] == 2
+    assert utility["variant_count"] == 6
+    assert len(utility["variants"]) == 3
+    assert utility["top_candidates"][0]["name"] == "public_utility_position_ge_050"
+    assert "sample_symbols" not in utility["top_candidates"][0]
+    assert "capacity_by_date" not in utility["top_candidates"][0]
+    defensive_sleeve = replacement["defensive_sleeve_expansion_matrix"]
+    assert defensive_sleeve["candidate_count"] == 2
+    assert defensive_sleeve["variant_count"] == 7
+    assert len(defensive_sleeve["variants"]) == 3
+    assert defensive_sleeve["top_candidates"][0]["name"] == "defensive_sleeve_health_consumer_lowvol_base_fill"
+    assert "sample_symbols" not in defensive_sleeve["top_candidates"][0]
+    assert "capacity_by_date" not in defensive_sleeve["top_candidates"][0]
+    assert "sample_symbols" not in replacement["variants"][0]
+    assert "sample_symbols" not in replacement["variants"][1]
+    assert "capacity_by_date" not in replacement["variants"][0]
+    assert "description" not in replacement["variants"][0]
+    assert "description" not in utility["variants"][0]
+    assert "description" not in defensive_sleeve["variants"][0]
+    assert "rows" not in compact["baseline"]
+    assert "removed_rows" not in compact["variants"][0]
+    assert "description" not in compact["variants"][0]
+
+
+def test_compact_daily_plan_candidate_allocation_stability_omits_heavy_variants():
+    result = {
+        "status": "COMPLETED",
+        "start": "2098-01-01",
+        "end": "2098-03-31",
+        "window_count": 3,
+        "decision": {
+            "status": "CANDIDATE_ALLOCATION_STABILITY_READY",
+            "top_stable_variant": "stable_0",
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+        },
+        "stability": {
+            "ready_variant_count": 4,
+            "top_stable_variant": "stable_0",
+            "top_executable_variant": "stable_1",
+            "top_diagnostic_variant": "stable_2",
+            "top_ranked_variant": "stable_0",
+            "variant_summaries": [
+                {
+                    "name": f"stable_{index}",
+                    "window_count": 3,
+                    "passed_window_count": 3,
+                    "failed_window_count": 0,
+                    "average_managed_return": 4.0 + index,
+                    "average_managed_win_rate": 60.0,
+                    "worst_window_return": -8.0,
+                    "executable_candidate": True,
+                    "diagnostic_only": False,
+                    "status": "STABILITY_CANDIDATE",
+                    "window_rows": [{"symbol": "SHOULD_NOT_APPEAR"}],
+                }
+                for index in range(7)
+            ],
+        },
+        "sector_capacity_exit_variant_summaries": [
+            {
+                "sector_capacity_exit_variant": "exit_a",
+                "combo_variant": "stable_1",
+                "status": "STABILITY_CANDIDATE",
+                "passed_window_count": 3,
+                "average_managed_win_rate": 60.0,
+                "average_managed_return": 4.0,
+                "worst_window_return": -8.0,
+                "minimum_managed_sample_count": 12,
+                "sector_rows_by_window": {"2098-01": [{"symbol": "kept as compact diagnostic"}]},
+            }
+        ],
+        "windows": [
+            {
+                "start": "2098-01-01",
+                "end": "2098-01-31",
+                "top_variant": "stable_0",
+                "decision_status": "CANDIDATE_ALLOCATION_READY_FOR_DAILY_PLAN_TRIAL",
+                "variants": [
+                    {
+                        "name": f"window_variant_{index}",
+                        "gate": "ALLOCATION_CANDIDATE",
+                        "blockers": [],
+                        "managed_sample_count": 12,
+                        "managed_win_rate": 66.0,
+                        "managed_average_return": 5.0,
+                        "managed_worst_return": -8.0,
+                        "cash_reserve_ratio": 0.4,
+                        "rows": [{"symbol": "SHOULD_NOT_APPEAR"}],
+                        "selected_rows": [{"symbol": "SHOULD_NOT_APPEAR"}],
+                    }
+                    for index in range(6)
+                ],
+            }
+        ],
+    }
+
+    compact = compact_daily_plan_candidate_allocation_stability(result)
+
+    assert compact["stability"]["variant_count"] == 7
+    assert len(compact["stability"]["variant_summaries"]) == 5
+    assert "window_rows" not in compact["stability"]["variant_summaries"][0]
+    assert compact["windows"][0]["variant_count"] == 6
+    assert len(compact["windows"][0]["variants"]) == 3
+    assert compact["windows"][0]["variants"][0]["name"] == "window_variant_0"
+    assert "rows" not in compact["windows"][0]["variants"][0]
+    assert "selected_rows" not in compact["windows"][0]["variants"][0]
+
+
+def test_compact_daily_plan_defensive_replacement_experiment_omits_heavy_rows():
+    result = {
+        "status": "COMPLETED",
+        "start": "2098-01-01",
+        "end": "2098-01-31",
+        "signal_date_count": 2,
+        "per_date_limit": 2,
+        "source": "OFFLINE_DEFENSIVE_REPLACEMENT_EXPERIMENT",
+        "recommended_action": "DEFENSIVE_SLEEVE_PROMISING_BUT_COMBO_ALLOCATION_STILL_WEAK",
+        "variants": [
+            {
+                "name": "public_utility_lowvol",
+                "gate": "QUALITY_FAILED",
+                "blockers": ["RETURN_TOO_LOW"],
+                "metrics": {"sample_count": 4, "managed_sample_count": 4, "managed_average_return": 1.0},
+                "daily_counts": {"2098-01-01": 2},
+                "sample_symbols": [{"symbol": "SHOULD_NOT_APPEAR"}],
+            }
+        ],
+        "top_candidates": [
+            {
+                "name": "defensive_core_lowvol_rs",
+                "gate": "DEFENSIVE_REPLACEMENT_CANDIDATE",
+                "metrics": {"sample_count": 4, "managed_sample_count": 4, "managed_average_return": 3.0},
+                "sample_symbols": [{"symbol": "SHOULD_NOT_APPEAR"}],
+            }
+        ],
+        "top_combo_candidates": [
+            {
+                "name": "combo_public_utility_lowvol_2_0_2",
+                "gate": "QUALITY_FAILED",
+                "replacement_slot_count": 2,
+                "metrics": {"sample_count": 6, "managed_sample_count": 6, "managed_average_return": -2.0},
+                "active_trade_metrics": {"sample_count": 6, "managed_sample_count": 6},
+                "capacity_by_date": {"2098-01-01": {"selected": 2}},
+                "sample_symbols": [{"symbol": "SHOULD_NOT_APPEAR"}],
+            }
+        ],
+        "utility_exit_grid": {
+            "status": "COMPLETED",
+            "source_variant": "public_utility_lowvol",
+            "recommended_action": "DO_NOT_ADOPT_DEFENSIVE_REPLACEMENT_YET_TRY_NEW_WEAK_MARKET_ALPHA",
+            "top_candidates": [
+                {
+                    "name": "utility_15d_stop8_take12",
+                    "gate": "QUALITY_FAILED",
+                    "metrics": {"sample_count": 4, "managed_sample_count": 4, "managed_average_return": 1.5},
+                    "sample_symbols": [{"symbol": "SHOULD_NOT_APPEAR"}],
+                }
+            ],
+            "top_combo_candidates": [
+                {
+                    "name": "combo_utility_15d_stop8_take12_2_0_2",
+                    "gate": "QUALITY_FAILED",
+                    "replacement_slot_count": 2,
+                    "metrics": {"sample_count": 6, "managed_sample_count": 6, "managed_average_return": -1.0},
+                    "active_trade_metrics": {"sample_count": 6, "managed_sample_count": 6},
+                    "capacity_by_date": {"2098-01-01": {"selected": 2}},
+                    "sample_symbols": [{"symbol": "SHOULD_NOT_APPEAR"}],
+                }
+            ],
+        },
+        "note": "compact test",
+    }
+
+    compact = compact_daily_plan_defensive_replacement_experiment(result)
+
+    assert compact["variants"][0]["name"] == "public_utility_lowvol"
+    assert compact["top_candidates"][0]["metrics"]["managed_average_return"] == pytest.approx(3.0)
+    assert compact["top_combo_candidates"][0]["replacement_slot_count"] == 2
+    assert compact["utility_exit_grid"]["top_candidates"][0]["name"] == "utility_15d_stop8_take12"
+    assert compact["utility_exit_grid"]["top_combo_candidates"][0]["metrics"]["managed_average_return"] == pytest.approx(-1.0)
+    serialized = json.dumps(compact, ensure_ascii=False)
+    assert "SHOULD_NOT_APPEAR" not in serialized
+    assert "sample_symbols" not in serialized
+    assert "capacity_by_date" not in serialized
+    assert "daily_counts" not in serialized
 
 
 def test_daily_plan_research_combo_allocation_experiment_marks_replacement_slots(db):
@@ -9084,6 +10382,12 @@ def test_daily_plan_get_exposes_today_research_combo_summary(db, monkeypatch):
             "worst_mae_pct": -16.84,
             "capacity_exceeded_days": 0,
         },
+        "intraday_actionability": {
+            "status": "TRIGGERABLE",
+            "latest_price": 10.02,
+            "entry_low": sector.entry_low,
+            "entry_high": sector.entry_high,
+        },
     }
     repair = thesis("research-combo-weak-repair", "009945", sector="证券")
     repair.signal_date = signal_date
@@ -9158,6 +10462,14 @@ def test_daily_plan_get_exposes_today_research_combo_summary(db, monkeypatch):
     assert summary["mature"] == 0
     assert summary["actionable"] == 2
     assert summary["missed"] == 0
+    assert plan["execution_audit"]["triggerable_unconfirmed_count"] == 1
+    assert plan["execution_audit"]["research_triggerable_unconfirmed_count"] == 1
+    assert plan["execution_audit"]["manual_confirmation_required"] is True
+    assert plan["execution_audit"]["forward_validation_eligible"] is False
+    assert plan["execution_audit"]["triggerable_unconfirmed_symbols"][0]["symbol"] == "009944"
+    assert summary["execution_audit"]["triggerable_unconfirmed_count"] == 1
+    assert summary["execution_audit"]["no_snapshot_count"] == 0
+    assert summary["execution_audit"]["status_counts"] == {"TRIGGERABLE": 1, "WAITING": 1}
     assert summary["target_slots"] == 4
     assert summary["stock_slots"] == 2
     assert summary["cash_reserve_slots"] == 2
@@ -9213,10 +10525,18 @@ def test_daily_plan_get_exposes_today_research_combo_summary(db, monkeypatch):
     assert sleeves["WEAK_REPAIR"]["total"] == 1
     assert sleeves["WEAK_REPAIR"]["forward_validation_eligible"] is False
     assert sleeves["CASH_RESERVE"]["total"] == 2
+    assert sleeves["CASH_RESERVE"]["slot_type"] == "CASH_RESERVE"
+    assert sleeves["CASH_RESERVE"]["safe_to_trade"] is False
+    assert sleeves["CASH_RESERVE"]["candidate_symbols"][0]["safe_to_trade"] is False
+    assert sleeves["CASH_RESERVE"]["candidate_symbols"][0]["forward_validation_source"] == "CASH_RESERVE_OBSERVE_SLOT"
     assert sleeves["CASH_RESERVE"]["managed_average_return"] == 0.0
     assert sleeves["CASH_RESERVE"]["iteration_decision"]["quality_status"] == "CASH_RESERVE_SLOT"
     assert len(summary["slot_plan"]) == 4
     assert [item["research_sleeve"] for item in summary["slot_plan"]].count("CASH_RESERVE") == 2
+    cash_slots = [item for item in summary["slot_plan"] if item["research_sleeve"] == "CASH_RESERVE"]
+    assert {item["slot_type"] for item in cash_slots} == {"CASH_RESERVE"}
+    assert {item["safe_to_trade"] for item in cash_slots} == {False}
+    assert {item["forward_validation_source"] for item in cash_slots} == {"CASH_RESERVE_OBSERVE_SLOT"}
     assert len(summary["maturity_queue"]) == 2
     assert len(summary["pending_monitoring"]) == 2
     assert summary["monitoring_summary"]["observed"] == 2
@@ -9419,6 +10739,8 @@ def test_daily_plan_research_combo_summary_exposes_all_cash_slots_when_empty(db)
     assert summary["missed"] == 0
     assert len(summary["slot_plan"]) == 4
     assert {item["research_sleeve"] for item in summary["slot_plan"]} == {"CASH_RESERVE"}
+    assert {item["slot_type"] for item in summary["slot_plan"]} == {"CASH_RESERVE"}
+    assert {item["safe_to_trade"] for item in summary["slot_plan"]} == {False}
     assert summary["review_schedule"]["status"] == "NO_PENDING_TRIALS"
     assert summary["portfolio_status"]["status"] == "CASH_RESERVE_ONLY"
     assert summary["portfolio_status"]["readiness"] == "NO_ACTIVE_STOCK_TRIAL"
@@ -9467,6 +10789,8 @@ def test_daily_plan_research_combo_summary_marks_market_gate_cash_reserve(db):
     assert summary["stock_slots"] == 0
     assert summary["cash_reserve_slots"] == 4
     assert {item["research_sleeve"] for item in summary["slot_plan"]} == {"CASH_RESERVE"}
+    assert {item["slot_type"] for item in summary["slot_plan"]} == {"CASH_RESERVE"}
+    assert {item["safe_to_trade"] for item in summary["slot_plan"]} == {False}
     assert summary["portfolio_status"]["status"] == "MARKET_RISK_CASH_RESERVE"
     assert summary["forward_progress"]["status"] == "MARKET_RISK_CASH_RESERVE"
     assert summary["forward_progress"]["next_action"] == "WAIT_FOR_MARKET_RISK_TO_EASE"
@@ -10372,7 +11696,656 @@ def test_sector_route_research_fallback_uses_stop8_time_exit_20d_policy(db):
     assert gate["managed_average_return"] == pytest.approx(7.84)
     assert gate["managed_worst_return"] == pytest.approx(-8.19)
     assert gate["research_exit_policy"]["sector_capacity_exit_variant"] == "cat_stop_8_time_exit_20d"
+    assert rows[0]["ranking_score"] == pytest.approx(87.16)
+    assert rows[0]["sector_route_research_downshift_score"] == pytest.approx(87.16)
+    assert rows[0]["score_bucket"] == "score_ge85"
+    assert rows[0]["gate"]["sector_route_research_downshift_candidate"] is True
     assert rows[0]["research_sleeve"] == "SECTOR_ROUTE"
+
+
+def test_sector_route_research_downshift_gate_removes_high_score_fallback_risk_slice(db):
+    service = DailyPlanService(db)
+    context = replace(service.engine.neutral_context("test"), route_regime="WEAK")
+
+    def make_row(
+        symbol: str,
+        *,
+        score: float,
+        sector_group: str,
+        fallback: bool = True,
+        sleeve: str = "SECTOR_ROUTE",
+    ) -> dict:
+        strategy_key = "SECTOR_ROUTE_RESEARCH" if sleeve == "SECTOR_ROUTE" else "DEFENSIVE_REPLACEMENT"
+        signal = service.engine._signal(
+            strategy_key,
+            score,
+            {
+                "trade_date": "2098-03-04",
+                "close": 10,
+                "research_sleeve": sleeve,
+                "fallback_research_signal": fallback,
+                "sector_route_research_fallback": fallback,
+                "sector_group": sector_group,
+            },
+            context,
+            [symbol],
+            [],
+            stop=8.5,
+            days=10,
+            status="WAITING",
+        )
+        return {
+            "score": score,
+            "ranking_score": score,
+            "symbol": SimpleNamespace(symbol=symbol, name=symbol, industry_board=sector_group),
+            "signal": signal,
+            "gate": {},
+            "research_sleeve": sleeve,
+            "sector_group": sector_group,
+            "fallback_research_signal": fallback,
+        }
+
+    rows = DailyPlanService._apply_sector_route_research_downshift_gate(
+        [
+            make_row("009950", score=96.0, sector_group="先进制造"),
+            make_row("009951", score=95.0, sector_group="周期资源"),
+            make_row("009952", score=84.9, sector_group="先进制造"),
+            make_row("009953", score=96.0, sector_group="先进制造", fallback=False),
+            make_row("009954", score=96.0, sector_group="公用运输"),
+            make_row("009955", score=96.0, sector_group="先进制造", sleeve="DEFENSIVE_REPLACEMENT"),
+        ]
+    )
+
+    assert [row["symbol"].symbol for row in rows] == ["009952", "009953", "009954", "009955"]
+
+
+def test_daily_plan_research_fallback_downshifts_sector_route_risk_slice_to_cash_slot(db):
+    service = DailyPlanService(db)
+    context = replace(service.engine.neutral_context("test"), route_regime="WEAK")
+
+    def make_row(symbol: str, sleeve: str, score: float, sector_group: str, fallback: bool = False) -> dict:
+        strategy_key = "SECTOR_ROUTE_RESEARCH" if sleeve == "SECTOR_ROUTE" else "DEFENSIVE_REPLACEMENT"
+        signal = service.engine._signal(
+            strategy_key,
+            score,
+            {
+                "trade_date": "2098-03-04",
+                "close": 10,
+                "research_sleeve": sleeve,
+                "fallback_research_signal": fallback,
+                "sector_route_research_fallback": fallback,
+                "sector_group": sector_group,
+            },
+            context,
+            [symbol],
+            [],
+            stop=8.5,
+            days=10,
+            status="WAITING",
+        )
+        return {
+            "score": score,
+            "ranking_score": score,
+            "symbol": SimpleNamespace(symbol=symbol, name=symbol, industry_board=sector_group),
+            "signal": signal,
+            "gate": {},
+            "research_sleeve": sleeve,
+            "sector_group": sector_group,
+            "fallback_research_signal": fallback,
+        }
+
+    selected = DailyPlanService._diversified_research_fallback_rows(
+        [
+            make_row("009956", "DEFENSIVE_REPLACEMENT", 90.0, "公用运输"),
+            make_row("009957", "DEFENSIVE_REPLACEMENT", 89.0, "公用运输"),
+            make_row("009958", "SECTOR_ROUTE", 96.0, "先进制造", fallback=True),
+            make_row("009959", "SECTOR_ROUTE", 95.0, "周期资源", fallback=True),
+        ],
+        limit=4,
+        actionability={
+            ("009956", "DEFENSIVE_REPLACEMENT"): {"status": "WAITING", "score_penalty": 0.0},
+            ("009957", "DEFENSIVE_REPLACEMENT"): {"status": "WAITING", "score_penalty": 0.0},
+            ("009958", "SECTOR_ROUTE_RESEARCH"): {"status": "WAITING", "score_penalty": 0.0},
+            ("009959", "SECTOR_ROUTE_RESEARCH"): {"status": "WAITING", "score_penalty": 0.0},
+        },
+    )
+
+    assert [row["symbol"].symbol for row in selected] == ["009956", "009957"]
+    assert all(row["research_sleeve"] != "SECTOR_ROUTE" for row in selected)
+    assert DailyPlanService.RESEARCH_TRIAL_RECOMMENDATION_LIMIT - len(selected) == 2
+
+
+def test_execution_actionability_summary_flags_triggerable_unconfirmed(db):
+    signal = SimpleNamespace(strategy_key="DEFENSIVE_REPLACEMENT")
+    row = {
+        "symbol": SimpleNamespace(symbol="009955", name="触发待确认"),
+        "signal": signal,
+        "research_sleeve": "DEFENSIVE_REPLACEMENT",
+    }
+
+    summary = DailyPlanService._research_selection_execution_actionability_summary(
+        rows=[row],
+        selected_rows=[row],
+        actionability={
+            ("009955", "DEFENSIVE_REPLACEMENT"): {
+                "status": "TRIGGERABLE",
+                "latest_price": 10.0,
+                "entry_low": 9.8,
+                "entry_high": 10.2,
+            }
+        },
+        trade_date=date(2098, 3, 5),
+    )
+
+    assert summary["selected_status_counts"] == {"TRIGGERABLE": 1}
+    assert summary["selected_triggerable_unconfirmed_count"] == 1
+    assert summary["selected_triggerable_unconfirmed_symbols"][0]["symbol"] == "009955"
+    assert summary["manual_confirmation_required"] is True
+    assert "真实持仓必须由用户填写实际成交" in summary["manual_confirmation_note"]
+
+
+def test_daily_plan_research_selection_downshift_preview_reports_cash_slots(db, monkeypatch):
+    service = DailyPlanService(db)
+    context = replace(service.engine.neutral_context("test"), route_regime="WEAK")
+
+    def make_row(symbol: str, sleeve: str, score: float, sector_group: str, fallback: bool = False) -> dict:
+        strategy_key = "SECTOR_ROUTE_RESEARCH" if sleeve == "SECTOR_ROUTE" else "DEFENSIVE_REPLACEMENT"
+        signal = service.engine._signal(
+            strategy_key,
+            score,
+            {
+                "trade_date": "2098-03-04",
+                "close": 10,
+                "research_sleeve": sleeve,
+                "fallback_research_signal": fallback,
+                "sector_route_research_fallback": fallback,
+                "sector_group": sector_group,
+            },
+            context,
+            [symbol],
+            [],
+            stop=8.5,
+            days=10,
+            status="WAITING",
+        )
+        return {
+            "score": score,
+            "ranking_score": score,
+            "symbol": SimpleNamespace(symbol=symbol, name=symbol, industry_board=sector_group),
+            "signal": signal,
+            "gate": {},
+            "research_sleeve": sleeve,
+            "sector_group": sector_group,
+            "fallback_research_signal": fallback,
+        }
+
+    monkeypatch.setattr(
+        service,
+        "_daily_plan_research_fallback_candidate_rows",
+        lambda **_: {
+            "rows": [
+                make_row("009956", "DEFENSIVE_REPLACEMENT", 90.0, "公用运输"),
+                make_row("009957", "DEFENSIVE_REPLACEMENT", 89.0, "公用运输"),
+                make_row("009958", "SECTOR_ROUTE", 96.0, "先进制造", fallback=True),
+                make_row("009959", "SECTOR_ROUTE", 95.0, "周期资源", fallback=True),
+            ],
+            "route_regime": "WEAK",
+            "market_regime": "REPAIR",
+            "source_eligible": 4,
+            "scanned_symbols": 4,
+        },
+    )
+    monkeypatch.setattr(
+        service,
+        "_allocation_stability_sector_path_diagnostics",
+        lambda **_: {
+            "source": "TEST_SECTOR_PATH_DIAGNOSTIC",
+            "exit_rule": "sector_reclaim_then_trail_8_15",
+            "preview_only": True,
+            "rows": [
+                {
+                    "group": "overlay_downshifted",
+                    "symbol": "009958",
+                    "managed_return": -4.0,
+                    "mae_pct": -6.0,
+                }
+            ],
+            "summary": {
+                "overlay_downshifted": {
+                    "count": 1,
+                    "return_count": 1,
+                    "win_rate_pct": 0.0,
+                    "average_return_pct": -4.0,
+                    "worst_return_pct": -4.0,
+                    "average_mae_pct": -6.0,
+                    "worst_mae_pct": -6.0,
+                }
+            },
+        },
+    )
+    monkeypatch.setattr(
+        service,
+        "_fallback_intraday_actionability",
+        lambda _trade_date, _rows: {
+            ("009956", "DEFENSIVE_REPLACEMENT"): {"status": "MISSED", "score_penalty": 25.0, "latest_price": 12.0, "entry_low": 9.85, "entry_high": 10.1},
+            ("009957", "DEFENSIVE_REPLACEMENT"): {"status": "WAITING", "score_penalty": 0.0, "latest_price": 9.8, "entry_low": 9.85, "entry_high": 10.1},
+            ("009958", "SECTOR_ROUTE_RESEARCH"): {"status": "WAITING", "score_penalty": 0.0, "latest_price": 9.8, "entry_low": 9.85, "entry_high": 10.1},
+            ("009959", "SECTOR_ROUTE_RESEARCH"): {"status": "NO_SNAPSHOT", "score_penalty": 0.0},
+        },
+    )
+
+    preview = service.research_selection_downshift_preview(signal_date=date(2098, 3, 4), trade_date=date(2098, 3, 5))
+
+    assert preview["raw_fallback_candidates"] == 4
+    assert preview["downshifted_candidates"] == 2
+    assert preview["selected_stock_slots"] == 2
+    assert preview["cash_reserve_slots"] == 2
+    assert preview["selected_sleeve_counts"] == {"DEFENSIVE_REPLACEMENT": 2}
+    assert preview["after_downshift_sleeve_counts"] == {"DEFENSIVE_REPLACEMENT": 2}
+    assert [item["symbol"] for item in preview["downshifted_symbols"]] == ["009958", "009959"]
+    assert preview["forward_validation"]["source"] == "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY"
+    assert preview["execution_actionability"]["status"] == "CHECKED"
+    assert preview["execution_actionability"]["raw_status_counts"] == {
+        "MISSED": 1,
+        "NO_SNAPSHOT": 1,
+        "WAITING": 2,
+    }
+    assert preview["execution_actionability"]["selected_status_counts"] == {"MISSED": 1, "WAITING": 1}
+    assert preview["execution_actionability"]["selected_triggerable_unconfirmed_count"] == 0
+    assert preview["execution_actionability"]["manual_confirmation_required"] is False
+    assert preview["execution_actionability"]["selected_missed_symbols"][0]["symbol"] == "009956"
+    assert preview["execution_actionability"]["snapshot_diagnostics"]["status"] == "DB_ONLY_GAP"
+    assert preview["execution_actionability"]["snapshot_diagnostics"]["reason"] == "TRADE_DATE_NOT_TODAY"
+    assert preview["execution_actionability"]["snapshot_diagnostics"]["selected_missing_snapshot_count"] == 2
+    assert preview["execution_actionability"]["snapshot_diagnostics"]["fetch_attempted"] is False
+    stability = preview["allocation_stability_preview"]
+    assert stability["preview_only"] is True
+    assert stability["safe_to_trade"] is False
+    assert stability["forward_validation_eligible"] is False
+    assert stability["selected_stock_slots"] == 4
+    assert stability["cash_reserve_slots"] == 0
+    assert stability["selected_sleeve_counts"] == {"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2}
+    assert [item["symbol"] for item in stability["selected_symbols"]] == [
+        "009958",
+        "009959",
+        "009956",
+        "009957",
+    ]
+    assert stability["production_delta"]["requires_production_gate_change"] is True
+    assert stability["production_delta"]["overlay_symbols_downshifted_by_production"] == ["009958", "009959"]
+    assert stability["production_delta"]["sector_path_diagnostics"]["summary"]["overlay_downshifted"][
+        "average_return_pct"
+    ] == -4.0
+
+
+def test_daily_plan_research_selection_maturity_gate_blocks_failed_sleeves(db, monkeypatch):
+    service = DailyPlanService(db)
+    context = replace(service.engine.neutral_context("test"), route_regime="WEAK")
+
+    def make_row(symbol: str, sleeve: str, score: float, sector_group: str, fallback: bool = False) -> dict:
+        strategy_key = "SECTOR_ROUTE_RESEARCH" if sleeve == "SECTOR_ROUTE" else "DEFENSIVE_REPLACEMENT"
+        signal = service.engine._signal(
+            strategy_key,
+            score,
+            {
+                "trade_date": "2098-03-04",
+                "close": 10,
+                "research_sleeve": sleeve,
+                "fallback_research_signal": fallback,
+                "sector_route_research_fallback": fallback,
+                "sector_group": sector_group,
+            },
+            context,
+            [symbol],
+            [],
+            stop=8.5,
+            days=10,
+            status="WAITING",
+        )
+        return {
+            "score": score,
+            "ranking_score": score,
+            "symbol": SimpleNamespace(symbol=symbol, name=symbol, industry_board=sector_group),
+            "signal": signal,
+            "gate": {},
+            "research_sleeve": sleeve,
+            "sector_group": sector_group,
+            "fallback_research_signal": fallback,
+        }
+
+    monkeypatch.setattr(
+        service,
+        "_daily_plan_research_fallback_candidate_rows",
+        lambda **_: {
+            "rows": [
+                make_row("009960", "DEFENSIVE_REPLACEMENT", 90.0, "公用运输"),
+                make_row("009961", "DEFENSIVE_REPLACEMENT", 89.0, "公用运输"),
+                make_row("009962", "SECTOR_ROUTE", 80.0, "先进制造", fallback=True),
+                make_row("009963", "SECTOR_ROUTE", 79.0, "周期资源", fallback=True),
+            ],
+            "route_regime": "WEAK",
+            "market_regime": "REPAIR",
+            "source_eligible": 4,
+            "scanned_symbols": 4,
+        },
+    )
+    monkeypatch.setattr(
+        service,
+        "_research_selection_maturity_gate",
+        lambda **_: {
+            "status": "BLOCKING_RESEARCH_SLEEVES",
+            "source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+            "start": "2097-12-10",
+            "end": "2098-03-02",
+            "min_mature_samples": 5,
+            "blocked_sleeves": ["DEFENSIVE_REPLACEMENT", "SECTOR_ROUTE"],
+            "effective_sleeve_limits": {
+                "DEFENSIVE_REPLACEMENT": 0,
+                "SECTOR_ROUTE": 0,
+                "WEAK_REPAIR": 0,
+            },
+            "sleeves": [
+                {
+                    "research_sleeve": "DEFENSIVE_REPLACEMENT",
+                    "decision_status": "REWORK_REQUIRED",
+                    "managed_sample_count": 32,
+                    "managed_win_rate": 15.625,
+                    "managed_average_return": -3.95,
+                    "managed_worst_return": -8.0,
+                    "blockers": ["WIN_RATE_TOO_LOW", "RETURN_TOO_LOW"],
+                    "blocked": True,
+                },
+                {
+                    "research_sleeve": "SECTOR_ROUTE",
+                    "decision_status": "REWORK_REQUIRED",
+                    "managed_sample_count": 20,
+                    "managed_win_rate": 25.0,
+                    "managed_average_return": -3.65,
+                    "managed_worst_return": -15.01,
+                    "blockers": ["WIN_RATE_TOO_LOW", "RETURN_TOO_LOW"],
+                    "blocked": True,
+                },
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        service,
+        "_fallback_intraday_actionability",
+        lambda _trade_date, _rows: {},
+    )
+
+    preview = service.research_selection_downshift_preview(signal_date=date(2098, 3, 4), trade_date=date(2098, 3, 5))
+
+    assert preview["research_maturity_gate"]["status"] == "BLOCKING_RESEARCH_SLEEVES"
+    assert preview["research_maturity_gate"]["blocked_sleeves"] == ["DEFENSIVE_REPLACEMENT", "SECTOR_ROUTE"]
+    assert preview["after_downshift_sleeve_counts"] == {"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2}
+    assert preview["after_maturity_gate_sleeve_counts"] == {}
+    assert preview["selected_stock_slots"] == 0
+    assert preview["cash_reserve_slots"] == 4
+    assert preview["selected_sleeve_counts"] == {}
+    assert preview["selected_symbols"] == []
+
+
+def test_compact_daily_plan_research_downshift_preview_keeps_slot_and_source_summary():
+    result = {
+        "status": "COMPLETED",
+        "signal_date": "2098-03-04",
+        "trade_date": "2098-03-05",
+        "route_regime": "WEAK",
+        "market_regime": "REPAIR",
+        "source_eligible": 120,
+        "scanned_symbols": 20,
+        "raw_fallback_candidates": 4,
+        "downshifted_candidates": 2,
+        "after_maturity_gate_candidates": 2,
+        "selected_stock_slots": 2,
+        "cash_reserve_slots": 2,
+        "target_slots": 4,
+        "raw_sleeve_counts": {"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2},
+        "after_downshift_sleeve_counts": {"DEFENSIVE_REPLACEMENT": 2},
+        "after_maturity_gate_sleeve_counts": {"DEFENSIVE_REPLACEMENT": 2},
+        "selected_sleeve_counts": {"DEFENSIVE_REPLACEMENT": 2},
+        "research_maturity_gate": {
+            "status": "BLOCKING_RESEARCH_SLEEVES",
+            "source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+            "start": "2097-12-10",
+            "end": "2098-03-02",
+            "min_mature_samples": 5,
+            "blocked_sleeves": ["SECTOR_ROUTE"],
+            "effective_sleeve_limits": {"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 0, "WEAK_REPAIR": 0},
+            "sleeves": [
+                {
+                    "research_sleeve": "SECTOR_ROUTE",
+                    "decision_status": "REWORK_REQUIRED",
+                    "managed_sample_count": 20,
+                    "managed_win_rate": 25.0,
+                    "managed_average_return": -3.65,
+                    "managed_worst_return": -15.01,
+                    "blockers": ["WIN_RATE_TOO_LOW"],
+                    "blocked": True,
+                }
+            ],
+        },
+        "execution_actionability": {
+            "status": "CHECKED",
+            "trade_date": "2098-03-05",
+            "raw_status_counts": {"MISSED": 1, "TRIGGERABLE": 1, "WAITING": 2},
+            "selected_status_counts": {"MISSED": 1, "TRIGGERABLE": 1},
+            "selected_missed_count": 1,
+            "selected_no_snapshot_count": 0,
+            "selected_triggerable_unconfirmed_count": 1,
+            "selected_score_penalty_total": 25.0,
+            "selected_missed_symbols": [{"symbol": "009956"}],
+            "selected_no_snapshot_symbols": [],
+            "selected_triggerable_unconfirmed_symbols": [{"symbol": "009957"}],
+            "manual_confirmation_required": True,
+            "manual_confirmation_note": "可触发仅表示快照价落在计划区间；真实持仓必须由用户填写实际成交后才存在。",
+            "snapshot_diagnostics": {
+                "status": "DB_ONLY_GAP",
+                "reason": "TRADE_DATE_NOT_TODAY",
+                "fetch_path": "PREVIEW_DB_ONLY",
+                "fetch_possible_today": False,
+                "raw_symbol_count": 4,
+                "selected_symbol_count": 2,
+                "existing_snapshot_count": 0,
+                "selected_existing_snapshot_count": 0,
+                "missing_snapshot_count": 4,
+                "selected_missing_snapshot_count": 2,
+                "selected_missing_symbols": ["009956", "009957"],
+            },
+        },
+        "allocation_stability_preview": {
+            "status": "PREVIEW_READY",
+            "variant": "defensive_utility_position_guard_043_or_core_2_sector_capacity_2_cash_sector_first_loss_reclaim_3d_wait",
+            "preview_only": True,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "sector_path_rule": "sector_first_loss_reclaim_3d_wait",
+            "candidate_rows": 4,
+            "after_sector_path_rule_rows": 4,
+            "selected_stock_slots": 4,
+            "cash_reserve_slots": 0,
+            "target_slots": 4,
+            "selected_sleeve_counts": {"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2},
+            "blockers": [],
+            "production_delta": {
+                "matches_production_selection": False,
+                "overlay_only_symbols": ["009958", "009959"],
+                "production_only_symbols": [],
+                "overlay_symbols_downshifted_by_production": ["009958"],
+                "requires_production_gate_change": True,
+                "sector_path_diagnostics": {
+                    "source": "TEST_SECTOR_PATH_DIAGNOSTIC",
+                    "exit_rule": "sector_reclaim_then_trail_8_15",
+                    "preview_only": True,
+                    "summary": {
+                        "overlay_downshifted": {
+                            "count": 1,
+                            "return_count": 1,
+                            "win_rate_pct": 0.0,
+                            "average_return_pct": -4.0,
+                            "worst_return_pct": -4.0,
+                            "average_mae_pct": -6.0,
+                            "worst_mae_pct": -6.0,
+                        }
+                    },
+                    "rows": [
+                        {
+                            "group": "overlay_downshifted",
+                            "symbol": "009958",
+                            "managed_return": -4.0,
+                            "mae_pct": -6.0,
+                        }
+                    ],
+                },
+                "note": "long note",
+            },
+            "selected_symbols": [{"symbol": "009958"}, {"symbol": "009959"}],
+            "heavy_rows": [{"symbol": "SHOULD_NOT_APPEAR"}],
+        },
+        "forward_validation": {
+            "eligible": False,
+            "source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+            "base_source": "HISTORICAL_PLAN_REPLAY",
+            "base_eligible": False,
+            "note": "long note",
+        },
+        "downshifted_symbols": [{"symbol": "009958"}],
+        "selected_symbols": [{"symbol": "009956"}],
+        "note": "preview",
+        "large_rows": [{"symbol": "SHOULD_NOT_APPEAR"}],
+    }
+
+    compact = compact_daily_plan_research_downshift_preview(result)
+
+    assert compact["downshifted_candidates"] == 2
+    assert compact["after_maturity_gate_candidates"] == 2
+    assert compact["selected_stock_slots"] == 2
+    assert compact["cash_reserve_slots"] == 2
+    assert compact["after_maturity_gate_sleeve_counts"] == {"DEFENSIVE_REPLACEMENT": 2}
+    assert compact["research_maturity_gate"]["blocked_sleeves"] == ["SECTOR_ROUTE"]
+    assert compact["research_maturity_gate"]["sleeves"][0]["managed_sample_count"] == 20
+    assert compact["forward_validation"] == {
+        "eligible": False,
+        "source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+        "base_source": "HISTORICAL_PLAN_REPLAY",
+        "base_eligible": False,
+    }
+    assert compact["allocation_stability_preview"]["selected_stock_slots"] == 4
+    assert compact["execution_actionability"]["selected_missed_count"] == 1
+    assert compact["execution_actionability"]["selected_missed_symbols"] == [{"symbol": "009956"}]
+    assert compact["execution_actionability"]["selected_triggerable_unconfirmed_count"] == 1
+    assert compact["execution_actionability"]["selected_triggerable_unconfirmed_symbols"] == [{"symbol": "009957"}]
+    assert compact["execution_actionability"]["manual_confirmation_required"] is True
+    assert compact["execution_actionability"]["snapshot_diagnostics"] == {
+        "status": "DB_ONLY_GAP",
+        "reason": "TRADE_DATE_NOT_TODAY",
+        "fetch_path": "PREVIEW_DB_ONLY",
+        "fetch_possible_today": False,
+        "raw_symbol_count": 4,
+        "selected_symbol_count": 2,
+        "existing_snapshot_count": 0,
+        "selected_existing_snapshot_count": 0,
+        "missing_snapshot_count": 4,
+        "selected_missing_snapshot_count": 2,
+        "selected_missing_symbols": ["009956", "009957"],
+        "quota_status": None,
+        "quota_remaining": None,
+        "quota_failure_count": None,
+    }
+    assert compact["allocation_stability_preview"]["preview_only"] is True
+    assert compact["allocation_stability_preview"]["selected_symbols"] == [{"symbol": "009958"}, {"symbol": "009959"}]
+    assert compact["allocation_stability_preview"]["production_delta"] == {
+        "matches_production_selection": False,
+        "overlay_only_symbols": ["009958", "009959"],
+        "production_only_symbols": [],
+        "overlay_symbols_downshifted_by_production": ["009958"],
+        "requires_production_gate_change": True,
+        "sector_path_diagnostics": {
+            "source": "TEST_SECTOR_PATH_DIAGNOSTIC",
+            "exit_rule": "sector_reclaim_then_trail_8_15",
+            "preview_only": True,
+            "summary": {
+                "overlay_downshifted": {
+                    "count": 1,
+                    "return_count": 1,
+                    "win_rate_pct": 0.0,
+                    "average_return_pct": -4.0,
+                    "worst_return_pct": -4.0,
+                    "average_mae_pct": -6.0,
+                    "worst_mae_pct": -6.0,
+                }
+            },
+            "rows": [
+                {
+                    "group": "overlay_downshifted",
+                    "symbol": "009958",
+                    "managed_return": -4.0,
+                    "mae_pct": -6.0,
+                }
+            ],
+        },
+    }
+    assert "heavy_rows" not in compact["allocation_stability_preview"]
+    assert "large_rows" not in compact
+
+
+def test_daily_plan_research_preview_audit_artifact_keeps_provenance_boundary():
+    result = {
+        "status": "COMPLETED",
+        "signal_date": "2098-03-04",
+        "trade_date": "2098-03-05",
+        "route_regime": "WEAK",
+        "market_regime": "CRASH",
+        "selected_stock_slots": 1,
+        "cash_reserve_slots": 3,
+        "target_slots": 4,
+        "selected_sleeve_counts": {"DEFENSIVE_REPLACEMENT": 1},
+        "execution_actionability": {
+            "status": "CHECKED",
+            "selected_status_counts": {"TRIGGERABLE": 1},
+            "selected_triggerable_unconfirmed_count": 1,
+            "selected_triggerable_unconfirmed_symbols": [{"symbol": "009965", "status": "TRIGGERABLE"}],
+            "selected_no_snapshot_count": 0,
+            "selected_missed_count": 0,
+            "manual_confirmation_required": True,
+            "manual_confirmation_note": "可触发仅表示快照价落在计划区间；真实持仓必须由用户填写实际成交后才存在。",
+            "snapshot_diagnostics": {"status": "SNAPSHOTS_PRESENT"},
+        },
+        "allocation_stability_preview": {
+            "status": "PREVIEW_READY",
+            "variant": "test_variant",
+            "safe_to_trade": True,
+            "forward_validation_eligible": True,
+            "blockers": ["CASH_RESERVE_SLOTS_REMAIN"],
+            "production_delta": {"requires_production_gate_change": False},
+        },
+        "forward_validation": {
+            "eligible": True,
+            "source": "DAILY_PLAN_RESEARCH_TRIAL",
+            "base_source": "LIVE_DAILY_PLAN",
+            "base_eligible": True,
+        },
+        "selected_symbols": [{"symbol": "009965", "name": "审计样本"}],
+    }
+
+    artifact = daily_plan_research_preview_audit_artifact(result)
+
+    assert artifact["artifact_type"] == "DAILY_PLAN_RESEARCH_PREVIEW_EXECUTION_AUDIT"
+    assert artifact["selected_stock_slots"] == 1
+    assert artifact["execution_actionability"]["selected_triggerable_unconfirmed_count"] == 1
+    assert artifact["execution_actionability"]["manual_confirmation_required"] is True
+    assert artifact["allocation_stability"]["safe_to_trade"] is False
+    assert artifact["allocation_stability"]["forward_validation_eligible"] is False
+    assert artifact["forward_validation"]["eligible"] is False
+    assert artifact["provenance_boundary"] == {
+        "creates_trade_thesis": False,
+        "creates_position": False,
+        "creates_outcome": False,
+        "places_order": False,
+        "manual_confirmation_required": True,
+        "message": "可触发只表示行情快照落在计划区间；真实持仓必须由用户填写实际成交后才存在。",
+    }
 
 
 def test_daily_plan_research_fallback_expansion_uses_actionable_before_missed(db):
@@ -11284,6 +13257,60 @@ def test_market_gate_cancels_unconfirmed_recommendation(db):
     db.refresh(item)
     assert item.status == "CANCELLED"
     assert "市场进入冻结买入状态" in item.counter_evidence_json
+
+
+def test_refresh_quote_snapshots_updates_quotes_without_trade_side_effects(db, monkeypatch):
+    trade_date = date(2098, 3, 8)
+    item = thesis("manual-snapshot-refresh", "009970")
+    item.signal_date = trade_date
+    item.status = "WAITING"
+    db.add(item)
+    db.commit()
+
+    monkeypatch.setattr("app.services.daily_plan_service.beijing_today", lambda: trade_date)
+    monkeypatch.setattr(
+        TickFlowRealtimeFetcher,
+        "fetch_quotes",
+        lambda self, symbols, trade_date=None: {
+            "source": "TICKFLOW_REALTIME_TEST",
+            "request_count": 1,
+            "items": [
+                {
+                    "symbol": "009970",
+                    "quote_time": f"{trade_date.isoformat()}T09:31:00",
+                    "latest_price": 10.0,
+                    "open": 9.9,
+                    "high": 10.1,
+                    "low": 9.8,
+                    "pre_close": 9.7,
+                    "volume": 1000,
+                    "amount": 10000,
+                    "raw_data": {"test": True},
+                }
+            ],
+        },
+    )
+
+    before_thesis_count = db.scalar(select(func.count(TradeThesisRecord.id))) or 0
+    result = refresh_daily_plan_quote_snapshots(
+        DailyPlanQuoteSnapshotRefreshRequest(trade_date=trade_date, symbols=["009970"]),
+        db=db,
+    )
+
+    snapshot = db.scalar(
+        select(QuoteSnapshotRecord).where(
+            QuoteSnapshotRecord.trade_date == trade_date,
+            QuoteSnapshotRecord.symbol == "009970",
+        )
+    )
+    assert result["status"] == "FETCHED"
+    assert result["fetch_attempted"] is True
+    assert result["fetched_count"] == 1
+    assert result["actionability"]["status_counts"] == {"TRIGGERABLE": 1}
+    assert snapshot is not None
+    assert snapshot.last_price == 10.0
+    assert db.scalar(select(func.count(TradeThesisRecord.id))) == before_thesis_count
+    assert db.scalar(select(func.count(PositionRecord.id))) == 0
 
 
 def test_market_gate_records_paper_observation_without_active_recommendation(db, monkeypatch):
@@ -12640,7 +14667,10 @@ def test_sector_route_paper_replay_marks_samples_non_official(db, monkeypatch):
     assert paper is not None
     assert paper.origin == "PAPER_OBSERVATION"
     assert paper.status == "PAPER_BLOCKED"
-    assert paper.strategy_key == "SECTOR_ROUTE_PAPER"
+    assert paper.strategy_key == DailyPlanService._sector_route_paper_strategy_key(
+        "cyclical_medical_manufacturing_priority"
+    )
+    assert paper.strategy_family == "SECTOR_ROUTE_PAPER"
     assert paper.features_json["forward_validation_eligible"] is False
     assert paper.features_json["forward_validation_source"] == "SECTOR_ROUTE_HISTORICAL_REPLAY"
     observation = paper.features_json["paper_observation"]
@@ -12651,6 +14681,106 @@ def test_sector_route_paper_replay_marks_samples_non_official(db, monkeypatch):
     assert observation["representative_symbol"] == "009970"
     with pytest.raises(ValueError, match="纸面观察"):
         PortfolioService(db).confirm_buy(paper.thesis_id, price=10, quantity=100, position_pct=1, trade_date=signal_date)
+
+
+def test_sector_route_paper_replay_keeps_rank_mode_variants_separate(db, monkeypatch):
+    service = DailyPlanService(db)
+    signal_date = date(2098, 5, 12)
+    db.add(
+        SymbolUniverseRecord(
+            symbol="009972",
+            name="rank-ab代表",
+            market="SZ",
+            industry_board="煤炭",
+            listed_status="ACTIVE",
+            source="TEST",
+        )
+    )
+    db.add(
+        DailyBarRecord(
+            symbol="009972",
+            trade_date=signal_date,
+            open=10,
+            high=10.5,
+            low=9.5,
+            close=10,
+            volume=1_000_000,
+            source="TEST",
+            quality_status="VALID",
+            trade_status="TRADING",
+            is_st=False,
+        )
+    )
+
+    def fake_diagnostic(*_args, **_kwargs):
+        return {
+            "status": "COMPLETED",
+            "top_sector_groups": 1,
+            "next_symbol_after": None,
+            "time_budget_reached": False,
+            "ranked_replay": {"rank_mode": "sector_visible_score"},
+            "decision": {"status": "SECTOR_ROUTING_ROUTE_CANDIDATE"},
+            "daily_routes": [
+                {
+                    "signal_date": signal_date,
+                    "routes": [
+                        {
+                            "signal_date": signal_date,
+                            "sector_group": "周期资源",
+                            "route_regime": "EXPANSION",
+                            "constituent_count": 20,
+                            "unique_sector_count": 4,
+                            "signal_score": 110,
+                            "sector_strength": 0.82,
+                            "rps_fast": 88,
+                            "rps_slow": 90,
+                            "lowvol_rank": 0.32,
+                            "market_breadth_60": 0.64,
+                            "top_symbols": [{"symbol": "009972", "sector": "煤炭"}],
+                        }
+                    ],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(StrategyResearchService, "experiment_sector_routing_diagnostic", fake_diagnostic)
+
+    first = service.replay_sector_route_paper_observations(
+        start=signal_date,
+        end=signal_date,
+        limit=1,
+        rank_mode_override="cyclical_medical_manufacturing_priority",
+        top_sector_groups=1,
+    )
+    second = service.replay_sector_route_paper_observations(
+        start=signal_date,
+        end=signal_date,
+        limit=1,
+        rank_mode_override="exclude_growth_drag",
+        top_sector_groups=1,
+    )
+
+    rows = db.scalars(
+        select(TradeThesisRecord)
+        .where(
+            TradeThesisRecord.symbol == "009972",
+            TradeThesisRecord.signal_date == signal_date,
+            TradeThesisRecord.strategy_family == "SECTOR_ROUTE_PAPER",
+        )
+        .order_by(TradeThesisRecord.strategy_key)
+    ).all()
+
+    assert first["created"] == 1
+    assert second["created"] == 1
+    assert len(rows) == 2
+    assert {row.strategy_key for row in rows} == {
+        DailyPlanService._sector_route_paper_strategy_key("cyclical_medical_manufacturing_priority"),
+        DailyPlanService._sector_route_paper_strategy_key("exclude_growth_drag"),
+    }
+    assert {
+        row.features_json["paper_observation"]["sector_route_rank_mode"]
+        for row in rows
+    } == {"cyclical_medical_manufacturing_priority", "exclude_growth_drag"}
 
 
 def test_sector_route_paper_replay_can_allow_weak_route_regime(db, monkeypatch):
@@ -12768,6 +14898,111 @@ def test_sector_route_paper_replay_can_allow_weak_route_regime(db, monkeypatch):
     assert observation["sector_route_rank_mode"] == "sector_visible_score"
     assert observation["sector_route_exit_rule"] == "observe_cat_stop_15_time_exit"
     assert db.scalar(select(TradeThesisRecord).where(TradeThesisRecord.symbol == "009979")) is None
+
+
+def test_sector_route_paper_replay_respects_top_sector_group_capacity(db, monkeypatch):
+    service = DailyPlanService(db)
+    signal_date = date(2098, 5, 20)
+    for symbol, name, sector in (
+        ("009976", "capacity-coal", "煤炭"),
+        ("009977", "capacity-drug", "化学制药"),
+    ):
+        db.add(
+            SymbolUniverseRecord(
+                symbol=symbol,
+                name=name,
+                market="SZ",
+                industry_board=sector,
+                listed_status="ACTIVE",
+                source="TEST",
+            )
+        )
+        db.add(
+            DailyBarRecord(
+                symbol=symbol,
+                trade_date=signal_date,
+                open=10,
+                high=10.5,
+                low=9.5,
+                close=10,
+                volume=1_000_000,
+                source="TEST",
+                quality_status="VALID",
+                trade_status="TRADING",
+                is_st=False,
+            )
+        )
+    diagnostic = {
+        "status": "COMPLETED",
+        "top_sector_groups": 1,
+        "time_budget_reached": False,
+        "next_symbol_after": None,
+        "ranked_replay": {"rank_mode": "sector_visible_score"},
+        "decision": {"status": "SECTOR_ROUTING_ROUTE_CANDIDATE"},
+        "daily_routes": [
+            {
+                "signal_date": signal_date,
+                "routes": [
+                    {
+                        "signal_date": signal_date,
+                        "sector_group": "医药健康",
+                        "route_regime": "EXPANSION",
+                        "constituent_count": 10,
+                        "unique_sector_count": 2,
+                        "signal_score": 110,
+                        "sector_strength": 0.78,
+                        "rps_fast": 82,
+                        "rps_slow": 84,
+                        "lowvol_rank": 0.38,
+                        "market_breadth_60": 0.64,
+                        "visible_representatives": [
+                            {"symbol": "009977", "sector": "化学制药", "route_score": 110},
+                        ],
+                    },
+                    {
+                        "signal_date": signal_date,
+                        "sector_group": "周期资源",
+                        "route_regime": "EXPANSION",
+                        "constituent_count": 16,
+                        "unique_sector_count": 3,
+                        "signal_score": 95,
+                        "sector_strength": 0.64,
+                        "rps_fast": 74,
+                        "rps_slow": 82,
+                        "lowvol_rank": 0.44,
+                        "market_breadth_60": 0.64,
+                        "visible_representatives": [
+                            {"symbol": "009976", "sector": "煤炭", "route_score": 98},
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+    seen_kwargs = {}
+
+    def fake_diagnostic(*_args, **kwargs):
+        seen_kwargs.update(kwargs)
+        return diagnostic
+
+    monkeypatch.setattr(StrategyResearchService, "experiment_sector_routing_diagnostic", fake_diagnostic)
+
+    result = service.replay_sector_route_paper_observations(
+        start=signal_date,
+        end=signal_date,
+        limit=1,
+        allowed_route_regimes={"EXPANSION"},
+        rank_mode_override="sector_visible_score",
+        top_sector_groups=1,
+    )
+
+    assert result["created"] == 1
+    assert result["top_sector_groups"] == 1
+    assert result["dates"][0]["selected_route_count"] == 1
+    assert result["sector_group_counts"] == {"医药健康": 1}
+    assert seen_kwargs["top_sector_groups"] == 1
+    assert db.scalar(select(TradeThesisRecord).where(TradeThesisRecord.symbol == "009977")) is not None
+    assert db.scalar(select(TradeThesisRecord).where(TradeThesisRecord.symbol == "009976")) is None
 
 
 def test_sector_route_paper_replay_uses_visible_representative_before_future_top_symbol(db, monkeypatch):
@@ -12889,6 +15124,7 @@ def test_only_new_business_routes_are_exposed():
     assert "/api/strategy-research/complementarity" in paths
     assert "/api/deep-analysis/{run_id}/ask" in paths
     assert "/api/daily-plan/trial-monitoring/backfill-bars" in paths
+    assert "/api/daily-plan/quote-snapshots/refresh" in paths
     assert "/api/data-sources/quota" in paths
     assert "/api/data-coverage/summary" in paths
     assert "/api/data-coverage/backfill-recent/start" in paths
@@ -18474,6 +20710,40 @@ def test_sector_route_filtered_paper_diagnostic_reports_capacity_and_blockers(db
     assert result["sector_group_segments"]["周期资源"]["sample_count"] == 2
     assert result["rank_mode_segments"]["sector_visible_score"]["sample_count"] == 4
     assert result["signal_month_segments"]["2098-04"]["sample_count"] == 4
+    repair = result["execution_left_tail_selector_repair"]
+    assert repair["status"] in {"EXECUTION_SELECTOR_REPAIR_CANDIDATE", "EXECUTION_SELECTOR_REPAIR_BLOCKED"}
+    assert repair["base_variant"] == "cat_stop_8_time_exit_20d"
+    assert repair["best_selector"]["formal_gate_status"] in {
+        "EXECUTION_FORMAL_GATE_PASSED",
+        "EXECUTION_FORMAL_GATE_BLOCKED",
+    }
+    assert repair["best_selector"]["worst_return_improvement_vs_full"] is not None
+    assert repair["best_selector"]["gap_through_stop_count"] >= 0
+    residual = repair["residual_left_tail_profile"]
+    assert residual["status"] in {"RESIDUAL_LEFT_TAIL_OBSERVED", "NO_RESIDUAL_LEFT_TAIL"}
+    assert residual["sample_count"] == repair["best_selector"]["selected_sample_count"]
+    assert residual["tail_count"] >= 0
+    assert residual["next_filter_hypothesis"]
+    sweep = repair["execution_visible_filter_sweep"]
+    assert sweep["status"] in {
+        "EXECUTION_VISIBLE_FILTER_CANDIDATE",
+        "EXECUTION_VISIBLE_FILTER_NEAR_SAMPLE",
+        "EXECUTION_VISIBLE_FILTER_BLOCKED",
+        "NO_SIGNAL_VISIBLE_FILTER_ROWS",
+    }
+    if sweep["status"] != "NO_SIGNAL_VISIBLE_FILTER_ROWS":
+        assert sweep["base_selector_key"] == repair["best_selector"]["selector_key"]
+        assert sweep["filter_family"] == "route_rank_score_min"
+        assert sweep["minimum_selected_count"] == 12
+        assert sweep["best_filter"]["selected_sample_count"] >= 0
+        assert sweep["best_filter"]["formal_gate_status"] in {
+            "EXECUTION_FORMAL_GATE_PASSED",
+            "EXECUTION_FORMAL_GATE_BLOCKED",
+        }
+        stability = sweep["best_filter"]["cross_segment_stability"]
+        assert stability["status"] in {"CROSS_SEGMENT_STABILITY_PASSED", "CROSS_SEGMENT_STABILITY_PENDING"}
+        assert "sector_group_segments" in stability
+        assert "signal_month_segments" in stability
     assert result["signal_date_count"] == 1
     assert "FILTERED_SAMPLE_EXPANSION_PENDING" in result["decision"]["blockers"]
     assert "CAPACITY_SAMPLE_PENDING" in result["decision"]["blockers"]
@@ -18483,6 +20753,225 @@ def test_sector_route_filtered_paper_diagnostic_reports_capacity_and_blockers(db
         "009961",
         "009962",
     ]
+
+
+def test_compact_sector_route_filtered_paper_diagnostic_keeps_execution_left_tail_blockers():
+    result = {
+        "status": "COMPLETED",
+        "strategy_key": "SECTOR_ROUTE_PAPER",
+        "sample_count": 25,
+        "signal_date_count": 25,
+        "decision": {"blockers": ["CYCLICAL_RESOURCE_SEPARATE_LEFT_TAIL_RULE_REQUIRED"]},
+        "capacity_selected": {
+            "capacity": 3,
+            "candidate_sample_count": 25,
+            "selected_sample_count": 13,
+            "skipped_sample_count": 12,
+            "selected_metrics": {"win_rate": 46.15, "average_return": 29.12},
+        },
+        "capacity_exit_variants": {
+            "cat_stop_8_time_exit_20d": {
+                "selected_sample_count": 13,
+                "selected_average_return": 29.12,
+                "full_metrics": {
+                    "sample_count": 25,
+                    "average_return": 15.56,
+                    "worst_return": -8.19,
+                    "capacity_status": "CAPACITY_EXCEEDED",
+                    "execution_risk_audit": {
+                        "status": "STOP_GAP_RISK_OBSERVED",
+                        "gap_through_stop_count": 2,
+                        "intraday_penetration_count": 12,
+                        "worst_stop_market_return": -13.46,
+                        "worst_intraday_penetration_pct": -5.76,
+                    },
+                },
+            }
+        },
+        "execution_return_sensitivity": {
+            "cat_stop_8_time_exit_20d": {
+                "formal_gate": {
+                    "status": "EXECUTION_FORMAL_GATE_BLOCKED",
+                    "blockers": ["CONSERVATIVE_WORST_RETURN_BELOW_STOP8_TARGET"],
+                },
+                "convex_sleeve_gate": {"status": "CONVEX_SLEEVE_REWORK_REQUIRED"},
+                "stop_market_conservative_metrics": {
+                    "win_rate": 44.0,
+                    "average_return": 15.56,
+                    "worst_return": -13.46,
+                    "execution_risk_audit": {
+                        "gap_through_stop_count": 2,
+                        "intraday_penetration_count": 12,
+                        "worst_intraday_penetration_pct": -5.76,
+                    },
+                },
+                "average_return_delta": -0.38,
+                "worst_return_delta": -5.27,
+            }
+        },
+        "sector_group_left_tail_mechanisms": {
+            "周期资源": {
+                "sample_count": 12,
+                "left_tail_status": "REQUIRES_SEPARATE_LEFT_TAIL_RULE",
+                "next_action": "RESEARCH_CYCLICAL_RESOURCE_LEFT_TAIL_PROXY_SEPARATELY",
+                "do_not_merge_into_advanced_manufacturing_rule": True,
+                "best_current_proxy": "cat_stop_8_time_exit_20d",
+                "stop8_average_return": 8.0,
+                "stop8_worst_return": -13.46,
+                "capacity_exit_variants": {
+                    "cat_stop_8_time_exit_20d": {
+                        "execution_risk_audit": {"status": "STOP_GAP_RISK_OBSERVED"}
+                    }
+                },
+            }
+        },
+        "execution_left_tail_selector_repair": {
+            "status": "EXECUTION_SELECTOR_REPAIR_BLOCKED",
+            "base_variant": "cat_stop_8_time_exit_20d",
+            "full_stop_market_metrics": {
+                "win_rate": 44.0,
+                "average_return": 15.56,
+                "worst_return": -13.46,
+            },
+            "best_selector": {
+                "selector_key": "sector_group_advanced_manufacturing",
+                "selector_label": "先进制造行业组",
+                "selected_sample_count": 13,
+                "stop_market_win_rate": 44.0,
+                "stop_market_average_return": 21.71,
+                "stop_market_worst_return": -13.46,
+                "worst_return_improvement_vs_full": 0.0,
+                "average_return_delta_vs_full": 6.15,
+                "gap_through_stop_count": 5,
+                "intraday_penetration_count": 14,
+                "formal_gate_status": "EXECUTION_FORMAL_GATE_BLOCKED",
+                "formal_gate_blockers": ["CONSERVATIVE_WORST_RETURN_BELOW_STOP8_TARGET"],
+            },
+            "residual_left_tail_profile": {
+                "status": "RESIDUAL_LEFT_TAIL_OBSERVED",
+                "floor": -8.25,
+                "sample_count": 13,
+                "tail_count": 2,
+                "gap_through_stop_count": 1,
+                "intraday_penetration_count": 2,
+                "sector_group_counts": {"先进制造": 2},
+                "signal_month_counts": {"2026-05": 2},
+                "worst_rows": [
+                    {
+                        "symbol": "002903",
+                        "name": "宇环数控",
+                        "signal_date": "2026-05-19",
+                        "sector_group": "先进制造",
+                        "stop_market_return_pct": -13.46,
+                    }
+                ],
+                "next_filter_hypothesis": (
+                    "test execution-visible filters on these residual stop-market rows before changing exit thresholds"
+                ),
+            },
+            "execution_visible_filter_sweep": {
+                "status": "EXECUTION_VISIBLE_FILTER_NEAR_SAMPLE",
+                "base_selector_key": "sector_group_advanced_manufacturing",
+                "filter_family": "route_rank_score_min",
+                "minimum_selected_count": 12,
+                "best_filter": {
+                    "filter_key": "route_rank_score_gte_80",
+                    "rank_score_min": 80.0,
+                    "candidate_sample_count": 9,
+                    "selected_sample_count": 9,
+                    "stop_market_win_rate": 55.56,
+                    "stop_market_average_return": 14.2,
+                    "stop_market_worst_return": -8.0,
+                    "formal_gate_status": "EXECUTION_FORMAL_GATE_PASSED",
+                    "formal_gate_blockers": [],
+                    "sample_gate_blockers": ["SIGNAL_VISIBLE_FILTER_SAMPLE_BELOW_12"],
+                    "residual_left_tail_profile": {"tail_count": 0},
+                    "cross_segment_stability": {
+                        "status": "CROSS_SEGMENT_STABILITY_PENDING",
+                        "minimum_segment_sample_count": 3,
+                        "blockers": ["MONTH_SEGMENT_SAMPLE_PENDING"],
+                        "sector_group_segments": [
+                            {
+                                "key": "先进制造",
+                                "sample_count": 9,
+                                "stop_market_win_rate": 55.56,
+                                "stop_market_average_return": 14.2,
+                                "stop_market_worst_return": -8.0,
+                                "formal_gate_status": "EXECUTION_FORMAL_GATE_PASSED",
+                                "formal_gate_blockers": [],
+                                "sample_gate_blockers": [],
+                                "residual_tail_count": 0,
+                            }
+                        ],
+                        "signal_month_segments": [
+                            {
+                                "key": "2026-05",
+                                "sample_count": 2,
+                                "stop_market_win_rate": 50.0,
+                                "stop_market_average_return": 4.0,
+                                "stop_market_worst_return": -4.0,
+                                "formal_gate_status": "EXECUTION_FORMAL_GATE_BLOCKED",
+                                "formal_gate_blockers": ["CONSERVATIVE_AVERAGE_RETURN_BELOW_6_3"],
+                                "sample_gate_blockers": ["SEGMENT_SAMPLE_BELOW_3"],
+                                "residual_tail_count": 0,
+                            }
+                        ],
+                    },
+                },
+                "rows": [
+                    {
+                        "filter_key": "route_rank_score_gte_80",
+                        "rank_score_min": 80.0,
+                        "selected_sample_count": 9,
+                        "formal_gate_status": "EXECUTION_FORMAL_GATE_PASSED",
+                    }
+                ],
+                "decision_note": "score filter needs more sample before promotion review",
+            },
+            "rows": [
+                {
+                    "selector_key": "sector_group_advanced_manufacturing",
+                    "stop_market_worst_return": -13.46,
+                    "formal_gate_status": "EXECUTION_FORMAL_GATE_BLOCKED",
+                }
+            ],
+            "decision_note": "no existing selector repairs stop-market worst enough for production",
+        },
+    }
+
+    compact = compact_sector_route_filtered_paper_diagnostic(result)
+
+    stop8 = next(row for row in compact["top_capacity_exit_variants"] if row["variant"] == "cat_stop_8_time_exit_20d")
+    assert stop8["execution_risk_status"] == "STOP_GAP_RISK_OBSERVED"
+    assert stop8["gap_through_stop_count"] == 2
+    sensitivity = compact["execution_return_sensitivity"][0]
+    assert sensitivity["variant"] == "cat_stop_8_time_exit_20d"
+    assert sensitivity["formal_gate_status"] == "EXECUTION_FORMAL_GATE_BLOCKED"
+    assert "CONSERVATIVE_WORST_RETURN_BELOW_STOP8_TARGET" in sensitivity["formal_gate_blockers"]
+    assert sensitivity["stop_market_worst_return"] == -13.46
+    mechanism = compact["sector_group_left_tail_mechanisms"][0]
+    assert mechanism["sector_group"] == "周期资源"
+    assert mechanism["do_not_merge_into_advanced_manufacturing_rule"] is True
+    assert mechanism["stop8_execution_risk_status"] == "STOP_GAP_RISK_OBSERVED"
+    repair = compact["execution_left_tail_selector_repair"]
+    assert repair["status"] == "EXECUTION_SELECTOR_REPAIR_BLOCKED"
+    assert repair["best_selector"]["selector_key"] == "sector_group_advanced_manufacturing"
+    assert repair["best_selector"]["stop_market_worst_return"] == -13.46
+    assert "CONSERVATIVE_WORST_RETURN_BELOW_STOP8_TARGET" in repair["best_selector"]["formal_gate_blockers"]
+    residual = repair["residual_left_tail_profile"]
+    assert residual["status"] == "RESIDUAL_LEFT_TAIL_OBSERVED"
+    assert residual["tail_count"] == 2
+    assert residual["sector_group_counts"] == {"先进制造": 2}
+    assert residual["worst_rows"][0]["symbol"] == "002903"
+    sweep = repair["execution_visible_filter_sweep"]
+    assert sweep["status"] == "EXECUTION_VISIBLE_FILTER_NEAR_SAMPLE"
+    assert sweep["best_filter"]["filter_key"] == "route_rank_score_gte_80"
+    assert sweep["best_filter"]["sample_gate_blockers"] == ["SIGNAL_VISIBLE_FILTER_SAMPLE_BELOW_12"]
+    assert sweep["best_filter"]["residual_tail_count"] == 0
+    stability = sweep["best_filter"]["cross_segment_stability"]
+    assert stability["status"] == "CROSS_SEGMENT_STABILITY_PENDING"
+    assert "MONTH_SEGMENT_SAMPLE_PENDING" in stability["blockers"]
+    assert stability["signal_month_segments"][0]["sample_gate_blockers"] == ["SEGMENT_SAMPLE_BELOW_3"]
 
 
 def test_sector_route_filtered_paper_diagnostic_can_promote_short_capacity_exit_variant(db):

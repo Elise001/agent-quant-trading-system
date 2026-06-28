@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
 import { ElMessage } from 'element-plus';
-import { backfillTrialMonitoringBars, confirmBuy, getDailyPlan, getEventSummary, getReviewSummary, getStrategyComboAllocationEvidence, getStrategyReworkExperimentEvidence, getStrategyReworkExperimentPlan, matureReviews, runDailyPlan } from '../api/core';
+import { backfillTrialMonitoringBars, confirmBuy, getDailyPlan, getEventSummary, getReviewSummary, getStrategyComboAllocationEvidence, getStrategyReworkExperimentEvidence, getStrategyReworkExperimentPlan, matureReviews, refreshDailyPlanQuoteSnapshots, runDailyPlan } from '../api/core';
 import { 中文, 中文文本, 数值, 百分比 } from '../utils/chinese';
 
 const loading = ref(false);
 const reviewing = ref(false);
 const dataRefreshing = ref(false);
+const quoteRefreshing = ref(false);
 const allocationEvidenceLoading = ref(false);
 const reworkPlanLoading = ref(false);
 const reworkMatureLoading = ref(false);
@@ -54,6 +55,12 @@ const comboOutcomeFeedback = computed(() => researchCombo.value.mature_outcome_f
 const comboStatus = computed(() => researchCombo.value.portfolio_status || researchCombo.value);
 const comboAllocation = computed(() => researchCombo.value.regime_allocation || {});
 const allocationSleeves = computed(() => comboAllocation.value.sleeves || []);
+const executionAudit = computed(() => researchCombo.value.execution_audit || plan.value.execution_audit || {});
+const executionAuditVisible = computed(() => Boolean(recommendations.value.length) && (
+  Number(executionAudit.value.triggerable_unconfirmed_count || 0) > 0
+  || Number(executionAudit.value.no_snapshot_count || 0) > 0
+  || Number(executionAudit.value.missed_count || 0) > 0
+));
 const reworkEvidenceItems = computed(() => reworkExperimentEvidence.value?.items || []);
 const firstDayExitEvidence = computed(() => reworkEvidenceItems.value.find((item: any) => item.code === 'TEST_FIRST_DAY_LOSS_EXIT_RULE') || {});
 const reclaimWaitEvidence = computed(() => reworkEvidenceItems.value.find((item: any) => item.code === 'TEST_REFERENCE_RECLAIM_WAIT_RULE') || {});
@@ -65,6 +72,7 @@ const trialKeys = computed(() => scan.value.trial_candidate_keys || scan.value.p
 const productionEmpty = computed(() => plan.value.status === 'COMPLETED' && !productionKeys.value.length);
 const researchObservationText = computed(() => researchKeys.value.map((item: string) => 中文(item)).join('、') || '暂无');
 const researchRecommendations = computed(() => recommendations.value.filter((item: any) => item.recommendation_tier === 'RESEARCH_TRIAL'));
+const quoteRefreshSymbols = computed(() => recommendations.value.filter((item: any) => ['NO_SNAPSHOT', 'NOT_CHECKED'].includes(actionabilityStatus(item))).map((item: any) => item.symbol).filter(Boolean));
 const generatedCount = computed(() => scan.value.selected ?? recommendations.value.length + inactiveRecommendations.value.length);
 const scannedCount = computed(() => scan.value.eligible ?? plan.value.summary?.coverage?.gte_120 ?? plan.value.coverage?.gte_120 ?? 0);
 const gateMetrics = computed(() => {
@@ -103,6 +111,39 @@ function policyTone(action: string) {
   if (action === 'DISABLE_EXIT_RULE') return 'disabled';
   if (action === 'FULL_WINDOW_PREFERRED') return 'full';
   return 'research';
+}
+
+function actionability(item: any) {
+  return item?.intraday_actionability || item?.features?.intraday_actionability || {};
+}
+
+function actionabilityStatus(item: any) {
+  const status = actionability(item).status;
+  if (status) return String(status);
+  if (item?.status === 'MISSED') return 'MISSED';
+  if (['TRIGGERABLE', 'RECOMMENDED', 'WAITING'].includes(String(item?.status || ''))) return String(item.status);
+  return 'NOT_CHECKED';
+}
+
+function actionabilityType(item: any) {
+  const status = actionabilityStatus(item);
+  if (status === 'TRIGGERABLE' || status === 'RECOMMENDED') return 'success';
+  if (status === 'MISSED' || status === 'NO_SNAPSHOT') return 'warning';
+  return 'info';
+}
+
+function actionabilityText(item: any) {
+  const data = actionability(item);
+  const status = actionabilityStatus(item);
+  if (status === 'NO_SNAPSHOT') return '缺少行情快照，暂不能判断是否可入场';
+  if (status === 'MISSED') return `最新价 ${数值(data.latest_price, 3)} 高于计划上沿`;
+  if (status === 'TRIGGERABLE' || status === 'RECOMMENDED') return `最新价 ${数值(data.latest_price, 3)} 在计划区间`;
+  if (status === 'WAITING') return `最新价 ${数值(data.latest_price, 3)} 未进入计划区间`;
+  return '尚未检查盘中可执行性';
+}
+
+function canConfirmBuy(item: any) {
+  return ['TRIGGERABLE', 'RECOMMENDED'].includes(actionabilityStatus(item));
 }
 
 function triggerEvidenceText(row: any) {
@@ -232,6 +273,22 @@ async function refreshTrialBars() {
   }
 }
 
+async function refreshQuoteSnapshots() {
+  quoteRefreshing.value = true;
+  try {
+    const result = await refreshDailyPlanQuoteSnapshots({
+      trade_date: plan.value.trade_date,
+      symbols: quoteRefreshSymbols.value,
+    });
+    const fetched = result?.fetched_count ?? 0;
+    const status = 中文(result?.status || 'CHECKED');
+    ElMessage.success(`行情快照${status}，新增 ${fetched} 条`);
+    plan.value = await getDailyPlan();
+  } finally {
+    quoteRefreshing.value = false;
+  }
+}
+
 async function refreshAllocationEvidence() {
   allocationEvidenceLoading.value = true;
   try {
@@ -295,7 +352,7 @@ function show(item: any) {
 
 function openBuy(item: any) {
   active.value = item;
-  buy.price = item.reference_price;
+  buy.price = actionability(item).latest_price || item.reference_price;
   buyOpen.value = true;
 }
 
@@ -518,10 +575,11 @@ onMounted(load);
             </small>
           </div>
           <p>{{ 中文(sleeve.iteration_decision?.next_action) }} · {{ 中文(sleeve.iteration_decision?.quality_status) }}</p>
+          <p v-if="sleeve.research_sleeve === 'CASH_RESERVE'" class="cash-boundary">现金观察位，不生成股票建议，不计正式前向样本。</p>
           <small>{{ sleeve.iteration_decision?.reason }}</small>
           <div class="candidate-row">
             <b v-for="item in sleeve.candidate_symbols.slice(0, 3)" :key="`${sleeve.research_sleeve}-${item.symbol}`">
-              {{ sleeve.research_sleeve === 'CASH_RESERVE' ? '观望位' : item.symbol }} · {{ 中文(item.status) }}<template v-if="item.max_holding_days"> · {{ item.max_holding_days }}日</template>
+              {{ sleeve.research_sleeve === 'CASH_RESERVE' ? '现金观察' : item.symbol }} · {{ sleeve.research_sleeve === 'CASH_RESERVE' ? '非股票建议' : 中文(item.status) }}<template v-if="item.max_holding_days"> · {{ item.max_holding_days }}日</template>
             </b>
           </div>
           <div v-if="sleeve.maturity_queue?.length" class="maturity-row">
@@ -587,7 +645,17 @@ onMounted(load);
 
     <section class="section-heading section-space">
       <div><span>今日决策</span><h2>有效候选</h2></div>
-      <p>策略决定是否值得等待，竞价快照只决定能否触发。</p>
+      <div class="section-actions">
+        <p>策略决定是否值得等待，竞价快照只决定能否触发。</p>
+        <el-button v-if="quoteRefreshSymbols.length" size="small" :loading="quoteRefreshing" @click="refreshQuoteSnapshots">刷新行情快照</el-button>
+      </div>
+    </section>
+
+    <section v-if="executionAuditVisible" class="execution-audit-strip glass-panel">
+      <span><b>{{ executionAudit.triggerable_unconfirmed_count || 0 }}</b>可触发待人工确认</span>
+      <span><b>{{ executionAudit.no_snapshot_count || 0 }}</b>缺行情快照</span>
+      <span><b>{{ executionAudit.missed_count || 0 }}</b>已错过区间</span>
+      <em>{{ executionAudit.note || '可触发不等于已成交，真实持仓必须由人工成交记录确认。' }}</em>
     </section>
 
     <div v-if="recommendations.length" class="cards">
@@ -595,6 +663,10 @@ onMounted(load);
         <header><div><b>{{ item.name || item.symbol }}</b><span>{{ item.symbol }} · {{ 中文(item.strategy_key) }}</span></div><el-tag effect="light">{{ 中文(item.status) }}</el-tag></header>
         <div class="price"><small>计划买入区间</small><strong>{{ 数值(item.entry_low, 3) }} - {{ 数值(item.entry_high, 3) }}</strong></div>
         <div class="risk"><span>保护位 {{ 数值(item.stop_loss, 3) }}</span><span>第一目标 {{ 数值(item.take_profit_1, 3) }}</span><span>复核窗 {{ item.max_holding_days }} 日</span></div>
+        <div class="window-chip actionability" :class="actionabilityStatus(item).toLowerCase()">
+          <el-tag size="small" effect="plain" :type="actionabilityType(item)">{{ 中文(actionabilityStatus(item)) }}</el-tag>
+          <span>{{ actionabilityText(item) }}</span>
+        </div>
         <div v-if="item.recommendation_tier === 'RESEARCH_TRIAL'" class="window-chip research-tier">{{ 中文(item.recommendation_tier) }} · {{ 中文(item.forward_validation_source) }} · {{ 中文(item.research_sleeve) }}</div>
         <div class="window-chip">{{ 中文(item.holding_window_gate?.code) }}</div>
         <div class="window-chip decision">{{ 中文(holdingDecision(item).code) }}</div>
@@ -606,7 +678,7 @@ onMounted(load);
           </span>
         </div>
         <p>{{ 中文文本(item.reasons_json?.slice(0, 2).join(' · ') || '等待策略证据完善') }}</p>
-        <footer><el-button @click="show(item)">查看证据</el-button><el-button type="primary" :disabled="!['TRIGGERABLE', 'RECOMMENDED'].includes(item.status)" @click="openBuy(item)">确认已买入</el-button></footer>
+        <footer><el-button @click="show(item)">查看证据</el-button><el-button type="primary" :disabled="!canConfirmBuy(item)" @click="openBuy(item)">确认已买入</el-button></footer>
       </article>
     </div>
     <section v-else class="compact-empty glass-panel">
@@ -682,9 +754,14 @@ onMounted(load);
     <el-drawer v-model="detailOpen" title="策略证据" size="460px">
       <template v-if="active"><h2>{{ active.name || active.symbol }}</h2><div class="chip-row"><span class="soft-chip">{{ 中文(active.strategy_key) }}</span><span class="soft-chip">{{ 中文(active.recommendation_tier) }}</span><span v-if="active.research_sleeve" class="soft-chip">{{ 中文(active.research_sleeve) }}</span><span class="soft-chip">期望收益 {{ 百分比(active.expected_return) }}</span><span class="soft-chip">期望回撤 {{ 百分比(active.expected_drawdown) }}</span></div><h3>支持证据</h3><p v-for="line in active.reasons_json" :key="line">{{ 中文文本(line) }}</p><h3 v-if="active.recommendation_tier === 'RESEARCH_TRIAL'">研究级边界</h3><div v-if="active.recommendation_tier === 'RESEARCH_TRIAL'" class="thesis-detail"><b>{{ 中文(active.forward_validation_source) }}</b><span>{{ active.forward_validation_note }}</span><small>{{ active.research_gate?.note || '未通过正式生产门禁，不计入正式前向样本。' }}</small></div><h3>资金决策</h3><div class="thesis-detail"><b>{{ 中文(capitalAction(active).action) }}</b><span>建议仓位 {{ 百分比(capitalAction(active).planned_position_pct) }} · 持仓 {{ capitalAction(active).open_positions ?? 0 }} · 剩余 {{ capitalAction(active).remaining_slots ?? 0 }}</span><small>{{ capitalAction(active).message || '旧推荐未记录资金取舍建议。' }}</small></div><h3>20日研究窗口</h3><div class="thesis-detail"><b>{{ 中文(holdingThesis(active).code) }}</b><span>支持观察至窗口 {{ holdingThesis(active).can_hold_full_window ? '是' : '否' }} · 平均持有 {{ 数值(holdingThesis(active).managed_average_holding_days, 1) }} 日 · 近满窗 {{ 百分比(holdingThesis(active).near_full_window_sample_ratio, 1) }} · 到期 {{ 百分比(holdingThesis(active).time_exit_sample_ratio, 1) }}</span><small>{{ holdingThesis(active).message || '二十日仅作统一研究窗口。' }}</small></div><h3 v-if="holdingPolicies(active).length">持有窗口政策</h3><div v-if="holdingPolicies(active).length" class="policy-detail"><div v-for="policy in holdingPolicies(active)" :key="policy.key" :class="policyTone(policy.action)"><b>{{ 中文(policy.action) }}</b><span>{{ policy.label }}</span><small>{{ policy.sample_count }} 条样本 · 胜率 {{ 百分比(policy.managed_win_rate) }} · 收益 {{ 百分比(policy.managed_average_return) }}</small><em>{{ policy.evidence }}</em></div></div><h3>反证与取消条件</h3><el-alert v-for="line in active.counter_evidence_json" :key="line" :title="中文文本(line)" type="warning" :closable="false" show-icon /></template>
     </el-drawer>
-    <el-dialog v-model="buyOpen" title="确认实际成交" width="430px">
+    <el-dialog v-model="buyOpen" title="记录人工成交" width="430px">
+      <div v-if="active" class="manual-trade-audit">
+        <b>{{ 中文(active.recommendation_tier) }} · {{ 中文(actionabilityStatus(active)) }}</b>
+        <span>{{ actionabilityText(active) }}</span>
+        <small>仅在已真实成交后填写；系统不会自动下单，研究级候选不计正式前向样本。</small>
+      </div>
       <el-form label-position="top"><el-form-item label="实际成交价"><el-input-number v-model="buy.price" :precision="3" :min="0.01" /></el-form-item><el-form-item label="成交数量（整百股）"><el-input-number v-model="buy.quantity" :step="100" :min="100" /></el-form-item><el-form-item label="组合仓位"><el-slider v-model="buy.position_pct" :min="1" :max="20" show-input /></el-form-item></el-form>
-      <template #footer><el-button @click="buyOpen = false">取消</el-button><el-button type="primary" @click="submitBuy">确认成交</el-button></template>
+      <template #footer><el-button @click="buyOpen = false">取消</el-button><el-button type="primary" @click="submitBuy">记录人工成交</el-button></template>
     </el-dialog>
   </main>
 </template>
@@ -698,6 +775,20 @@ onMounted(load);
 .window-chip.capital{margin-left:6px;color:#047857;background:rgba(16,185,129,.11)}
 .window-chip.thesis{display:flex;width:max-content;max-width:100%;color:#92400e;background:rgba(245,158,11,.12)}
 .window-chip.research-tier{color:#7c2d12;background:rgba(251,146,60,.14)}
+.section-actions{display:flex;align-items:center;justify-content:flex-end;gap:10px;max-width:100%;text-align:right}
+.section-actions p{min-width:0}
+.section-actions .el-button{flex:0 0 auto}
+.execution-audit-strip{display:flex;align-items:center;gap:10px;margin-bottom:12px;padding:10px 12px;color:var(--aq-text-secondary);font-size:12px}
+.execution-audit-strip span{display:inline-flex;align-items:center;gap:4px;padding:5px 8px;border-radius:8px;background:var(--aq-surface-subtle);font-weight:800}
+.execution-audit-strip b{color:#047857;font-size:15px}
+.execution-audit-strip em{min-width:0;overflow:hidden;color:var(--aq-text-muted);font-style:normal;text-overflow:ellipsis;white-space:nowrap}
+.window-chip.actionability{display:flex;align-items:center;gap:7px;width:100%;max-width:100%;color:var(--aq-text-secondary);background:var(--aq-surface-subtle);line-height:1.35}
+.window-chip.actionability span:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.window-chip.actionability.no_snapshot,.window-chip.actionability.missed{color:#92400e;background:rgba(245,158,11,.12)}
+.window-chip.actionability.triggerable,.window-chip.actionability.recommended{color:#047857;background:rgba(16,185,129,.11)}
+.manual-trade-audit{display:grid;gap:4px;margin-bottom:14px;padding:10px;border-radius:10px;color:#92400e;background:rgba(245,158,11,.1)}
+.manual-trade-audit b,.manual-trade-audit span{font-size:12px;font-weight:800}
+.manual-trade-audit small{color:var(--aq-text-muted);font-size:11px;line-height:1.45}
 .thesis-detail{display:grid;gap:5px;margin-bottom:14px;padding:10px;border-radius:10px;background:rgba(245,158,11,.08)}.thesis-detail b{color:#92400e;font-size:12px}.thesis-detail span{font-size:12px;font-weight:800}.thesis-detail small{color:var(--aq-text-muted);font-size:11px;line-height:1.45}
 .evidence-cell{color:var(--aq-text-muted);font-size:11px;white-space:normal}
 .combo-board{padding:14px}.combo-head{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:10px}.combo-head span{color:var(--aq-primary);font-size:10px;font-weight:800;letter-spacing:.12em}.combo-head h2{margin:3px 0 0;font-size:18px}.combo-head b{color:var(--aq-text-muted);font-size:12px}.combo-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}.combo-card{min-width:0;padding:10px;border:1px solid var(--aq-border-subtle);border-radius:10px;background:var(--aq-surface-subtle)}.combo-card div{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.combo-card span{color:var(--aq-text-muted);font-size:11px}.combo-card b{color:var(--aq-text);font-size:12px;text-align:right}.combo-card p{min-height:34px;margin:7px 0;color:var(--aq-text-secondary);font-size:11px;line-height:1.45}.combo-card small,.combo-card em{display:block;color:var(--aq-text-muted);font-size:10px;font-style:normal}.combo-research{display:block!important;margin:7px 0;padding:6px;border-radius:8px;background:rgba(15,23,42,.05)}.combo-research b{display:block;overflow:hidden;text-align:left;text-overflow:ellipsis;white-space:nowrap;color:var(--aq-text-secondary);font-size:10px;font-weight:700;line-height:1.5}.combo-card[data-status="PRODUCTION_ROUTE_READY"]{border-color:rgba(16,185,129,.26);background:rgba(16,185,129,.08)}.combo-card[data-status="TRIAL_ROUTE_READY"],.combo-card[data-status="RESEARCH_OBSERVATION_ROUTE_READY"]{border-color:rgba(14,165,233,.26);background:rgba(14,165,233,.08)}.combo-card[data-status="MISSING_SLEEVE"],.combo-card[data-status="QUALITY_GATE_BLOCKED"]{border-color:rgba(245,158,11,.28);background:rgba(245,158,11,.08)}
@@ -705,4 +796,7 @@ onMounted(load);
 @media(max-width:1250px){.combo-grid{grid-template-columns:repeat(3,1fr)}}
 @media(max-width:1100px){.combo-progress{grid-template-columns:repeat(3,1fr)}}
 @media(max-width:760px){.combo-head{align-items:flex-start;flex-direction:column}.combo-grid,.combo-progress,.allocation-sleeves,.allocation-evidence{grid-template-columns:1fr}.allocation-head{grid-template-columns:1fr}.allocation-head em{white-space:normal}.sleeve-watch{grid-template-columns:1fr}.sleeve-watch em,.portfolio-status em,.iteration-queue em,.mature-plan em{white-space:normal}.portfolio-status,.iteration-queue,.mature-plan{align-items:flex-start;flex-direction:column}}
+@media(max-width:760px){.section-actions{align-items:flex-start;flex-direction:column;text-align:left}}
+@media(max-width:760px){.execution-audit-strip{align-items:flex-start;flex-direction:column}.execution-audit-strip em{white-space:normal}}
+.today-sleeve .cash-boundary{margin-top:6px;color:var(--aq-text-muted);font-size:11px;font-weight:700}
 </style>
