@@ -6,6 +6,870 @@
 
 新增策略研究、实验样本、指标、否决方案和外部资料结论仍追加到本文件顶部；代码/配置/文档变更同步写入 `docs/change_log.md`。
 
+## 2026-06-29 TREND 非周期 150/90 入选明细与集中度审计
+
+- 新工件：`logs\trend_ex_cyclical_selected_audit_20260629.json`，复跑入口 `scripts\trend_ex_cyclical_selected_audit.py`；新工件：`logs\trend_ex_cyclical_concentration_mitigation_20260629.json`，复跑入口 `scripts\trend_ex_cyclical_concentration_mitigation.py`。两者均为 historical replay selected-row / concentration audit，不写仓位、不下单、不计 formal forward。
+- 3 槽主选数值复核：150 selected / 90 signal dates / 8 年；date win 64.44%、date avg +3.91、worst date -5.87；trade win 61.33%、trade avg +7.03、worst trade -17.61、worst MAE -21.75，hard-tail 仍通过。
+- 入选结构：`TREND_DEEP_GAP` 24、`WEAK_FILTERED` 47、`REPAIR_FILTERED` 51、`TREND_DEEP_MAIN` 15、`TREND_DEEP_EXTRA` 13；唯一标的 143 个，重复标的 6 个，最大重复 3 次。重复标的本身不是主要阻断。
+- 主要风险：2025 年 73/150，占 48.67%；2025Q3 为 33 笔，占 22.00%；同日双 TREND 日期 13 个。集中度 flag 为 `MAX_YEAR_SHARE_GE_45` 与 `MANY_DATES_WITH_TWO_TREND`。
+- 13 笔 `TREND_DEEP_EXTRA` 明细质量：13 笔 / 13 信号日 / 3 年，win 53.85%、avg +6.16、worst -13.57、worst MAE -19.31；其中 2025 年 10 笔，说明补足 150 的关键增量仍有 2025 集中。
+- 集中度缓解扫描：3148 个 target-passed 配置，但没有一个完全通过当前基础集中度阈值。3 槽最佳仍是 150/90 主选；4 槽较优收敛版为 `rps_fast>=85`、`sector_strength>=0.42`、`price_position_60<=0.88`、`smooth_momentum_25d_r2>=0.40`，`slots=4/base_cap=4/trend_cap=2/score`，达到 157/90，date avg +3.20、worst date -4.40、trade win 64.33%、trade avg +7.33；2025 占比降到 45.22%，同日双 TREND 降到 5，但仍略高于 45% 年度集中线。
+- 决策：3 槽 150/90 可作为 research-only 主选候选包进入模拟预览，但必须带集中度警告；4 槽 157/90 是更平滑的容量备选。当前不再说“无组合”，而是“有数值达标组合，尚需集中度/模拟预览把关”。下一步生成模拟上线候选包并接 Daily Plan 预览，不做真实交易。
+
+## 2026-06-29 TREND 非周期 137->150 交易数缺口扫描决策
+
+- 新工件：`logs\trend_ex_cyclical_trade_gap_scan_20260629.json`，复跑入口 `scripts\trend_ex_cyclical_trade_gap_scan.py`。口径为 historical replay trade-count gap scan + simulated combo audit；不写仓位、不下单、不计 formal forward。
+- 固定基准：上一轮已成立的 WEAK+REPAIR + TREND deep main + TREND gap 组合为 137 selected / 90 signal dates / 8 年；date win 63.33%、date avg +3.61、worst date -5.87、trade win 62.04%、trade avg +7.11、worst trade -17.61、worst MAE -21.75。
+- 搜索空间：围绕额外 TREND 非周期候选扫描 15,120 个过滤/容量配置；1,182 个 hard-tail-ok，628 个达到 150 selected / 70 signal dates，其中 3 槽通过 40 个、4 槽通过 588 个。
+- 3 槽优先审查版：过滤 `rps_fast>=78`、`sector_strength>=0.35`、`price_position_60<=0.88`、`smooth_momentum_25d_r2>=0.25`；配置 `slots=3/base_cap=3/trend_cap=2/score`。组合达到 150 selected / 90 signal dates；date win 64.44%、date avg +3.91、worst date -5.87、trade win 61.33%、trade avg +7.03、worst trade -17.61、worst MAE -21.75。相对 137/90 新增 +13 笔、不新增信号日，左尾不恶化。
+- 4 槽容量备选版：同过滤，配置 `slots=4/base_cap=4/trend_cap=2/score`。组合达到 165 selected / 90 signal dates；date win 64.44%、date avg +3.37、worst date -4.40、trade win 63.64%、trade avg +7.36、worst trade -17.61、worst MAE -21.75。相对 137/90 新增 +28 笔。
+- 决策：当前已经出现研究口径下可审查的 150+ 组合雏形，主选应转为 3 槽 150/90 版本，因为它不依赖扩成 4 槽；4 槽版本作为模拟容量增强备选。仍为 research-only，下一步需要做入选明细审计、年份/月份集中度和重复标的检查，再决定是否进入模拟 Daily Plan 预览/纸面上线候选。
+
+## 2026-06-29 TREND 非周期 66->70 信号日缺口扫描决策
+
+- 新工件：`logs\trend_ex_cyclical_gap_scan_20260629.json`，复跑入口 `scripts\trend_ex_cyclical_gap_scan.py`。口径为 historical replay gap scan + simulated combo audit，不写仓位、不下单、不计 formal forward。
+- 主线起点：TREND deep main + WEAK+REPAIR 组合为 113 selected / 66 signal dates，date win 63.64%、date avg +4.33、worst date -5.87、trade avg +7.58。
+- 搜索空间：同族 gap add-on 扫描 392 个非周期 TREND 可见过滤变体，其中 282 个 hard-tail-ok，234 个能把组合推过 70 signal dates。
+- 最佳 gap add-on：`rps_fast>=78`、`sector_strength>=0.35`、`price_position_60<=0.96`、`smooth_momentum_25d_r2>=0.25`；新增 add-on 24 笔 / 24 信号日 / 6 年，win 62.50%、avg +4.91、worst -13.57、worst MAE -17.77。
+- 组合结果：达到 137 selected / 90 signal dates / 8 年；date win 63.33%、date avg +3.61、worst date -5.87、trade win 62.04%、trade avg +7.11、worst trade -17.61、worst MAE -21.75。左尾仍守住。
+- 决策：信号日瓶颈已被突破，当前阻断从 `SIGNAL_DATES_LT_70` 转为 `SELECTED_TRADES_LT_150`。该研究组合不是上线完成态，但已经从 113/66 推进到 137/90，下一步只差至少 13 selected trades。
+- 下一步：做 137->150 交易数补足扫描，优先找同日第二名/低相关补充或另一个不破左尾的 sleeve；不得牺牲 date avg>=3、worst date>=-8、worst MAE>=-22。
+
+## 2026-06-29 TREND 非周期 deep-dive 候选决策
+
+- 新工件：`logs\trend_ex_cyclical_deep_dive_20260629.json`，复跑入口 `scripts\trend_ex_cyclical_deep_dive.py`。该审计不写仓位、不下单、不计 formal forward。
+- 搜索空间：在 TREND 非周期（`科技成长`、`先进制造`）方向扫描 400 个可见过滤变体，使用 historical replay 去重样本；11 个变体通过质量门槛。
+- 最佳变体：`min_rps_fast>=83`、`sector_strength>=0.40`、`price_position_60<=0.88`、`smooth_momentum_25d_r2>=0.50`，行业组限制为 `科技成长/先进制造`。
+- 单袖质量：15 笔 / 15 信号日 / 3 年，20d win 66.67%、avg +18.32%、worst -9.22、worst MAE -12.41。样本分布为 2020 年 2 笔、2022 年 1 笔、2025 年 12 笔，2025Q3 占 80%，仍有集中度风险。
+- 组合影响：WEAK+REPAIR 基线 98/51；加入最佳 TREND deep variant 后为 113 selected / 66 signal dates，新增 +15 笔 / +15 信号日；date win 63.64%、date avg +4.33、worst date -5.87，trade avg +7.58，左尾不恶化。
+- 决策：用户判断“还可以”成立。该分支不应被阻断，升级为下一轮 research-only 主线候选；但不能直接上线，因为仍未达到 150 selected / 70 signal dates，且年份/季度集中度偏高。
+- 下一步：围绕该最佳变体做两件事：一是寻找能补 4 个以上信号日且不破左尾的同族/互补样本；二是做组合级 66->70 信号日缺口扫描。不得把它包装成稳定上线组合。
+
+## 2026-06-29 TREND 非周期 strict guard 组合影响决策
+
+- 新工件：`logs\trend_strict_guard_ex_cyclical_combo_impact_20260629.json`，复跑入口 `scripts\trend_strict_guard_combo_impact.py`。口径为 historical replay simulated combo audit，不写仓位、不下单、不计 formal forward。
+- 候选本体：`replacement_event_strict_quality_guard_v1_exclude_cyclical` 在可用历史样本中为 21 笔 / 7 信号日 / 2 年，20d win 85.71%、avg +26.11%、worst -6.47、worst MAE -10.21；但 2025 样本占 20/21，年份覆盖仍薄。
+- 基线：WEAK+REPAIR best hard-tail baseline 为 98 selected / 51 signal dates，date win 62.75%、date avg +3.80、worst date -5.87、trade win 61.22%、trade avg +5.94、worst MAE -21.75。
+- 最佳组合影响：`fill_empty_max3_base_first` 选中 105 selected / 58 signal dates，新增 7 笔 / 7 信号日；date win 65.52%、date avg +4.08、worst date -5.87、trade win 62.86%、trade avg +6.76，左尾不恶化。
+- 决策：TREND 非周期 strict guard 是质量改善型补充源，但不是规模解决方案。它可保留为 research-only 第三袖候选，不能表述为稳定上线组合；因为仍被 `SELECTED_TRADES_LT_150` 与 `SIGNAL_DATES_LT_70` 阻断。
+- 下一步：不要继续围绕该 TREND 变体微调；需要寻找另一条可增加至少约 45 笔 / 12 信号日且不破左尾的低相关来源，或者重做信号源。当前组合最佳进度从 98/51 推到 105/58。
+
+## 2026-06-29 TREND strict guard 相邻供给与周期资源排除决策
+
+- 新工件：`logs\trend_strict_guard_adjacent_supply_audit_20260629.json`，复跑入口 `scripts\trend_strict_guard_adjacent_supply_audit.py`。只读调用 offline-selected supply，不写 thesis/position/order。
+- 相邻窗口结论：`replacement_event_strict_quality_guard_v1` 在 `anchor_start>=2025-09-01` 后只有 4 个离线入选样本 / 4 信号日，`>=2025-09-18` 后只有 2 个，`>=2025-10-01` 后只有 1 个。且 offline union 4 个样本已全部有 paper 覆盖，继续长回放不会增加有效样本。
+- 新工件：`logs\trend_strict_guard_sector_exclusion_audit_20260629.json`，复跑入口 `scripts\trend_strict_guard_sector_exclusion_audit.py`。
+- 周期资源排除结论：基础版 13 样本 / 11 信号日，20d win 69.23%、avg +15.39%、worst -8.12、worst MAE -11.12；排除 `周期资源` 后仍有 9 样本 / 7 信号日，20d win 88.89%、avg +24.37%、worst -6.47、worst MAE -10.21，所有当前轻量门槛通过。
+- 决策：TREND strict guard 不归档，但必须从“基础 strict guard”收窄为 `exclude_cyclical` 可见行业排除版；该版本仍是 research-only，下一步只能做 targeted replay / 组合影响验证，不能恢复股票槽。
+- 停止条件：若 targeted replay 后非周期样本无法扩到更宽日期，或组合级验证不能改善 WEAK+REPAIR / cash-slot baseline，则按“明显失败不修补”规则降级为观察，不再继续阈值微调。
+
+## 2026-06-29 REPAIR split 宽日期修补归档与 TREND strict guard 切换
+
+- 新工件：`logs\repair_split_pivot_to_trend_strict_guard_20260629.json`，复跑入口 `scripts\repair_split_pivot_decision.py`。
+- REPAIR split 裁决：窄范围 capped 2-slot 仍保留为 `RESEARCH_OBSERVATION_ONLY`，但宽日期修补线归档为 `ARCHIVE_NO_FURTHER_REPAIR`。原因是 `repair_split_wider_date_cash_slot_gate_refreshed_20260629.json` 已扩到 25 样本 / 10 信号日，managed win 80.00%、平均 +8.52，但 worst MAE=-15.12，未过 -13 左尾门槛。
+- 执行规则：不再继续对 REPAIR split 做 RPS/lowvol/日期/exit 微修补；除非出现新的非阈值 REPAIR 信号源或独立上下文信号，否则该宽日期线只保留为对照。
+- 新主线：切到 `TREND_PULLBACK / replacement_event_strict_quality_guard_v1`。现有严格 guard 证据为 12 selected / 11 signal dates / 12 symbols，managed win 66.67%、avg +15.30、worst -8.12、worst MAE=-11.12；replacement comparable events=16，helpful 87.50%，average advantage +14.96。
+- 风险约束：TREND strict guard 仍有集中度风险，2025Q3 占 91.67%，周期资源切片 managed win 25.00%、avg +0.29。下一步只做相邻窗口扩样/复核，成功条件是增加非 2025Q3 信号日且不破 MAE、胜率、replacement helpful/advantage；若相邻窗口继续样本太薄或周期资源无法用信号日可见条件排除，则按新规则归档。
+
+## 2026-06-29 策略修补分诊与明显失败归档决策
+
+- 新规则：明显无补救价值的策略不再继续修补。若一条 sleeve 同时暴露样本不扩、跨期泛化差、全体期望弱、左尾差、最近修补边际下降等结构性问题，直接记录 `ARCHIVE_NO_FURTHER_REPAIR`，只保留日志/代码作诊断或对照。
+- 规则落地：已更新 `C:\Users\rito\.codex\skills\agent-quant-workflow\SKILL.md` 与 `references\project-rules.md`，新增“Archive Clearly Failed Strategies”执行规则。
+- 新工件：`logs\strategy_salvage_triage_20260629.json`，复跑入口 `scripts\strategy_salvage_triage.py`。口径为本地 historical replay、Daily Plan trial paper replay 与 PAPER_OBSERVATION 诊断；不生产、不 formal forward、不实盘。
+- 归档不修：`EXPANSION_HOTVOL_BREAKOUT_RESEARCH`、retired `BREAKOUT_IGNITION`、`WYCKOFF_ACCUMULATION`、`DEFENSIVE_REPLACEMENT`、旧默认 `SECTOR_ROUTE` 修补线、`REPAIR_RPSFAST_THRESHOLD_REPAIR`、`TREND_PULLBACK_RAW_DIRECT`。这些路径除非有新的独立信号源和新证据，不再做 exit/threshold/slot 微调。
+- 继续推进队列：第一优先 `REPAIR_STRONG_LOWVOL_RECLAIM / repair_strong_lowvol_split_reclaim_v1`，只限 capped 2-slot cash-slot replacement research；第二优先 `TREND_PULLBACK` 严格过滤 capped 2-slot 作为对照/次主线；第三为 `COMBO_WEAK_REPAIR_FILTERED` 作为基线纸面组合；第四 `WEAK_SUPPORT_RECLAIM` 仅作条件扩样源。
+- 下一步：围绕 REPAIR split 做日期覆盖扩展或组合影响复核；若扩日期后 MAE/左尾或信号日集中度再次失败，按新规则直接归档该 lane，不再继续阈值修补。
+
+## 2026-06-29 breakout-like 主线舍弃与剩余策略池决策
+
+- 用户决策：当前 `EXPANSION_HOTVOL_BREAKOUT_RESEARCH` 可直接从第三袖主线舍弃；后续不再把它作为 WEAK+REPAIR 的优先补充 sleeve 推进。
+- 证据依据：累计只有 11 个唯一样本 / 5 个 signal dates，且正样本集中在 2026-01-15、2026-01-22、2026-01-23；早期 offset 新增样本转为亏损，说明泛化不足。exit 诊断还显示既有 stop 误伤，也有真实信号质量问题。
+- 处理方式：不删除候选代码和日志，保留为 archived diagnostic / 对照实验；但从当前上线研究主线中降级，不再继续 blind cursor/offset 扩样，也不再进入第三袖组合前沿。
+- 剩余系统策略池：当前引擎 profile 仅含 `TREND_PULLBACK`、`WEAK_SUPPORT_RECLAIM`、`REPAIR_STRONG_LOWVOL_RECLAIM`、`DEFENSIVE_REPLACEMENT`；库内还残留历史样本源 `WYCKOFF_ACCUMULATION` 与 retired `BREAKOUT_IGNITION`。Daily Plan / research workspace 还含 `SECTOR_ROUTE_PAPER`、`SECTOR_ROUTE_RESEARCH`、`COMBO_WEAK_REPAIR_FILTERED` 及多条 `COMPLEMENTARY_CANDIDATES` 研究规格，但这些不是生产策略。
+- 后续优先级：保留 WEAK+REPAIR paper mainline；下一步优先从 TREND 的严格过滤候选、REPAIR split/lowvol 候选、SECTOR_ROUTE filtered paper path 中找可扩样的替代组合，不再押注 breakout-like。
+
+## 2026-06-29 breakout-like exit 诊断决策
+
+- 研究问题：`EXPANSION_HOTVOL_BREAKOUT_RESEARCH` 当前 11 个样本是否已经证明策略失败，还是 exit/过滤规则需要重做。
+- 证据工件：`logs\breakout_like_exit_diagnostic_20260629.json`，复跑入口 `scripts/breakout_like_exit_diagnostic.py`。
+- 结论：该候选当前不合格，不能作为第三袖接入组合；原因是样本只有 11 个、5 个信号日，且跨期扩样新增亏损。但它不能简单判死刑，因为部分亏损来自 exit 误伤。
+- Exit 证据：`000880` 2025-06-30 是典型误伤，managed stop -12.40，但 20d +17.10；这说明当前 stop/退出规则可能不适合 breakout-like 的波动路径。另一方面，`000581` 与 `002371` managed 和 20d 都亏，说明信号过滤也有问题。
+- 决策：暂停盲目扩样；先做两个重做方向：一是 breakout-like 专属 exit variant，二是早期亏损窗口的 context filter。只有重做后能在 20+ 样本和跨期窗口里保持 managed/20d 双正，才重新进入 WEAK+REPAIR 第三袖组合前沿。
+
+## 2026-06-29 breakout-like 严格版扩样决策
+
+- 研究问题：`EXPANSION_HOTVOL_BREAKOUT_RESEARCH` 是否可以通过继续游标/时间偏移批次快速突破 20+ 样本 gate，并保持高 managed 质量。
+- 证据工件：`logs\breakout_like_candidate_probe_summary_20260629.json`，原始日志 `logs\breakout_like_candidate_probe_20260629.jsonl`，复跑入口 `scripts/breakout_like_candidate_probe_summary.py`。
+- 累计事实：8 条 probe 记录去重后，严格版只有 11 个唯一样本 / 5 个 signal dates / 9 只股票，managed win 72.73%、managed avg +6.55、managed worst -12.40；20d win 63.64%、20d avg +7.32、worst 20d -7.68。
+- 集中度：主要正样本集中在 2026-01-15、2026-01-22、2026-01-23；更早 `anchor_eval_offset=16/32` 只新增 2025-06-30 与 2025-09-29 两个样本，且 managed 均亏损；`offset=48` 未产出样本。
+- 决策：严格版仍是当前最好的 breakout-like 主线，但未过 20+ 样本 gate，不能进入 WEAK+REPAIR 第三袖组合前沿。继续盲扫游标/offset 的边际收益下降；下一步改为 managed exit 与上下文切片诊断，先解释两个早期亏损样本和 RELAXED managed 亏损，再决定是否调 stop/exit 或增加过滤。
+
+## 2026-06-29 breakout-like research-only 候选决策
+
+- 研究问题：旧 `BREAKOUT_IGNITION` 已退休且不能直接补样后，是否能用当前互补候选框架构造一个 `RESEARCH_ONLY` breakout-like 第三袖，继续扩样验证。
+- 代码变更：`backend/app/services/strategy_research_service.py` 增加 `BREAKOUT_LIKE` candidate family 和量能阈值字段，新增 `EXPANSION_HOTVOL_BREAKOUT_RESEARCH`、`EXPANSION_HOTVOL_BREAKOUT_RELAXED`、`EXPANSION_HOTVOL_BREAKOUT_TIGHT`。它们只存在于 `COMPLEMENTARY_CANDIDATES` 实验路径，不是 production/shadow 策略。
+- 证据：`logs\breakout_like_candidate_probe_summary_20260629.json`，复跑入口 `scripts/breakout_like_candidate_probe_summary.py`，原始探针 `logs\breakout_like_candidate_probe_20260629.jsonl`。
+- 严格版结果：`EXPANSION_HOTVOL_BREAKOUT_RESEARCH` 在 40 symbols / 16 anchors 探针中产 9 样本，managed win 88.89%、managed avg +10.32、20d win 66.67%、20d avg +7.89；但仍低于 candidate gate 的最低 20 样本，period/regime stability 也待验证。
+- 放宽版结果：`EXPANSION_HOTVOL_BREAKOUT_RELAXED` 在 12 symbols / 6 anchors 中产 10 样本，但 managed win 30.00%、managed avg -2.95；说明放宽召回会直接破坏 managed 质量，不能作为第三袖主线。
+- 决策：保留严格版 `EXPANSION_HOTVOL_BREAKOUT_RESEARCH` 为下一轮第三袖扩样主线；`RELAXED` 仅作为召回/退出规则诊断对照，不进入组合前沿。下一步用 cursor 批次扩严格版样本，先过 20+ 样本 candidate gate，再和 WEAK+REPAIR 重跑组合前沿。
+
+## 2026-06-29 BREAKOUT 第三袖缺口决策
+
+- 研究问题：上一轮组合前沿显示 `BREAKOUT_IGNITION` 过滤子集最接近突破 113/65，是否可以通过补齐旧 BREAKOUT 历史样本直接扩到 150/70。
+- 证据工件：`logs\breakout_third_sleeve_gap_audit_20260629.json`，复跑入口 `scripts/breakout_third_sleeve_gap_audit.py`；补充探针日志 `logs\hotvol_breakout_probe_20260629.jsonl`。均为只读审计/实验日志，不写仓位或订单。
+- 核心事实：`BREAKOUT_IGNITION` 已从当前 `StrategyEngine` active profile 删除，测试契约要求它在 production 和 shadow 中都不 emit。标准策略补样不会生成旧 BREAKOUT；长期日线修复只补行情，不生成策略样本。
+- Legacy 样本现状：库内 `BREAKOUT_IGNITION` 只有 430 条 / 24 signal dates / 2 年，全部在 2025-10-15 到 2026-05-20；全体 win 36.28%、avg +0.23%、worst -32.74、worst MAE -35.23。第三袖里有效的是过滤后小子集，不是旧策略整体。
+- `hotvol_breakout` 探针：当前可跑入口是 `TREND_PULLBACK` 阈值实验，不是旧 BREAKOUT 补样。单批 amount-ranked 探针中，`hotvol_breakout` 46 样本，managed win 50.00%、managed avg +5.07；`hotvol_trend` 25 样本，managed win 56.00%、managed avg +4.41。它证明“breakout-like 方向可产样本”，但还不够作为第三袖。
+- 决策：否决“直接补旧 `BREAKOUT_IGNITION` 并接回组合”。下一步应新建或提升 `RESEARCH_ONLY` 的 breakout-like/hotvol-expansion candidate，用当前 StrategyContext 与候选实验框架全年份 replay；只有新候选在独立和组合级均突破 113/65 且不破左尾，才能进入 WEAK+REPAIR 的第三袖。
+
+## 2026-06-29 第三袖扩样瓶颈决策
+
+- 研究问题：在 WEAK+REPAIR 单独扩样失败后，系统已有第三袖/替代袖是否能把研究组合推到 150 笔 / 70 信号日，同时保持左尾、胜率和收益不崩。
+- 证据工件：`logs\third_sleeve_combo_frontier_20260629.json`，复跑入口 `scripts/third_sleeve_combo_frontier.py`。口径为 historical replay research-only + simulated combo expansion audit，不写仓位、不下单、不计 formal forward。
+- 样本池：共 2485 条 historical replay mature samples，含 TREND 741、WYCKOFF 530、WEAK 521、BREAKOUT 430、DEFENSIVE 132、REPAIR 131。基底采用 WEAK+REPAIR 最佳 hard-tail 版本，98 selected trades / 51 signal dates / 8 年。
+- 总结论：960 个第三袖组合变体里，240 个可达到 150/70 规模，但没有任何一个在 150/70 同时通过 left-tail gates；hard-tail-ok 变体只有 10 个，最佳仅 113 selected trades / 65 signal dates。因此当前瓶颈不是“没继续放开槽位”，而是“放开后质量先塌”。
+- 最接近候选：`BREAKOUT_IGNITION` 填空 3 槽版达到 113 selected trades / 65 signal dates，date win 60.00%、date avg +3.87%、worst date -5.87、trade win 61.06%、trade avg +6.68、worst trade -17.61、worst MAE -21.75；只剩 `SELECTED_TRADES_LT_150` 和 `SIGNAL_DATES_LT_70`。它是当前最值得重做/补强的第三袖。
+- 否决/降级：TREND 可扩到 214/114，但 trade win 54.67%、date avg +1.54%、worst trade -21.12、worst MAE -28.02，数量够但质量不够；WYCKOFF 可到 173/67，但 date avg +1.73、worst trade -24.07、worst MAE -26.46；DEFENSIVE 最佳只有 113/56 且 date avg +1.81、worst MAE -27.32。三者不得直接并入上线组合。
+- 决策：当前研究纸面上线仍保持 WEAK+REPAIR 作为已接入 Daily Plan preview/ledger 的主线，但它不是稳定最终组合。下一步重心改为 `BREAKOUT_IGNITION` 第三袖重做：补齐/筛出至少 70 信号日，同时保持 BREAKOUT 增量单独胜率和左尾，若不能突破 113/65，则转向重写信号生成源而不是继续阈值微调。
+
+## 2026-06-29 WEAK+REPAIR 扩样瓶颈决策
+
+- 研究问题：继续放宽 WEAK/REPAIR 阈值，是否能把 `weak_repair_filtered_combo_v1` 从 89 笔 / 45 信号日扩到至少 150 笔 / 70 信号日，同时保持左尾可控。
+- 证据工件：`logs\weak_repair_combo_expansion_frontier_20260629.json`，复跑入口 `scripts/weak_repair_combo_expansion_frontier.py`。口径为 historical replay research-only，不写仓位或订单。
+- 搜索空间：WEAK 972 个阈值变体、REPAIR 324 个阈值变体；经单袖位质量前沿剪枝后组合搜索 144 个版本。首次全矩阵超时说明盲目全量组合本身也是工程瓶颈，后续使用前沿剪枝。
+- 扩样结果：hard-tail-ok 版本中没有任何版本达到 150/70，也没有达到 120/60 或 100/50。最佳版本仅 98 selected trades / 51 signal dates / 8 年，date win 62.75%、date avg +3.80%、worst date -5.87、trade win 61.22%、trade avg +5.94、worst trade -17.61、worst MAE -21.75。
+- 决策：WEAK+REPAIR 单靠阈值放宽无法达到稳定上线规模；瓶颈是信号源供给，而不是 2/3/4 槽、Daily Plan 展示、纸面台账或 6/29 日线。当前 WEAK+REPAIR 可保留为质量较好的弹性候选，但不能作为最终稳定组合。
+- 下一步：必须寻找第三个低相关、左尾可控的补充袖位，或重做 WEAK/REPAIR 的信号生成源；继续围绕同一批 WEAK/REPAIR 阈值微调属于低收益路径。
+
+## 2026-06-29 WEAK+REPAIR 填槽率决策
+
+- 研究问题：`weak_repair_filtered_combo_v1` 推荐 3 槽后，历史上是否能稳定填满 3 槽；2026-06-29 只有 2 个模拟位是否意味着组合不可运行。
+- 证据工件：`logs\weak_repair_combo_slot_fill_audit_20260629.json`，复跑入口 `scripts/weak_repair_combo_slot_fill_audit.py`。口径为 historical replay research-only，不依赖 2026-06-29 日线，不写仓位或订单。
+- 结果：过滤候选 146 笔 / 45 signal dates / 8 年；3 槽模型选中 89 笔，平均每信号日 1.98 笔，平均填槽率 65.93%。满 3 槽日期 42.22%，2 槽及以上日期 55.56%，1 槽日期 44.44%，0 槽日期 0。
+- 收益解释：1 槽和 2 槽日期也有正期望但收益较弱，满 3 槽日期质量显著更强；整体现金调整日期胜率 68.89%，平均 +4.92%，最差 -5.07。
+- 决策：WEAK+REPAIR 主线继续保留，但上线措辞修正为“最多 3 槽、弹性 1-3 槽、未满保留现金”，不能表达成固定 3 槽满仓。2026-06-29 只有 2 槽符合历史分布，不是异常；后续应把“填槽不足”作为容量监控项，而非上线阻断。
+
+## 2026-06-29 due mature 与纸面台账决策
+
+- 研究问题：继续推进上线闭环时，是否有到期样本可直接改变失败/替代判断；以及 WEAK+REPAIR 今日候选是否已能进入可跟踪纸面台账。
+- Due mature 证据：`logs\research_due_mature_audit_20260629.json`，复跑入口 `scripts/research_due_mature_audit.py`。执行 mature 后，今日 3 条 due 仍全部 `PENDING`，均为 `DEFENSIVE_REPLACEMENT`；本地最新日线为 2026-06-26，只有 5-6 根观察，不足以完成 10 日退出或 20 日复盘。
+- 决策：DEFENSIVE 今日 due 不构成恢复依据，也不构成最终新增失败样本；它继续保持 pending。当前上线推进不能被 DEFENSIVE pending 卡住，应继续用 WEAK+REPAIR 作为主线纸面组合。
+- 纸面台账证据：`logs\weak_repair_combo_paper_ledger_20260629.json`，复跑入口 `scripts/weak_repair_combo_paper_ledger.py`。台账包含 2 个 simulated buy slots：`600529 山东药玻`、`601518 吉林高速`，以及 1 个 cash reserve slot。
+- 决策：`weak_repair_filtered_combo_v1` 已从 Daily Plan preview 进入“可跟踪纸面台账”状态，但仍非真实持仓、非 formal forward、非生产交易。因本地没有 2026-06-29 日线，entry 暂用 2026-06-26 收盘回退；补齐当日日线后需刷新 entry 与后续表现。
+
+## 2026-06-29 WEAK+REPAIR 今日模拟买入决策
+
+- 研究问题：`weak_repair_filtered_combo_v1` 已进入 Daily Plan research preview 后，2026-06-29 是否能形成可跟踪的当日模拟买入清单。
+- 证据工件：`logs\weak_repair_combo_today_signal_preview_20260629.json`，复跑入口 `scripts/weak_repair_combo_today_preview.py`。口径为 test-system paper-only，读取本地历史/研究数据，不创建真实订单、真实仓位或 formal forward 证据。
+- 当日事实：2026-06-26 信号日为 `WEAK` 路由，市场状态 `CRASH`。全量扫描 3182 只 eligible symbols 后，仅 2 条通过历史验证同款过滤：`600529 山东药玻`、`601518 吉林高速`；二者均来自 `WEAK_FILTERED`，REPAIR 因非 `REPAIR` 路由未进入当日清单。
+- 决策：2026-06-29 研究纸面上线可以记录 2 个模拟买入位，剩余 1 个推荐槽以现金/保留位计，不得为了填满 3 槽放松过滤或硬造 REPAIR。该事实不否定 8 年组合候选，说明当日市场条件下信号偏少，下一步需要继续按日滚动生成清单并统计实际信号日覆盖。
+
+## 2026-06-29 WEAK+REPAIR 放开容量组合决策
+
+- 研究问题：REPAIR_FILTERED 与 WEAK_FILTERED 是否只是主选/备选，还是能真正组成互补组合；如果完全放开模拟买入，覆盖率和左尾是否可接受。
+- 证据工件：`logs\simulated_combo_slot_impact_validation_20260629.json`，复跑入口 `scripts\research_combo_slot_validation.py`。本轮新增不限槽全买入和 3/4/6/8/10 宽容量对照。
+- 覆盖事实：`weak_repair_filtered_unlimited_all_signals` 达到 117 笔 / 45 signal dates / 8 年，trade win 67.52%、avg +7.29%、worst -15.21%、worst MAE -18.03；说明此前 35 笔问题来自单袖位/窄槽，不是 WEAK+REPAIR 搭配本身无覆盖。
+- 当前推荐：`weak_repair_filtered_score_max3` 为测试系统主选，89 笔 / 45 signal dates / 8 年，trade win 67.42%、avg +7.46%、worst -15.21%、worst MAE -18.03；日期 win 68.89%、avg +4.92%、worst date -5.07，无 blocker。
+- 边界：完全不限槽全买入仍是 borderline，唯一关键问题是 worst date -15.21，说明可用作覆盖上限与监控口径，但当前上线测试应用 3 槽宽容量版本更稳。含 TREND 三袖位不限槽失败，211 笔 / 82 signal dates 但 worst -20.19、worst MAE -25.66、max drawdown -40.52，继续排除 TREND 混入主线。
+- 决策：REPAIR_FILTERED 与 WEAK_FILTERED 已从“两个备选单袖位”升级为真正组合候选 `weak_repair_filtered_combo_v1`。该组合可以进入 Daily Plan research preview，推荐 3 槽、最大 10 槽，仅用于测试系统/纸面复盘；不得创建真实持仓、不得下单、不得计入 formal forward。
+
+## 2026-06-29 测试系统组合级验证决策
+
+- 研究问题：如果不把正式股票槽/production gate 当作模拟买入阻断，当前扩样后的主选、候选组合是否能以测试系统方式上线。
+- 证据工件：`logs\simulated_combo_slot_impact_validation_20260629.json`；复跑入口：`scripts/research_combo_slot_validation.py`。口径为 historical replay research-only + simulated positions/buys/stock slots，现金空槽按 0% 收益计入，不代表真实成交或生产前向。
+- 单策略过滤结论：WEAK 左尾过滤通过筛选，81 条 / 7 年，win 75.31%、avg +7.82%、worst -15.21%、worst MAE -18.03；REPAIR 处理过滤通过筛选，65 条 / 7 年，win 64.62%、avg +6.98%、worst -14.38%、worst MAE -16.18。
+- 槽位模拟结论：没有完全无 blocker 的组合；最接近可测上线的是 `repair_filtered_score_max2_standalone`，2 槽入选 35 笔 / 7 年，交易 win 62.86%、avg +7.30%、worst -14.24%、worst MAE -16.18，现金调整日期 win 61.90%、avg +6.09%、worst date -6.26，唯一 blocker 为样本数低于 80。
+- 备选候选：`weak_filtered_score_max2_standalone` 入选 35 笔 / 7 年，交易 win 74.29%、avg +8.07%、worst -15.21%、worst MAE -18.03，现金调整日期 win 79.17%、avg +5.89%、worst date -7.61，同样只有样本数 blocker。
+- 否决：TREND 混合组合在 2 槽以上触发最差日期 blocker，典型 worst dates 为 2025-08-26 -15.72%、2020-08-13 -14.18%、2022-08-05 -12.34；DEFENSIVE 扩样后仍为失败对照。未过滤多策略满槽不应作为测试上线主线。
+- 决策：目标不需要回到“是否允许正式槽位”的争论；按测试系统推进两个 2 槽模拟候选进入 Daily Plan research preview。优先级为 REPAIR_FILTERED 2 槽主选、WEAK_FILTERED 2 槽备选；阻断项只保留样本数监控，不再用 formal stock slot gate 阻断模拟上线。
+
+## 2026-06-29 REPAIR 补齐与处理决策
+
+- 研究问题：REPAIR 样本补到最低初筛线后，是继续盲扫、重做，还是存在可保留过滤版本。
+- 补样事实：`REPAIR_STRONG_LOWVOL_RECLAIM` historical replay 从 51 条补到 131 条，覆盖 7 年、131 symbols、32 signal dates。全体指标为 win 59.54%、avg +6.44%、worst -31.52%、worst MAE -36.25；左尾仍阻止上线。
+- 过滤处理：`logs\repair_strong_lowvol_filter_treatment_audit_20260629.json` 测试 3443 个组合，找到 2 个无 blocker 版本。最佳版本保留 65 条 / 7 年，win 64.62%、avg +6.98%、worst -14.38%、worst MAE -16.18。
+- 过滤条件：`rps_fast>=75`、`rps_slow>=80`、`0.20<=lowvol_rank<=0.60`、`price_position_60<=0.70`、`drawdown_60>=-0.18`、`dry_volume_ratio<=1.40`。
+- 决策：REPAIR 由“样本不足/待重做”升级为“可进入组合级验证的 filtered research candidate”；不得直接上线或改 production gate。下一步必须检查它与 TREND-HOT / WEAK-left-tail-filter 的组合 slot impact 和替代事件。
+
+## 2026-06-29 残留清理与分段审计决策
+
+- 研究问题：清理历史补样残留后，主选/候选是否仍能及格；“残留”是否需要工程清理。
+- 工程判断：CRLF/LF 提示不是运行残留，暂不清理以避免无意义大 diff；空锚点、缺诊断、未接入策略和样本不足才是影响研究推进的残留。
+- 扩样事实：DEFENSIVE_REPLACEMENT 从 49 扩到 132 条，覆盖 2020/2021/2022/2023/2024/2025/2026；REPAIR_STRONG_LOWVOL_RECLAIM 从 27 扩到 51 条，仍未达最低初筛线。
+- 分段结果：DEFENSIVE 全体 132 条 win 39.39%、avg -1.27%、worst -28.01%，扩样后不支持上线；REPAIR 51 条 win 43.14%、avg +2.99%，但 2021/2023 为负且样本仍薄；TREND 全体由 HOT 路由支撑，HOT 531 条 win 60.64%、avg +6.59%，EXPANSION 94 条 avg -0.88、win 32.98%；WEAK 全体 win 62.00%、avg +2.85%，但 worst -37.71。
+- 决策：DEFENSIVE 已从“工具链残留/不可评估”转成“扩样后失败/需重做”；REPAIR 继续补样或重写规则，但不能作为上线候选；下一步候选应优先做 TREND-HOT 限定和 WEAK 左尾过滤的组合级验证。
+
+## 2026-06-29 全系统策略补样阶段决策
+
+- 研究问题：系统里所有组合/策略是否都已拉出并补足历史样本，主选/候选是否还能在全年份下及格。
+- 证据工件：`logs\all_system_strategy_sample_inventory_refresh_20260629.json`、`logs\all_system_strategy_return_winrate_snapshot_20260629.json`、`logs\all_system_strategy_backfill_20260629.jsonl`、`logs\all_system_strategy_diagnose_20260629.jsonl`。
+- 样本事实：当前 profile 策略为 TREND_PULLBACK、WEAK_SUPPORT_RECLAIM、REPAIR_STRONG_LOWVOL_RECLAIM、DEFENSIVE_REPLACEMENT；legacy/non-profile 样本源为 BREAKOUT_IGNITION、WYCKOFF_ACCUMULATION、SECTOR_ROUTE_PAPER、SECTOR_ROUTE_PAPER_EXCLUDE_GROWTH_DRAG。
+- 关键修复：DEFENSIVE_REPLACEMENT 原先配置存在但策略引擎未纳入 `_evaluate()`，导致诊断 100% `NO_STRATEGY_DIAGNOSIS` 且 historical replay 为 0；本轮接入后诊断 1435 次命中 31 次，并写入 49 条历史 replay。
+- 当前指标：TREND 样本 741 / 9 years / 20d win 54.66% / avg +4.83% / worst -30.00%；WEAK 样本 521 / 8 years / win 62.00% / avg +2.85% / worst -37.71%；DEFENSIVE 样本 49 / 3 years / win 42.86% / avg +1.00% / worst -28.01%；REPAIR 样本 27 / 5 years / win 40.74% / avg +0.04% / worst -17.61%。
+- 判断：WEAK/TREND 有足够历史 replay 做下一轮全年份筛选，但左尾阻止上线；DEFENSIVE/REPAIR 仍处于样本补足阶段，不能判断为及格；legacy 样本源暂不作为 profile combo 候选。
+- 下一步：先继续补 DEFENSIVE older anchors 与 REPAIR cursor/anchor gaps 到至少 100 条，再对 TREND/WEAK 做分年、分路由、左尾剔除和组合级 slot impact；仍不得恢复 production stock slots。
+
+## 2026-06-29 全年份扩样总决策
+
+- 研究问题：主选、候选组合策略不能只用 2025/2026 或近期窗口判断，必须覆盖本地全库年份。
+- 证据工件：`logs\all_year_combo_expansion_coverage_audit_20260629.json`、`logs\all_year_strategy_backfill_20260629.jsonl`、`logs\all_year_combo_expansion_pass_fail_audit_20260629.json`。
+- 补样事实：TREND 写入新增 58 条历史研究样本；REPAIR 写入新增 15 条历史研究样本。补样后覆盖 2019/2020/2021/2022/2023/2024/2025/2026 的可运行 anchor，而不是只看 2026。
+- 结果：TREND 全期 selected 37、胜率 56.76%、平均 +4.72%、最差 -18.27、worst MAE -20.12，只能 borderline research；REPAIR 全期 selected 3、胜率 33.33%、平均 -6.23%，失败；strict guard 全期 selected 23、胜率 60.87%、平均 +10.42%，但最差 -14.81、worst MAE -20.41，且 paper 样本明显矛盾，只能 borderline research。
+- 决策：当前没有任何主选/候选组合通过全年份扩样研究门槛；不得称为稳定上线，不得恢复正式股票槽。
+- 新规则：所有组合策略及格判断必须默认使用本地可用全年份范围；只看 2025/2026、近期、相邻小窗或单一年份的结论只能作为发现线索，不能作为上线依据。
+
+## 2026-06-29 组合样本脆弱性总决策
+
+- 研究问题：当前推进的组合策略是否本质上都样本过少，且依赖近期/精选历史窗口，一扩样就暴露失效。
+- 审计工件：`logs\research_combo_sample_fragility_audit_20260629.json`。
+- 判断：是，所有当前候选都样本受限；否，不能说所有工作都是错误。更准确的分类是：这些工作有效地产生了 discovery / rejection / capped research visibility 证据，但不足以构成 stable launch evidence。
+- 证据分层：TREND capped 仍有研究主线价值但不是稳定生产；REPAIR guarded complement 是当前较好的补充候选但依赖左尾行业剔除；replacement-event strict guard 扩样后非 Q3 明显失效，应降级/换源。
+- 决策：当前不存在稳定可上线组合；Daily Plan 正式股票槽继续受保护，研究面只能保留 capped / paper-only 可见。
+- 后续原则：不再把近期强窗口视为准上线证据。任何晋级必须先通过跨期、跨日期、跨标的、左尾和 adjacent/non-recent expansion-resilient gate。
+
+## 2026-06-29 replacement-event strict guard 扩样决策
+
+- 研究问题：`replacement_event_strict_quality_guard_v1` 的 adjacent-window 样本太少，继续生成后是否能降低 2025Q3 集中度并支撑 research combo 上线。
+- 生成证据：`trial-paper-replay` 在 `2025-09-22` 前 500 只生成 3 条 strict guard paper rows；在 `2026-02-27` 两段 cursor 生成 5 条；`2026-06-24` 两段扫描创建 0、命中 0。
+- 审计工件：`logs\replacement_event_strict_guard_generation_batch_audit_20260629.json`。候选 paper rows 增至 9，8 mature / 1 pending；非 2025Q3 样本增至 6，但只有 1 个 signal date。
+- 结果：全体 mature 8 条，managed win 37.5%，average +4.72%，worst -18.54%，20d average -2.41%，worst MAE -28.14。非 2025Q3 mature 5 条，managed win 20.0%，average -2.10%，20d average -4.97%，worst MAE -28.14。
+- 决策：扩样解决了“能不能生成”的问题，但没有解决“能不能上线”的问题；非 Q3 切片表现不足，`replacement_event_strict_quality_guard_v1` 继续 capped visible，不扩大 paper review，不恢复 stock slots。
+- 下一步：停止盲目继续扫 `2026-02-27`；若继续走 replacement-event lane，优先找新 source/window 或加入非 Q3 左尾排除诊断，再用 Daily Plan preview 验证，不把该批次当正式前向或生产证据。
+
+## 2026-06-29 replacement-event strict guard 相邻窗口 replay 决策
+
+- 研究问题：`replacement_event_strict_quality_guard_v1` 已因 2025Q3 集中度被限制扩张，是否能通过系统 paper replay 在非 2025Q3 窗口生成可复核样本。
+- 代码决策：补齐该候选的可执行 filter spec，使它不只是 artifact-backed 可见候选，也能被 `trial-paper-replay` / `offline-selected-paper-replay` 匹配。
+- 证据：coverage diagnostic 显示 post-2025Q3 离线入选只有 1 个、paper 覆盖 0；随后 `logs\replacement_event_strict_guard_adjacent_offline_replay_20260629.jsonl` 将该样本写入 paper observation。
+- 审计工件：`logs\replacement_event_strict_guard_adjacent_window_replay_audit_20260629.json`。`2026-02-27 / 002384 东山精密` 覆盖率 100%，paper outcome 已 mature，managed return +40.06%，20d +19.99%，MAE -1.81，exit=`TAKE_PROFIT_1`。
+- 决策：相邻窗口 replay 管道已打通，但样本数仍只有 1，不能解除 quarter concentration blocker，不能扩大 paper review 或恢复股票槽。
+- 下一步：继续生成非 2025Q3 / 2026Q2 相邻窗口 replay 覆盖，或寻找新 source；不要把这个单样本胜利当成正式前向或生产证据。
+
+## 2026-06-29 replacement-event strict guard 稳健性决策
+
+- 研究问题：已接入 Daily Plan 的 `replacement_event_strict_quality_guard_v1` 是否足够稳健，可以扩大 paper-only review 或推进 stock-slot restore。
+- 证据工件：`logs\replacement_event_strict_quality_guard_robustness_audit_20260629.json` 与 `logs\replacement_event_adjacent_window_source_scan_20260629.json`。
+- 保留理由：base 指标仍强，selected 12 / 11 dates / 12 symbols，managed win 66.67%，average +15.30%，worst -8.12%，worst MAE -11.12；replacement comparable events 16，helpful 87.5%，average advantage +14.96，harmful rate 12.5%。
+- 限制理由：季度集中明显，top quarter=`2025Q3`，share 91.67%，robustness blocker=`top_quarter_share_lte60`。留一日期只有 1 个失败场景，但排除 `2025-07-15` 后 win 58.33%、worst MAE -14.33，说明左尾仍需监控。
+- 相邻来源扫描：当前库内没有通过 adjacent-window gate 的来源。strict guard 的 non-2025Q3 样本只有 1 个且 0 events；WEAK non-2025Q3 虽有 18 events / helpful 77.78% / advantage +7.59，但 selected win 50.0%、average +2.29、worst -14.44、worst MAE -18.03。
+- 决策：保持 `replacement_event_strict_quality_guard_v1` 在 Daily Plan `RESEARCH_PAPER_ONLY` review surface 可见且 capped，不扩大，不恢复股票槽。下一步不是继续调阈值，而是生成相邻窗口 replay 覆盖或寻找新的 source/window。
+- 边界：仍不是 production、formal forward、real trade、auto order 或 stock-slot restore。
+
+## 2026-06-29 replacement-event strict quality guard 审计与接入决策
+
+- 研究问题：`replacement_event_strict_quality_guard_v1` 在 selected-quality probe 中通过后，是否也通过覆盖/左尾审计，并能进入 Daily Plan paper-only replacement-event review surface。
+- 证据工件：`logs\replacement_event_strict_quality_guard_coverage_left_tail_audit_20260629.json`；来源仍是 `HISTORICAL_REPLAY_RESEARCH_ONLY`。
+- 结果：selected 12 samples / 11 signal dates / 12 symbols，managed win 66.67%，managed average +15.30%，managed worst -8.12%，20d worst -8.12%，worst MAE -11.12；replacement comparable events 16，helpful 87.5%，average advantage +14.96，harmful event rate 12.5%，blockers=[]。
+- 决策：审计通过，`replacement_event_strict_quality_guard_v1` 进入 Daily Plan `RESEARCH_PAPER_ONLY` replacement-event review surface，作为当前 replacement/redo lane 的最强候选之一。
+- 接入事实：真实 `research_selection_downshift_preview(2026-06-26 / 2026-06-29)` 保持 formal stock slots=0 / cash reserve=4，但 replacement research candidates 首位为 `replacement_event_strict_quality_guard_v1`，slot review 带 16 个 comparable replacement events 与 2-slot paper policy。
+- 边界：该接入只解决“研究面可见/可审计/可复盘”；不能恢复股票槽，不能标记 production/formal-forward/real-trade，不能自动下单。
+- 下一步：用该候选作为 replacement-event review 主线，做相邻窗口或更宽 source 的复核；若左尾或事件质量衰减，则降级回 TREND capped 2-slot + REPAIR guarded complement。
+
+## 2026-06-29 replacement-event selected-quality guard 决策
+
+- 研究问题：replacement-event 框架的事件数/替换优势已经足够，但 selected win 不达标，能否用组合质量 guard 同时保住 selected quality 与 replacement-event 证据。
+- 证据工件：`logs\replacement_event_selected_quality_guard_probe_20260629.json`；交接包：`logs\replacement_event_selected_quality_guard_review_package_20260629.json`。
+- 通过候选：`replacement_event_strict_quality_guard_v1`，基于 `COMBINED / route_aware / max4 / daily3`，先过滤 `rps_fast>=85`、`sector_strength>=0.45`、`price_position_60<=0.88`、`smooth_momentum_25d_r2>=0.20`。
+- 指标：input 169 samples，selected 12 samples，managed win 66.67%，managed average +15.30%，replacement comparable events 32，helpful rate 87.5%，average replacement advantage +14.96，gate PASS。
+- 结论：该 guard 使 replacement-event 通道从“selected quality blocked”推进到 paper-only replacement-event review candidate。仍不能恢复股票槽，因为这是 historical replay / research-only evidence，尚未映射成 formal holding replacement evidence。
+- 下一步：对 `replacement_event_strict_quality_guard_v1` 做 focused coverage/left-tail audit，或接入 paper-only replacement-event review surface；同时保留 TREND/REPAIR research surface。
+
+## 2026-06-29 replacement-event execution framework 决策
+
+- 研究问题：在 WEAK capacity benchmark 与 WEAK/TREND hybrid 未通过后，是否能通过更宽的 execution framework 让 replacement-event 证据达标。
+- 计划工件：`logs\daily_research_online_plan_20260629.json` 固化今日安排：维护 TREND/REPAIR paper-only research surface，同时推进 replacement-event framework。
+- 证据工件：`logs\replacement_event_execution_framework_probe_20260629.json`。
+- 结果：best variant=`combined__route_aware__max4_daily3`，comparable replacement events=538，helpful rate 83.27%，average replacement advantage +13.48，selected average +2.00，但 selected win 49.30%，未过 selected win >=60 门槛。
+- 决策：当前执行框架不是事件不足，而是入选质量不足。不能凭高 event count/high advantage 恢复股票槽；下一步必须加入 selected-quality guard 或换新的 execution-visible source/event rule。
+- 失败边界：继续扩 max_positions/daily_limit 或继续单一 REPAIR/TREND/WEAK 阈值调参都不是最短路径；若下一轮 selected win 仍不能提高到 >=60，应直接转向新 source/rule。
+
+## 2026-06-29 Daily Plan guarded REPAIR complement 接入决策
+
+- 研究问题：`repair_combo_guard_cyclical_transport_composite_v1` 已通过 comparison package 后，是否应进入 Daily Plan preview/audit 的实际候选列表。
+- 结论：应进入，但只作为 `RESEARCH_PAPER_ONLY` / `EXPAND_SAMPLE` 的 guarded capped complement。TREND capped 仍是 primary/broader mainline。
+- 接入证据：`ResearchWorkspaceService._with_artifact_backed_guarded_candidates()` 读取 `logs\daily_plan_research_surface_guarded_candidate_comparison_20260629.json`；`DailyPlanService._replacement_research_comparison_slot_review()` 读取嵌套 `comparison.repair_guarded_complement` 的 slot review。
+- 真实 preview 验证：`2026-06-26` signal / `2026-06-29` trade 下 formal selected_stock_slots=0、cash_reserve_slots=4；candidate list 中新 REPAIR guarded complement 可见，win 80.0%、average +9.105%、worst MAE -11.04、gate PASS，且 `safe_to_trade=false`、`places_order=false`。
+- 决策边界：这是研究面上线/可审计可见，不是 production、formal forward、real trade、auto order 或 stock-slot restore。下一条替代/重做通道继续转向 replacement-event-capable framework。
+
+## 2026-06-29 Daily Plan guarded comparison package 决策
+
+- 研究问题：REPAIR 组合级左尾 guard 通过 paper combo gate 后，是否可以进入 Daily Plan research surface 的可审计并列评审包。
+- 证据工件：`logs\daily_plan_research_surface_guarded_candidate_comparison_20260629.json`。
+- 结论：可以进入 `RESEARCH_PAPER_ONLY` comparison/review package。TREND 仍是 primary/broader mainline；REPAIR guarded complement 是第二候选，用于补充比较，不替代 TREND，也不恢复股票槽。
+- REPAIR guarded candidate：`repair_combo_guard_cyclical_transport_composite_v1`，保留 `周期资源 / 公用运输 / 综合行业`，排除 `先进制造` 左尾簇；recommended/max research slots=2。
+- 指标：active 15 samples / 10 dates / 13 symbols，win 80.0%，average +9.11，worst -7.00，worst MAE -11.04；cash-adjusted win 80.0%，average +3.41，worst -3.50；paper combo gate blockers=[]。
+- 决策边界：该工件只是可审计研究面 comparison package，不是 production、formal forward、real trade、auto order 或 stock-slot restore。
+- 下一步：Daily Plan research preview/audit 可以读取该 guarded comparison package 作为 REPAIR capped complement 的纸面评审证据；正式恢复仍等待 formal holding replacement evidence。
+
+## 2026-06-29 REPAIR 组合级左尾 guard 决策
+
+- 研究问题：REPAIR 2-slot 组合收益接近可用，但 worst MAE=-21.73 阻断；是否存在组合级、可解释的左尾 guard，能保住收益/胜率并通过 paper combo gate。
+- 证据工件：`logs\repair_portfolio_left_tail_guard_probe_20260629.json`。
+- 左尾来源：REPAIR 全量 32 samples 中 MAE<-13 共 4 条，集中在 `先进制造`；该 sector 7 samples 中 4 条 MAE<-13。`周期资源` 16 samples，win 81.25%，average +9.14，worst MAE -11.04，0 条 MAE<-13。
+- 最佳方案：`cyclical_or_transport_or_composite`，只保留 `周期资源 / 公用运输 / 综合行业`，每 signal_date 最多 2 个研究槽。
+- 结果：selected 15 samples / 10 signal dates / 13 symbols，win 80.0%，average +9.11，worst -7.00，worst MAE -11.04；cash-adjusted win 80.0%，average +3.41，worst -3.50。
+- Gate：active sample/date/symbol、active win/average/worst/worst MAE、cash-adjusted average/worst 全部通过。
+- 决策：该 guard 通过 `RESEARCH_PAPER_ONLY` 组合评审 gate，可作为 REPAIR capped complement 的 paper combo candidate；但它不是正式持仓替换证据，不能恢复股票槽。
+- 下一步：把它与 TREND capped 2-slot 做 Daily Plan research surface comparison/review package；正式恢复仍等待 mapped/formal holding replacement evidence。
+
+## 2026-06-29 新来源库存与组合执行框架决策
+
+- 研究问题：WEAK+TREND hybrid 关闭后，当前 DB 是否存在新的 replacement-event source，或能否用不同 portfolio execution framework 推进 `RESEARCH_PAPER_ONLY` 组合。
+- 新来源库存：`logs\replacement_new_source_inventory_20260629.json`。当前规则下 `HISTORICAL_REPLAY` 只有 TREND_PULLBACK 达到 source candidate 级别；WEAK_SUPPORT_RECLAIM 胜率 55.56% 但平均收益 +1.63，不足；没有第三个足够强的历史 replay source。
+- 组合框架工件：`logs\research_portfolio_execution_framework_probe_20260629.json`。该工件修正了 REPAIR paper 读取方式，使用 `origin=PAPER_OBSERVATION`、`paper_observation.trial_candidates[].candidate_key` 和 `RecommendationOutcomeRecord.details_json.managed_exit`。
+- 源质量：TREND broad guard source 114 samples / win 65.79% / average +7.49，但 worst return -17.49、worst MAE -24.54；REPAIR paper source 32 samples / win 65.63% / average +5.74，worst return -7.00，但 worst MAE -21.73。
+- 最佳组合：`repair_2_only` active 19 samples / win 63.16% / average +5.71 / worst -7.00 / worst MAE -21.73；cash-adjusted win 66.67% / average +2.26 / worst -3.50。仍被 `active_win_lt65` 和 `active_worst_mae_below_minus13` 阻断。
+- 决策：当前库内新来源不足，portfolio execution framework 接近但未过组合 gate；不恢复股票槽，也不把 REPAIR 2-slot 系统化为更高等级。
+- 下一步：保持 TREND capped `RESEARCH_PAPER_ONLY` 在线；替代/重做通道转向 REPAIR 组合级左尾 guard 或库外/新生成候选源，避免再围绕 WEAK/TREND/REPAIR 单阈值内卷。
+- 边界：historical replay / paper observation diagnostics only；不 production、不 formal forward、不实盘、不自动交易。
+
+## 2026-06-29 hybrid holding replacement 决策
+
+- 研究问题：WEAK capacity benchmark 已有 8 个 executed comparable events；加入 TREND-guided positive visible source 或结构 guard，能否达到 >=10 events 且同时保住 selected win/return、opportunity cost、helpful rate 和 replacement advantage。
+- 证据工件：`logs\hybrid_holding_replacement_probe_20260629.json` 与 `logs\hybrid_holding_replacement_guard_probe_20260629.json`。
+- 基准：WEAK `return_capture / replace_cyclical_capacity_bucket / max4 daily3`，selected 42，win 61.90%，average +2.06，opportunity acceptable，executed comparable events=8，helpful 87.5%，average replacement advantage +6.25。
+- 宽 hybrid 结论：`hybrid_positive_source_capacity` 把 executed comparable events 提高到 25，helpful 72.0%，average replacement advantage +5.64；但 selected win 只有 54.79%，opportunity cost high。说明执行事件数可以放大，但组合选择质量下降。
+- 结构 guard 结论：最佳 `trend_sector_strength_only_exclude_fast90__positive_capacity` 的 selected win 70.59%、average +6.06、helpful 80.0%、average replacement advantage +8.98；但 executed comparable events 只有 5，opportunity 样本不足。说明高质量子集仍太薄。
+- 决策：不系统化当前 hybrid restore。它没有同时满足 executed events>=10、selected win>=60、selected average>=2、helpful>=70、average replacement advantage>=5、opportunity acceptable。
+- 下一步：保留 TREND capped 2-slot 研究在线；replacement-event 方向应切换到新的候选源或不同组合执行框架，而不是继续 WEAK/TREND source tag 阈值微调。
+- 边界：historical replay diagnostics only；不 production、不 formal forward、不实盘、不自动交易、不恢复股票槽。
+
+## 2026-06-29 最高目标修正决策
+
+- 问题：当前最高目标“推动一个研究组合上线；失败、被阻断的研究组合进行重做，或找到更强替代组合”是否需要修正。
+- 决策：需要小幅修正，不需要推翻。修正后的目标是双轨：第一轨，最快把最强可用组合推到 Daily Plan `RESEARCH_PAPER_ONLY` 可见/可审计 research surface；第二轨，对失败/阻断袖子，只做能改善组合级收益、胜率、左尾、互补性、样本成熟速度或 replacement-event 证据的重做，否则直接替换。
+- 当前证据：TREND capped 2-slot 已是当前 research-paper 主线；REPAIR split 是 capped cash-slot / complement candidate；formal selected_stock_slots 仍为 0，cash_reserve_slots 为 4。
+- 不能修正为：为了快速上线而把 historical/paper evidence 说成 formal-forward、production 或 real-trade proof；也不能为了“重做”继续调已经两轮不改善的单阈值袖子。
+- 下一推进重点：从“候选筛选阈值”转到“replacement-event-capable source/framework”。优先跑 hybrid source/framework probe：WEAK capacity benchmark + TREND-guided positive visible source 或新的非 REPAIR source。
+- 通过门槛：executed comparable events>=10、selected win>=60、selected average>=2、helpful>=70、average executed advantage>=5，同时保留 opportunity cost、left-tail、slot-fill 边界；未过门槛前只保留 `RESEARCH_PAPER_ONLY`。
+
+## 2026-06-29 broader holding replacement 框架决策
+
+- 研究问题：旧阻断窗口 TREND/REPAIR replay 降级后，下一步应沿哪条更大 replacement-event / holding-replacement 框架推进，才能最接近 Daily Plan research trial / 股票槽恢复门槛。
+- 证据工件：`logs\broader_holding_replacement_framework_audit_20260629.json`。
+- 当前 benchmark：WEAK `return_capture / replace_cyclical_capacity_bucket / max4 daily3`，selected 42，win 61.90%，average +2.06，opportunity acceptable，executed comparable events=8，helpful 87.5%，average executed advantage +6.25。
+- 未过门槛：没有任何框架达到 >=10 executed comparable events；因此不恢复股票槽，也不宣称 production/formal-forward。
+- TREND 的价值：不是当前执行框架，而是 source/feature guidance。TREND positive pool 大，`hold_until_exit` 有 152 comparable events / helpful 73.03% / average advantage +9.81；正向可见特征包括低波 0.25..0.35、sector_strength>=0.75、rps_fast_delta 3..10。但现有 TREND 执行规则只产 0-4 个 executed events，selected win 不够。
+- 决策：下一步做 hybrid source/framework probe：以 WEAK capacity benchmark 为基线，尝试引入 TREND-guided positive visible source 或新的非 REPAIR 候选源，而不是继续 capacity grid、旧窗口 cursor 或 REPAIR 阈值。
+- 研究 gate：目标是 executed events>=10、selected win>=60、selected average>=2、helpful>=70、average executed advantage>=5；未满足前仍是 `RESEARCH_PAPER_ONLY` / diagnostics only。
+
+## 2026-06-29 旧阻断窗口多日期 replay 转向决策
+
+- 研究问题：在旧阻断窗口 `2026-04-22..2026-06-24` 中继续逐 cursor 扫 TREND/REPAIR，是否能形成足够 mapped replacement events，还是应停止该路径并转向更大的持仓替换机制。
+- 结果：不能继续作为主路径。`logs\old_blocked_window_multi_date_replay_decision_20260629.json` 汇总 REPAIR 4 批 / 1520 eligible / 3 个日期，只命中 1 条；TREND 3 批 / 1000 eligible / 2 个日期，命中 0。
+- 质量：REPAIR 唯一命中行 `2026-05-11 / 000509 华塑控股` 已成熟，managed return=-6.99%、exit=`STOP_LOSS`、MAE=-7.58%，虽然 20d return=+10.10%，但研究管理退出仍亏损。
+- 阻断项：`repair_old_window_matched_lt3`、`repair_old_window_win_lt50`、`repair_old_window_average_not_positive`、`trend_old_window_no_coverage`。
+- 决策：旧窗口 targeted replay 只作为诊断保留，不再逐 cursor 扫描作为恢复股票槽主线。下一步必须转向 broader replacement-event / execution-visible holding replacement framework，用已有正向 candidate-vs-holding pools 设计可执行替换规则。
+- 边界：保留 TREND/REPAIR capped `RESEARCH_PAPER_ONLY` 可见/可复盘；不 production、不 formal forward、不实盘、不自动交易、不恢复股票槽。
+
+## 2026-06-29 旧阻断窗口定向 replay 决策
+
+- 研究问题：当前 TREND/REPAIR 候选能否在旧袖子阻断窗口 `2026-04-22..2026-06-24` 直接产生可映射的 replacement-event 候选，从而支持恢复股票槽。
+- TREND 结论：暂不能。`logs\trend_old_blocked_window_trial_replay_probe_20260629.jsonl` 在 `2026-05-11` 扫描 580 个 eligible symbols，`matched=0`、`created=0`，不能用该日期证明 TREND 可替换旧阻断袖子。
+- REPAIR 结论：覆盖链路可产样，但不能恢复槽位。`logs\repair_old_blocked_window_trial_replay_probe_20260629.jsonl` 在 `2026-05-11` 扫描 320 个 eligible symbols，产出 1 条带 base split 与 rpsfast-exclusion key 的 `PAPER_OBSERVATION`。
+- 质量审计：`logs\old_blocked_window_repair_trial_replay_probe_audit_20260629.json` 显示新增 `000509` 已成熟，managed return=-6.99%、exit=`STOP_LOSS`、MAE=-7.58%、20d return=+10.10%。这说明 20d 路径有弹性，但研究管理退出仍亏损。
+- 决策：旧窗口定向 replay 应继续作为 replacement-event 覆盖路径，但 REPAIR 单点样本不支持股票槽恢复，也不支持继续围绕 rps/lowvol 阈值内卷。下一步必须换旧窗口日期/游标或切换更强替代来源/持仓替换机制。
+- 边界：historical `trial-paper-replay` / `PAPER_OBSERVATION` only；`safe_to_trade=false`、`forward_validation_eligible=false`；不 production、不 formal forward、不实盘、不自动交易、不恢复股票槽。
+
+## 2026-06-29 replacement-event capable source 覆盖决策
+
+- 研究问题：REPAIR 阈值修复降级后，当前 TREND/REPAIR/WEAK 候选能否直接映射替换被成熟门禁阻断的旧 `DEFENSIVE_REPLACEMENT` / `SECTOR_ROUTE` 样本。
+- 结论：不能直接宣称 replacement-event restore。严格同日映射和 ±20 日近邻映射均 event_count=0；证据分别见 `logs\replacement_event_capable_same_date_mapping_audit_20260629.json` 与 `logs\replacement_event_capable_near_date_mapping_audit_20260629.json`。
+- 关键原因：旧阻断袖子样本集中在 `2026-04-22..2026-06-24`，而当前 TREND/REPAIR 候选 replay 没有覆盖这个窗口；`logs\replacement_event_source_date_coverage_audit_20260629.json` 显示 TREND best candidate key 旧窗口覆盖为 0，REPAIR split base 80d 覆盖仅 7.69%。
+- WEAK 反例：WEAK paper 旧窗口 80d 覆盖 100%，但 average +3.51、worst MAE -21.02，说明“日期覆盖够”不等于“可恢复槽位”。
+- 决策工件：`logs\replacement_event_capable_source_decision_20260629.json`，decision=`TARGETED_REPLAY_ON_OLD_BLOCKED_SLEEVE_WINDOW_REQUIRED_BEFORE_REPLACEMENT_EVENT_RESTORE_CLAIM`。
+- 决策：下一步必须在旧袖子阻断窗口 `2026-04-22..2026-06-24` 定向补 TREND/REPAIR 候选 replay/coverage，拿到 >=10 mapped/executed events、helpful>=70%、average advantage>=5%、worst advantage>-10、candidate worst MAE>=-13 后，才可讨论恢复股票槽。
+- 边界：read-only historical diagnostics；不 production、不 formal forward、不实盘、不自动交易、不恢复股票槽。
+
+## 2026-06-29 REPAIR rps_fast exclusion 更宽覆盖转向决策
+
+- 研究问题：`rps_fast>=90` 排除候选在单日 probe 通过后，是否能在更宽 REPAIR paper 覆盖中修复左尾并继续作为阈值修复主线。
+- 结论：不能继续阈值修复。`logs\repair_split_rpsfast_exclusion_wider_existing_paper_coverage_audit_20260629.json` 显示新 target filter 有 27 samples / 11 signal dates / 22 symbols，win 74.07%，average +7.37，但 worst MAE=-21.73，左尾 gate 未过。
+- 关键反证：最差左尾来自 `2026-05-11 / 600884 杉杉股份`，rps_fast=87.79，不属于 `rps_fast>=90` 排除范围；说明该排除只解决早先 high-fast-RPS 局部风险，不能修复 REPAIR 更宽左尾。
+- 转向工件：`logs\repair_split_rpsfast_exclusion_wider_coverage_pivot_decision_20260629.json`，decision=`DOWNGRADE_REPAIR_RPSFAST_THRESHOLD_REPAIR_AND_PIVOT_TO_REPLACEMENT_EVENT_CAPABLE_SOURCE`。
+- 决策：REPAIR split 保留为 capped `RESEARCH_PAPER_ONLY` cash-slot research evidence，但停止继续 rps/lowvol 单阈值修补。下一步必须改变 source/framework：优先 replacement-event-capable source 或 mapped holding-replacement events，而不是再筛一个 REPAIR 阈值。
+- 边界：不 production、不 formal forward、不实盘、不自动交易、不恢复股票槽；TREND capped 2-slot 仍是当前 research-paper mainline。
+
+## 2026-06-29 REPAIR split rps_fast exclusion replay probe 决策
+
+- 研究问题：`rps_fast>=90` 排除候选是否能真实进入 Daily Plan `PAPER_OBSERVATION`，并在同一 replay 日期上排除 high-fast-RPS 风险样本。
+- 结论：probe 通过。`logs\repair_split_rpsfast_exclusion_guarded_trial_replay_probe_audit_20260629.json` 的决策为 `REPAIR_SPLIT_RPSFAST_EXCLUSION_GUARDED_TRIAL_REPLAY_PROBE_PASSED`，blockers=[]。
+- 证据：`2025-12-02` replay matched=3，base split selection_count=3，新 candidate selection_count=2；DB 中新 candidate key 持久化到 2 条 paper rows。
+- 局部质量：新 candidate probe 2 samples / win 100.0% / average +12.60 / worst +12.60 / worst MAE -6.62；两条均为 `TAKE_PROFIT_1`。
+- 排除证据：当日 `000659 珠海中富` rps_fast=90.92，只保留 base split key，未带新 candidate；`high_fast_rps_with_target_count=0`。
+- 决策：该候选通过链路验证，可以进入更宽 coverage/replay 汇总；但 probe 只有单日期 2 条，不能视为股票槽恢复证据。更宽样本若不能保持 win>=70、average>=6、worst>-10、worst MAE>=-13，则停止 REPAIR 阈值修复并转向 mapped holding-replacement events 或新候选源。
+- 边界：historical Daily Plan trial-paper-replay / `PAPER_OBSERVATION` only；不 production、不 formal forward、不实盘、不自动交易、不恢复股票槽。
+
+## 2026-06-29 REPAIR split rps_fast>=90 guarded candidate 决策
+
+- 研究问题：上一轮 `rps_fast>=90` 排除 replay 是否足以从人工日志晋级为系统内可见的 guarded Daily Plan research replay candidate。
+- 结论：可以。`logs\repair_split_rpsfast_exclusion_promotion_audit_20260629.json` 的决策为 `REPAIR_SPLIT_RPSFAST_EXCLUSION_VISIBLE_FOR_GUARDED_RESEARCH_REPLAY`，candidate_visible=true，trial_strategy_keys=`["REPAIR_STRONG_LOWVOL_RECLAIM"]`。
+- 证据：新 candidate 使用 `repair_strong_lowvol_split_reclaim_v1_exclude_rpsfast_gte90_candidate`，保留集 23 samples / 9 signal dates / 19 symbols，win 82.61%，average +9.02，worst return -7.00，worst MAE -12.50，blockers=[]。
+- 风险控制：过滤 spec 在基础 REPAIR split 条件上额外排除 `rps_fast>=90`；测试确认 `rps_fast=91` 即使满足先进制造/慢 RPS/低波条件也不会匹配。
+- 决策：该候选进入一次 guarded Daily Plan trial-paper-replay 验证；这不是生产晋级，也不是正式前向或实盘证据。若新 replay 不能保持 win>=70、average>=6、worst>-10、worst MAE>=-13，则停止 REPAIR 阈值修复并转向 mapped holding-replacement events 或新候选源。
+- 边界：`safe_to_trade=false`、`forward_validation_eligible=false`、`creates_position=false`、`places_order=false`、`full_slot_restore_supported=false`。
+
+## 2026-06-29 REPAIR split rps_fast>=90 排除 replay 决策
+
+- 研究问题：`rps_fast>=90` 这个更窄结构排除能否修复 REPAIR wider-date 左尾，同时保留足够样本、收益和胜率。
+- 结论：可以进入一次 guarded spec/replay 验证。`logs\repair_split_rpsfast_gte90_exclusion_replay_20260629.json` 的决策为 `REPAIR_SPLIT_RPSFAST_GTE90_EXCLUSION_REPLAY_READY_FOR_GUARDED_SPEC`。
+- 证据：排除后保留 23 samples / 9 signal dates，win 82.61%，average +9.02，worst return -7.00，worst MAE -12.50；样本、日期、收益、胜率、左尾 gate 全部通过。
+- 剔除影响：剔除 2 samples / 2 signal dates，包含唯一 MAE<-13 样本；相比排除整个 `先进制造`，`rps_fast>=90` 杀伤更小。
+- 决策：REPAIR 继续保留，但只能做一次 guarded structural replay。若新 replay 未能保持 win>=70、average>=6、worst>-10、worst MAE>=-13，立即停止 REPAIR 阈值修复并转向 mapped holding-replacement events 或新候选源。
+- 边界：read-only historical paper diagnostic；不 production、不 formal forward、不实盘、不自动交易、不直接恢复股票槽。
+
+## 2026-06-29 REPAIR split context v2 左尾决策
+
+- 研究问题：上一轮 REPAIR left-tail diagnostic 的 context gap 是否真实阻断结构修复；若用 DB `strategy_context`，是否存在非日期结构排除候选。
+- 结论：存在可重放的非日期结构排除候选。`logs\repair_split_wider_date_left_tail_slice_v2_20260629.json` 的决策为 `REPAIR_SPLIT_CONTEXT_V2_HAS_NON_DATE_EXCLUSION_FOR_REPLAY`。
+- 证据：DB `features_json.strategy_context` 覆盖 25/25，explicit artifact context 只覆盖 12/25；基础行业、RPS、低波字段可从 DB 审计。
+- 最强排除：排除 `sector_group=先进制造` 后剩余 21 samples / 9 signal dates，win 85.71%，average +9.61，worst return -7.00，worst MAE -12.50，gate passed，但杀伤 4 条，可能过宽。
+- 更窄排除：排除 `rps_fast>=90` 后剩余 23 samples / 9 signal dates，win 82.61%，average +9.02，worst return -7.00，worst MAE -12.50，gate passed；它更适合作为下一轮 guarded replay 候选。
+- 决策：REPAIR 保留为可修复 replacement lane；下一步只能做一次结构排除 replay，优先 `rps_fast>=90`。若该 replay 不能改善左尾/维持收益胜率，按节奏规则降级并转向 mapped holding-replacement events 或新候选源。
+- 边界：read-only historical paper diagnostic；不 production、不 formal forward、不实盘、不自动交易、不直接恢复股票槽。
+
+## 2026-06-29 REPAIR split wider-date 左尾切片决策
+
+- 研究问题：REPAIR wider-date worst MAE=-15.12 是分散左尾，还是单点结构风险；是否存在不靠单一阈值内卷的修复路径。
+- 结论：左尾集中在单点，但当前证据不足以直接晋级。`logs\repair_split_wider_date_left_tail_slice_20260629.json` 的决策为 `REPAIR_SPLIT_LEFT_TAIL_HAS_STRUCTURAL_EXCLUSION_CANDIDATE_FOR_REPLAY`。
+- 证据：MAE<-13 只有 `2025-05-16 / 002708 光洋股份` 1 条；排除该信号日后剩余 24 samples / 9 signal dates，win 83.33%，average +9.17，worst return -7.00，worst MAE -12.50，cash-slot gate 可过。
+- 不能直接采用的原因：排除单一日期不是可泛化策略规则；v2 诊断后确认 DB 基础 context 覆盖充分，因此下一步应使用非日期结构排除候选，而不是日期过滤。
+- 决策：REPAIR 不降级为失败，但也不能晋级为恢复股票槽候选。下一步只能二选一：补 context persistence 后重跑结构排除，或转向 mapped holding-replacement events / 新候选源；禁止继续围绕低波/RPS 单阈值调参。
+- 边界：read-only historical paper diagnostic；不 production、不 formal forward、不实盘、不自动交易、不直接恢复股票槽。
+
+## 2026-06-29 REPAIR split wider-date cash-slot gate 刷新决策
+
+- 研究问题：REPAIR wider-date replay 的 MAE 是否只是审计字段缺失，还是实际左尾未过。
+- 结论：实际左尾未过。`logs\repair_split_wider_date_cash_slot_gate_refreshed_20260629.json` 直接从 `RecommendationOutcomeRecord.mae_pct` / `mfe_pct` 读取，decision=`REPAIR_SPLIT_WIDER_DATE_CASH_SLOT_GATE_REVIEW_REQUIRED`。
+- 收益证据：25 samples / 25 mature / 10 signal dates；win 80.0%，average +8.52，worst return -7.00，helpful vs cash 80.0%，说明 REPAIR 仍有研究价值。
+- 左尾证据：worst MAE=-15.12，低于 -13 门槛；capped 2-slot selected 15 samples 也同样 worst MAE=-15.12。主要风险样本为 `2025-05-16 / 002708 光洋股份`，managed return -7.00，MAE -15.12。
+- 决策：REPAIR split 从“可晋级 cash-slot replacement”改为“收益胜率强但左尾待修的 capped research candidate”。不得作为 formal stock-slot restore candidate；下一步只能做左尾切片诊断、MAE 过滤规则或 mapped holding-replacement event，而不是继续扩单一阈值。
+- 边界：historical paper replay only；不 production、不 formal forward、不实盘、不自动交易、不直接恢复股票槽。
+
+## 2026-06-29 REPAIR split wider-date replay 决策
+
+- 研究问题：REPAIR split 的 3-date cash-slot gate 通过后，扩到更多 Daily Plan paper replay 日期是否仍保持组合级胜率和收益。
+- 结论：支持继续作为 capped `RESEARCH_PAPER_ONLY` cash-slot replacement candidate，但左尾 MAE 需要补充复算。`logs\repair_split_wider_date_replay_audit_20260629.json` 的决策为 `REPAIR_SPLIT_WIDER_DATE_REPLAY_SUPPORTS_RESEARCH_CASH_SLOT_CANDIDATE_WITH_MAE_REVIEW_PENDING`。后续刷新已确认 MAE 实际未过，见 `logs\repair_split_wider_date_cash_slot_gate_refreshed_20260629.json`。
+- 证据：当前 DB 中 `repair_strong_lowvol_split_reclaim_v1` 已有 25 paper samples / 25 mature / 10 signal dates；managed win 80.0%，average +8.52，worst -7.00。相比上一轮 11 samples / 3 signal dates，scope 明显扩大，收益和胜率仍高于 gate。
+- 修正：Daily Plan outcome 的 MAE/MFE 存在 `RecommendationOutcomeRecord` 列，不在 `details_json` 内；刷新后 worst MAE=-15.12，左尾 gate 未过。
+- 决策：REPAIR split 继续保留为 TREND 之外最强 replacement lane；下一步优先刷新 cash-slot replacement gate / TREND comparison，并补 MAE 复算或持仓替换事件，不再继续低波/RPS 单阈值扩张。
+- 边界：historical paper replay only；不 production、不 formal forward、不实盘、不自动交易、不直接恢复股票槽。
+
+## 2026-06-29 REPAIR split cash-slot replacement gate 决策
+
+- 研究问题：REPAIR split 已进入 Daily Plan research surface 并通过 capped 2-slot review，是否可以从“候选对比”晋级为替代现金槽的 research-paper 候选。
+- 结论：可以晋级为 capped `RESEARCH_PAPER_ONLY` cash-slot replacement review 候选，但不能恢复正式股票槽。`logs\repair_split_replacement_event_gate_20260629.json` 的决策为 `REPAIR_SPLIT_CASH_SLOT_REPLACEMENT_GATE_PASSED_FORMAL_HOLDING_REPLACEMENT_PENDING`。
+- 全样本证据：11 cash-slot replacement events / 3 signal dates，helpful rate 90.91%，average advantage vs cash +9.87，worst advantage -7.00，worst MAE -7.73，全部 cash-slot gate 通过。
+- 2-slot 证据：selected 6 events / 3 signal dates，helpful rate 83.33%，average advantage +9.33，worst advantage -7.00，worst MAE -7.73，支持 capped 2-slot research review。
+- 阻断点：formal holding replacement events=0，没有真实/正式持仓替换映射，也没有 formal forward 样本。因此该结果不能被解释为 stock-slot restoration 或 production readiness。
+- 决策：REPAIR split 是当前 TREND 之外最强的 cash-slot replacement research candidate；下一步应做 wider-date replay 或 mapped holding-replacement events，而不是继续调 REPAIR split 单一阈值。
+- 边界：historical Daily Plan trial paper replay only；不 production、不 formal forward、不实盘、不自动交易、不直接恢复股票槽。
+
+## 2026-06-29 Daily Plan 多研究候选同屏决策
+
+- 研究问题：TREND 已是当前 `RESEARCH_PAPER_ONLY` 主线，REPAIR split 通过 capped 2-slot review 后，是否应进入 Daily Plan research surface 同屏比较。
+- 结论：应进入同屏，但只作为 capped complement，不替代 formal selection。`logs\daily_plan_research_surface_trend_repair_candidates_20260629.json` 显示正式选择仍为 0 stock / 4 cash，候选列表包含 TREND 与 REPAIR。
+- 聚焦对比：`logs\daily_plan_research_surface_capped_candidate_comparison_20260629.json` 的决策为 `DAILY_PLAN_RESEARCH_SURFACE_SHOWS_TREND_PRIMARY_AND_REPAIR_CAPPED_COMPLEMENT`。
+- 证据：REPAIR 2-slot 相比 TREND 2-slot，win 高 +11.90pct、average 高 +0.23、worst 好 +3.10、worst MAE 好 +4.74；TREND 仍有更宽的 10-date offline-selected scope，REPAIR 只有 3 个 signal dates。
+- 决策：Daily Plan preview 应保留主候选字段用于兼容，同时暴露 `replacement_research_trial_candidates` 列表用于研究评审。下一步不再扩 REPAIR 阈值，优先跑 replacement-event gate 或 UI/API 同屏审阅。
+- 边界：research-surface comparison only；不 production、不 formal forward、不实盘、不自动交易、不直接恢复股票槽。
+
+## 2026-06-29 REPAIR split capped 2-slot 决策
+
+- 研究问题：REPAIR split 通过跨日期 paper review 后，是否足以作为非 TREND replacement lane 占用 capped research slots。
+- 结论：支持 capped 2-slot `RESEARCH_PAPER_ONLY` review 候选，但不支持正式 4 槽恢复。`logs\repair_split_slot_impact_review_20260629.json` 的 selected 2-slot 无 blockers。
+- 2-slot 证据：selected 6 samples / 3 signal dates，active win 83.33%，average +9.33，worst -7.00，worst MAE -7.73；现金调整组合 win 100.0%，average +4.67，worst +1.40。
+- 对 TREND 2-slot：`logs\repair_split_capped_2slot_research_review_package_20260629.json` 显示 REPAIR 在 active win、active worst、worst MAE 和 cash-adjusted portfolio 指标上优于 TREND capped 2-slot；但 REPAIR signal_date_count=3，TREND offline-selected 有 10 个日期，REPAIR 仍需 scope monitor。
+- 4-slot 决策：即使 active 指标仍好，也因 selected_sample_count pending 和缺少 live/wider combo evidence 阻断；不得宣称 stock-slot restoration。
+- 决策：REPAIR split 是 TREND 之外最强的 capped research-paper 替代 lane；下一步应比较它在 Daily Plan research surface 的表达能力，或直接进入 replacement-event gate，避免继续低波/RPS 阈值内卷。
+- 边界：research paper replay only；不 production、不 formal forward、不实盘、不自动交易、不直接恢复股票槽。
+
+## 2026-06-29 REPAIR split 跨日期扩样决策
+
+- 研究问题：REPAIR split 同日 paper 样本强，但 signal_date_count=1；相邻 explicit dates 扩样后是否仍可作为非 TREND 替代 lane 进入 slot-impact review。
+- 结论：可以进入 combo-level slot-impact review，但仍不能恢复股票槽。`logs\repair_split_guarded_trial_paper_replay_cross_date_audit_20260629.json` 显示 11 samples / 3 signal dates，所有跨日期门槛通过。
+- 证据：`2025-12-10` 6 条、`2025-12-26` 3 条、`2026-02-05` 2 条，全部成熟；managed win 90.91%，average +9.87，worst -7.00，worst MAE -7.73，20d win 100.0%，20d average +32.72。
+- 出口结构：8 TAKE_PROFIT_1 / 2 TIME_EXIT / 1 STOP_LOSS；新增相邻日期样本全部 TAKE_PROFIT_1，说明同日过拟合风险下降，但样本仍是 paper/historical replay。
+- 复盘性修复：新建/合并 paper observation 现在持久化 `trial_candidate_filter_keys`；本次 11 条 REPAIR split paper row 已回填 candidate metadata，使后续审计可直接从 DB 按 candidate key 取样。
+- 决策：REPAIR split 从 adjacent-date check 晋级到 slot-impact review 候选；下一步比较 capped research slot 对组合收益、胜率、cash/downshift 替代、左尾和 replacement-event gate 的影响。
+- 边界：research paper replay only；不 production、不 formal forward、不实盘、不自动交易、不直接恢复股票槽。
+
+## 2026-06-29 最高目标修正决策
+
+- 研究问题：当前最高目标“推动一个研究组合上线；失败、被阻断的研究组合进行重做，或找到更强替代组合”是否需要修正。
+- 结论：需要小幅修正，但不是降低目标。目标应改为“先完成一个 `RESEARCH_PAPER_ONLY` 研究纸面上线，再持续推进失败组合重做或替代组合扩样”。
+- 理由：系统当前证据已经支持 TREND capped 1-2 research slots 的 Daily Plan 研究可见与审计路径，但不支持 production、formal forward、实盘或 4 槽恢复；REPAIR split 同日 paper 样本强但 signal_date_count=1，必须先做相邻日期扩样。
+- 执行口径：上线验收必须包含 Daily Plan 可见、paper review plan、audit artifact、capped slot policy、downgrade triggers、`safe_to_trade=false` / `forward_validation_eligible=false`；失败组合只有在下一轮能改善组合收益、胜率、左尾、互补性或成熟速度时才重做，否则替换。
+- 当前重点：TREND 继续作为研究上线主线；REPAIR split 做 adjacent-date paper replay 扩样，作为非 TREND 替代 lane；旧 WEAK/SECTOR_ROUTE 不再强推，除非新证据能击败 cash/downshift。
+
+## 2026-06-29 REPAIR split 同日扩样决策
+
+- 研究问题：REPAIR split Daily Plan paper path 创建 1 条成熟样本后，同一 explicit date 是否能扩到可比较小样本，并保持质量。
+- 结论：同日扩样通过小样本门槛，但仍不能恢复股票槽。`logs\repair_split_guarded_trial_paper_replay_expansion_audit_20260629.json` 显示 6 samples / 6 mature / 6 symbols / 1 signal date，managed win 83.33%，average +7.60，worst -7.00，worst MAE -7.73。
+- 证据：`2025-12-10` cursor 扩样新增 5 条，累计 6 条 REPAIR split `PAPER_OBSERVATION`，全部保持 `forward_validation_eligible=false` 与 `HISTORICAL_TRIAL_REPLAY` provenance。
+- 出口结构：3 TAKE_PROFIT_1 / 2 TIME_EXIT / 1 STOP_LOSS；20d win 100.0%，20d average +31.48，说明纸面路径有弹性，但 stop-loss 样本仍存在。
+- 决策：REPAIR split 可以继续 adjacent explicit dates 扩样；但 signal_date_count=1 是硬限制，不能做槽位恢复或跨期稳定判断。
+- 边界：research paper replay only；不 production、不 formal forward、不实盘、不自动交易、不恢复股票槽。
+
+## 2026-06-29 REPAIR split guarded trial paper replay 决策
+
+- 研究问题：REPAIR split 晋级 `EXPAND_SAMPLE` 后，是否能在 Daily Plan `trial-paper-replay` 路径中真实创建并成熟 paper observation。
+- 结论：路径已打通，但样本仍薄，不能恢复股票槽。`logs\repair_split_guarded_trial_paper_replay_audit_20260629.json` 显示 `2025-12-10` 小批回放 created=1，并成熟为正收益样本。
+- 回放事实：第一批扫描 80 个标的无命中；第二批从 cursor `000421` 扫描 120 个标的，命中 `repair_strong_lowvol_split_reclaim_v1` 并创建 1 条 `PAPER_OBSERVATION`。
+- 成熟结果：`000630 铜陵有色`，managed return +12.60%，exit=`TAKE_PROFIT_1`，20d return +7.85%，MFE +13.14%，MAE -5.47%，maturity_status=`MATURE`。
+- Provenance：origin=`PAPER_OBSERVATION`，status=`PAPER_BLOCKED`，observation_gate=`RESEARCH_TRIAL_CANDIDATE`，forward_validation_source=`HISTORICAL_TRIAL_REPLAY`，forward_validation_eligible=false。
+- 决策：继续扩展到 explicit replay 的相邻日期/游标批次，目标是形成可比较的 Daily Plan paper sample；在样本达到可评估规模前，不恢复股票槽。
+- 边界：research paper replay only；不 production、不 formal forward、不实盘、不自动交易。
+
+## 2026-06-29 REPAIR split EXPAND_SAMPLE 晋级评审决策
+
+- 研究问题：explicit paper replay 已通过后，REPAIR split 是否可以从 guarded `RESEARCH_EVIDENCE` 晋级到 `EXPAND_SAMPLE` research-trial replay 评审通道。
+- 结论：可以进入 `EXPAND_SAMPLE` research-trial replay 评审，但仍不能生产、formal forward、实盘或恢复股票槽。`logs\repair_split_expand_sample_promotion_audit_20260629.json` 显示 candidate_visible=true，trial_strategy_keys 包含 `REPAIR_STRONG_LOWVOL_RECLAIM`。
+- 晋级条件：只有 `logs\repair_split_explicit_paper_replay_path_20260629.json` 的 decision、gates、boundary checks 全通过，candidate 才暴露为 `evidence_role=EXPAND_SAMPLE`；若 explicit artifact 缺失或失败，则保持 `RESEARCH_EVIDENCE`，不进入 trial keys。
+- 证据：晋级 metrics 来自 explicit selected subset：20 samples / 17 symbols / 12 signal dates，managed win 85.0%，average +9.14，worst -8.76，worst MAE -10.12。
+- 风险控制：Daily Plan trial context 已补充 `lowvol_rank / rps_fast / rps_slow / sector_group`，使 guarded filter 能匹配正向上下文，同时继续按消费服务、lowvol>=0.35、rps_fast 70..80 进行排除。
+- 决策：下一步应运行 guarded Daily Plan trial paper replay，验证是否能产生 paper observations 和 combo-level slot impact；不得直接恢复股票槽。
+- 边界：research paper replay only；`safe_to_trade=false`、`forward_validation_eligible=false`、不 production、不 formal forward、不实盘、不自动交易。
+
+## 2026-06-29 REPAIR split explicit paper replay path 决策
+
+- 研究问题：REPAIR split guarded subset 是否已具备 explicit paper replay path，可以进入 `EXPAND_SAMPLE` 评审前置状态。
+- 结论：具备 `EXPAND_SAMPLE` 评审前置条件，但仍不能直接进入 Daily Plan trial 或恢复股票槽。`logs\repair_split_explicit_paper_replay_path_20260629.json` 的 selected subset 为 20 samples / 17 symbols / 12 signal dates，managed win 85.0%，average +9.14，worst -8.76，worst MAE -10.12。
+- 覆盖复核：从 31 条 compact replay rows 中按 guarded OR-positive / risk-excluded 规则选出 20 条；row identity 使用 `symbol+signal_date`，duplicate identity=0，risk coverage missing=0，未混入旧 base REPAIR 失败 paper rows。
+- 门槛：sample/symbol/date/win/average/worst/worst-MAE/source-decision/guarded-coverage/no-DB-write 全部通过。Replay contract 明确 `writes_database=false`、`creates_paper_observation=false`、`counts_as_formal_forward=false`。
+- 决策：下一步可以把 `repair_strong_lowvol_split_reclaim_v1` 提交为 `EXPAND_SAMPLE` evidence-role 评审候选，但需要单独代码改动暴露 trial gate；暴露前仍保持 `eligible_for_trial=false`。
+- 边界：research-only historical compact replay paper path；不 production、不 formal forward、不实盘、不自动交易、不恢复股票槽。
+
+## 2026-06-29 最高目标验收口径决策
+
+- 研究问题：当前最高目标是否还需要进一步修正，才能支撑快速研究组合上线。
+- 结论：方向不变，但必须增加验收口径。当前阶段“上线”只定义为 `RESEARCH_PAPER_ONLY` 研究上线：Daily Plan research surface 可见、audit artifact、paper review plan、capped slot policy、downgrade triggers、paper-only boundaries 同时存在。
+- 推进含义：TREND capped 1-2 slot 已是当前研究上线主线；REPAIR split 是下一条替代来源。后续应优先把 replacement lane 做成 explicit paper replay / EXPAND_SAMPLE 级别候选，而不是继续解释目标。
+- 失败组合处理：旧 sleeve 只有在能改善组合层收益、胜率、左尾、互补性或样本成熟速度时才重做；否则替换为更强候选。
+- 边界：历史 replay / paper evidence 可以快速推进 research gate，但不能改称 production、formal forward 或 real-trade proof。
+
+## 2026-06-29 REPAIR split guarded coverage path 决策
+
+- 研究问题：REPAIR split guarded candidate 已系统可见后，是否具备进入 explicit paper replay path 的覆盖和质量条件。
+- 结论：具备进入 explicit paper replay path 的条件，但还不能直接进入 Daily Plan trial。`logs\repair_split_guarded_coverage_path_audit_20260629.json` 的 selected subset 为 20 samples / 17 symbols / 12 signal dates，managed win 85.0%，average +9.14，worst -8.76，worst MAE -10.12。
+- 过滤定义：使用 OR 正向覆盖而不是单一阈值：先进制造、lowvol 0.30..0.35、rps_fast 80..90、rps_slow 80..90 任一命中；同时排除消费服务、lowvol>=0.35 和 rps_fast 70..80。该路径保留足够样本并显著提升质量。
+- 对照：全量 31 样本 win 70.97%、average +6.15；guarded selected 20 样本提升到 win 85.0%、average +9.14；rejected 11 样本只有 win 45.45%、average +0.71，说明过滤不是单纯缩样，而是在剔除风险结构。
+- 决策：下一步应实现 explicit paper replay path，把该 guarded selected set 转成可复核 replay/coverage 流程；只有 replay 覆盖闭环后，才可考虑把 evidence_role 从 `RESEARCH_EVIDENCE` 升为 `EXPAND_SAMPLE` 或 `FORWARD_TRIAL`。
+- 边界：当前仍 `eligible_for_trial=false`；不 production、不 formal forward、不创建 paper observation、不实盘、不自动交易、不恢复股票槽。
+
+## 2026-06-29 REPAIR split guarded candidate 可见性决策
+
+- 研究问题：REPAIR split compact replay 已达门槛后，是否可以直接进入 Daily Plan trial，还是先作为 guarded research-only spec 可见。
+- 结论：先作为 guarded research-only spec 可见，不直接 trial。`repair_strong_lowvol_split_reclaim_v1` 现在以 `RESEARCH_EVIDENCE / GUARDED_SPEC_READY` 暴露在 `REPAIR_STRONG_LOWVOL_RECLAIM` 的候选层，用于下一步 coverage path 设计。
+- 证据：`logs\repair_split_guarded_research_candidate_audit_20260629.json` 显示 candidate_visible=true，但 `daily_plan_trial_strategy_keys_if_only_this_candidate=[]`，即 Daily Plan 不会因为这个 guarded candidate 创建 paper observation。
+- 关键边界：`guarded_research_only=true` 的 filter spec 不参与历史 paper rows 的 filter-only 回补，避免混入旧 base `REPAIR_STRONG_LOWVOL_RECLAIM` 的 6 条失败 paper rows。
+- 决策：下一步应实现 explicit guarded coverage path / paper replay command，再考虑把该 split candidate 升为 `EXPAND_SAMPLE` 或 `FORWARD_TRIAL`；在此之前不进入 Daily Plan trial gate，不恢复股票槽。
+- 边界：research visibility only；不 production、不 formal forward、不实盘、不自动交易。
+
+## 2026-06-29 REPAIR split compact replay coverage 决策
+
+- 研究问题：REPAIR split 只有实验 summary 和 replay spec，是否能用样本级 compact replay/coverage 证明它值得进入下一层 guarded research-only spec。
+- 结论：可以进入下一层 guarded spec，但不能直接进 Daily Plan trial 或恢复股票槽。`logs\repair_strong_lowvol_split_compact_replay_coverage_20260629.json` 显示 31 samples / 27 symbols / 17 signal dates，managed win 70.97%，average +6.15，worst -8.76。
+- 风险复核：使用本地 `daily_bars` 对每条样本按 entry 后持有期重算 MAE/MFE，31/31 覆盖成功；average MAE -4.93，worst MAE -10.12，未触发 -13 的 compact replay 左尾阻断。
+- 正向上下文：任一正向上下文匹配的 27 样本更强，win 77.78%，average +7.37，worst -8.76，worst MAE -10.12；严格上下文 7 样本胜率 85.71%、average +8.78，但样本/日期太薄，不能单独作为 trial 入口。
+- 决策：REPAIR split 是 TREND capped 2-slot 之外当前最强非 TREND 替代来源，下一步应设计 guarded `RESEARCH_PAPER_ONLY` split candidate spec 和 trial coverage path；不得混入旧 base REPAIR 的 6 条失败 paper rows。
+- 失败/降级条件：若 guarded spec 无法形成可复核 coverage、replacement comparable events 仍为 0、或下一轮 paper/trial coverage 不能保持 win>=70%、average>=6%、worst>-10%、worst MAE>=-13，则降级 REPAIR split 并转向新来源。
+- 边界：research-only compact replay；不 production、不 formal forward、不实盘、不自动交易、不恢复股票槽。
+
+## 2026-06-29 最高目标修正决策
+
+- 研究问题：当前最高目标是否需要从“推动研究组合上线；失败组合重做或找替代组合”进一步修正。
+- 结论：需要小修，不改方向。目标应明确为先推动最强可用组合进入 Daily Plan 的 `RESEARCH_PAPER_ONLY` 可见/可审计路径；失败或阻断袖子只在能提升组合层指标时重做，否则优先替换。
+- 修正原因：“上线”如果不限定，容易被误读为生产、formal forward 或实盘；但当前证据支持的是研究纸面上线、审计、复盘和降级触发，不支持自动交易或正式槽位恢复。
+- 执行定义：本阶段成功是一个研究组合进入 Daily Plan research surface，具备 paper review plan、audit artifact、capped slot policy、downgrade triggers 和明确边界；同时下一条替代来源继续验证。
+- 当前对应：TREND capped 1-2 slot 是主线 `RESEARCH_PAPER_ONLY` 候选；WEAK 已降级；REPAIR split 是下一条非 TREND compact replay/coverage 诊断来源。
+- 边界：documentation decision only；不 production、不 formal forward、不实盘、不自动交易。
+
+## 2026-06-29 REPAIR split replay spec 决策
+
+- 研究问题：REPAIR split 覆盖缺口确认后，下一步是否直接写入 trial gate，还是先建立 compact replay 规格。
+- 结论：先建立 replay spec，不直接进 trial gate。`logs\repair_strong_lowvol_split_compact_paper_replay_spec_20260629.json` 定义了候选 key、匹配上下文、输出字段、晋级门槛和失败条件。
+- 关键原因：现有 `trial-paper-replay` 依赖 Daily Plan paper observation/trial gate；`offline-selected-paper-replay` 依赖已有 trial candidate spec 和 offline selected rows。REPAIR split 当前三者都没有，直接跑会无法证明 split 覆盖。
+- 候选规格：`repair_strong_lowvol_split_reclaim_v1`，正向上下文为先进制造、lowvol 0.30..0.35、rps_fast 80..90、rps_slow 80..90；禁止混入旧 base REPAIR 失败 paper rows。
+- 晋级门槛：下一步 compact replay 若不能达到 sample>=20、symbol>=15、signal_date>=10、win>=70%、average>=6%、worst>-10%、worst MAE>=-13，则降级 REPAIR split。
+- 决策：下一轮应实现或运行 research-only compact replay artifact；只有 replay 通过后，才考虑添加 guarded `RESEARCH_PAPER_ONLY` trial candidate spec。
+- 边界：specification only；不 production、不 formal forward、不实盘、不自动交易、不恢复股票槽。
+
+## 2026-06-29 REPAIR split 覆盖缺口决策
+
+- 研究问题：`REPAIR_STRONG_LOWVOL_SPLIT_RECLAIM` 是否已经有系统级 paper/trial 覆盖，可以直接推进 Daily Plan research trial。
+- 结论：不能直接推进。它目前只有实验 summary 证据，尚未进入 current-config historical sample 表、paper observation 表或 trial candidate spec。
+- 证据：`logs\repair_strong_lowvol_split_paper_coverage_gap_20260629.json` 显示 `REPAIR_STRONG_LOWVOL_SPLIT_RECLAIM` 的 DB 覆盖为 historical replay rows=0、paper observation rows=0、trial specs=[]。
+- 对照：旧 `REPAIR_STRONG_LOWVOL_RECLAIM` 有 6 条 paper observation，但 win 16.67%、average -3.73，5 个 STOP_LOSS；这证明旧 base repair 不可用，不能拿来替代 split 候选。
+- 决策：下一步先做 compact historical paper replay / coverage spec，把 split 的正向上下文转成可审计 paper evidence。未完成前，不进入 Daily Plan trial gates，不恢复股票槽。
+- 失败条件：若 replay/coverage 不能保持 win>=70%、average>=6%、worst>-10%、MAE 边界，或仍找不到 coverage/replacement path，则降级 REPAIR split 并转向下一来源。
+- 工件：`logs\repair_strong_lowvol_split_paper_coverage_gap_20260629.json`。
+- 边界：local DB / experiment artifacts only；不 production、不 formal forward、不实盘、不自动交易。
+
+## 2026-06-29 非 TREND 替代来源转向决策
+
+- 研究问题：WEAK threshold-pocket 已连续两轮不能形成槽位恢复级别改善后，下一条非 TREND 替代组合研究路径应选什么。
+- 结论：转向 `REPAIR_STRONG_LOWVOL_SPLIT_RECLAIM` 做 compact paper replay / coverage diagnostic；TREND capped 2-slot 继续作为当前唯一 `RESEARCH_PAPER_ONLY` 上线主线。
+- 证据：`logs\non_trend_replacement_source_pivot_after_weak_downgrade_20260629.json` 汇总后，REPAIR split 是现有非 TREND 候选里质量最高的下一来源：31 samples、managed win 70.97%、average +6.15，且多个正向上下文达到可复核水平。
+- 正向上下文：先进制造 10 samples / win 90.0% / average +8.19；lowvol 0.30..0.35 为 10 / 80.0% / +8.90；rps_fast 80..90 为 18 / 77.78% / +7.36；rps_slow 80..90 为 14 / 78.57% / +7.36。
+- 阻断：period/regime stability sample pending，replacement comparable events 仍为 0；所以它不是 Daily Plan trial candidate，也不是 stock-slot restoration candidate。
+- 决策：下一步只做 paper/coverage 诊断，验证 REPAIR split 是否能保住 win>=70%、average>=6%、worst>-10%、MAE 边界，并寻找覆盖/replacement path。若失败，必须继续转向新来源或更大 replacement 机制。
+- 工件：`logs\non_trend_replacement_source_pivot_after_weak_downgrade_20260629.json`。
+- 边界：historical replay / local artifacts only；不 production、不 formal forward、不实盘、不自动交易、不恢复股票槽。
+
+## 2026-06-29 WEAK price-position 扩样降级决策
+
+- 研究问题：上一轮 paper 中表现最好的 `price_position_bucket=045_060` 是否在更大的 historical replay 中仍能成为替代组合扩样对象。
+- 结论：降级并转向。该口袋胜率尚可，但样本、标的、信号日、平均收益、最差收益和 MAE 均未过扩样门槛，不能进入 Daily Plan research trial，也不能恢复股票槽。
+- 证据：`logs\weak_support_reclaim_price_position_replay_expansion_20260629.json` 显示 `price_position_045_060_historical_replay` 为 9 samples / 9 symbols / 7 signal dates，win 77.78%、average +4.87、worst -8.42、worst MAE -18.03；blockers=`SAMPLE_LT_12 / SYMBOL_LT_10 / SIGNAL_DATES_LT_8 / AVG_LT_5 / WORST_LT_MINUS8 / MAE_LT_MINUS13`。
+- 基线风险：`weak_rpsslow_70_90_lowvol_55_70` 全体 27 samples，win 66.67%、average +3.39、worst -10.17、worst MAE -21.23，且 2026Q2 只有 win 37.5%、average -2.33，period stability failed。
+- 决策：WEAK 口袋扩样连续两轮未形成组合层可用改善，停止这一阈值口袋路径。下一步必须转向新的非 TREND 候选来源，或回到 replacement-event 机制层面，而不是继续 WEAK 单桶/交叉调参。
+- 工件：`logs\weak_support_reclaim_price_position_replay_expansion_20260629.json`。
+- 边界：historical replay evidence only；不 production、不 formal forward、不实盘、不自动交易、不恢复股票槽。
+
+## 2026-06-29 WEAK 正向口袋交叉决策
+
+- 研究问题：WEAK 结构拆分里的正向口袋能否形成下一个替代组合扩样对象，而不是继续泛化调阈值。
+- 结论：只保留 `price_position_bucket=045_060` 作为下一轮扩样诊断对象；WEAK 整体和其它交叉仍不足以恢复槽位。
+- 证据：`logs\weak_support_reclaim_positive_bucket_cross_20260629.json` 显示全量 24 样本 win 54.17%、average +4.03、worst -9.75、worst MAE -21.02；`single_price_position_045_060` 为 5 样本、5 个信号日、5 只股票，win 80.0%、average +11.56、worst -1.68、worst MAE -5.72，且无 blocker。
+- 否决：`union_positive_pp_or_volume_or_smooth` 虽 12 样本、win 75.0%、average +9.96，但 worst MAE -14.84 未过左尾门槛；风险排除版本 win/average 仍低，不能作为槽位恢复证据。
+- 决策：下一步若继续 WEAK，只对 `price_position 0.45..0.60` 做扩样/覆盖复核；不得把 WEAK 整体推入 Daily Plan research trial，也不得恢复股票槽。若扩样不能保持高胜率、收益和 MAE 边界，则按连续两轮未改善规则转向新来源。
+- 工件：`logs\weak_support_reclaim_positive_bucket_cross_20260629.json`。
+- 边界：historical paper evidence only；不 production、不 formal forward、不实盘、不自动交易、不恢复股票槽。
+
+## 2026-06-29 WEAK 结构拆分决策
+
+- 研究问题：`WEAK_SUPPORT_RECLAIM / weak_rpsslow_70_90_lowvol_55_70` 是否能成为 TREND capped 2-slot 之外的更强替代组合，或支持失败袖子的重做。
+- 结论：不能直接恢复槽位，也不能作为当前研究上线主线；但可作为备选组合重做材料。整体 24 个 historical `PAPER_OBSERVATION` 样本 win 54.17%、average +4.03、worst -9.75，质量弱于 TREND capped 2-slot。
+- 可扩样方向：`price_position_bucket=045_060` 5 样本 / win 80.0% / average +11.56 / worst -1.68；`volume_ratio_bucket=120_160` 7 样本 / win 85.71% / average +10.69 / worst -3.92；`smooth_r2_bucket=gte050` 4 样本 / win 75.0% / average +17.82 / worst -5.17。
+- 风险边界：`2026Q2`、`price_position_bucket=lt045`、`volume_ratio_bucket=gte160` 和 `lowvol_bucket=058_062` 暴露左尾；3 条左尾样本均为 2026Q2 附近的 STOP_LOSS，最差 managed -9.75、20d -20.20、MAE -21.02。
+- 决策：若下一轮继续 WEAK，只做正向子桶交叉/扩样和左尾排除验证；若扩样后不能把 win/average/MAE 拉到 TREND 2-slot 水平，立即转向新的非 TREND 来源。
+- 工件：`logs\weak_support_reclaim_structure_split_20260629.json`。
+- 边界：historical paper evidence only；不 production、不 formal forward、不实盘、不自动交易、不恢复股票槽。
+
+## 2026-06-29 替代候选来源盘点决策
+
+- 研究问题：TREND 已经 capped 2-slot 后，下一条能推进研究组合上线或未来恢复更多股票槽的候选来源是什么。
+- 结论：TREND 仍是当前 `RESEARCH_PAPER_ONLY` 主线；`WEAK_SUPPORT_RECLAIM / weak_rpsslow_70_90_lowvol_55_70` 是下一条非 TREND 扩样来源，但当前不能恢复股票槽。
+- 证据：`logs\weak_support_reclaim_next_source_offline_replay_20260629.jsonl` 两批 replay 共 processed=20、created=19、retained=19、skipped=0；成熟复盘后 `logs\weak_support_reclaim_next_source_coverage_after_mature_20260629.jsonl` 显示 paper sample=24、win 54.17%、average +4.03、coverage=95.0%、overlap=19。
+- 缺口：WEAK paper 胜率/收益低于 TREND 主线，coverage 不是 100%，尚无 combo slot restoration diagnostic；同时 WEAK capacity framework 仍卡在 8 个 executed comparable replacement events，低于 10 事件门槛。
+- 决策：把 WEAK 作为下一条结构/市场状态拆分来源，重点检查唯一 offline-only 左尾 `002479` 和 paper-only 样本结构；不得直接用于 Daily Plan 槽位恢复。
+- 工件：`logs\replacement_candidate_source_inventory_20260629.json`。
+- 边界：historical replay / PAPER_OBSERVATION only；不 production、不 formal forward、不实盘、不自动交易。
+
+## 2026-06-29 TREND capped 2-slot review package 决策
+
+- 研究问题：TREND capped 2-slot 是否已经具备研究试运行上线后的复盘合约，而不只是一个 preview 字段。
+- 证据：`logs\trend_capped_2slot_review_package_replay_20260629.jsonl` 全量复核 offline-selected 16 条样本，processed=16、retained=16、created=0、skipped=0；`logs\trend_capped_2slot_research_review_package_20260629.json` 汇总了覆盖、槽位、Daily Plan surface 和降级规则。
+- 结论：继续保留 TREND capped 2-slot `RESEARCH_PAPER_ONLY`，但必须带 left-tail/MAE monitor。2 槽样本 14 条，win 71.43%，average +9.10，worst -10.10，worst MAE -12.48，gate=`CANDIDATE_WITH_LEFT_TAIL_REVIEW`。
+- 降级规则：若后续 review 的 worst return 跌破 -12%、worst MAE 跌破 -13%、近期半段 win<60% 或 average<5%，或 coverage replay 出现 skipped/missing，则降回 1 槽或替换候选。
+- 边界：正式 Daily Plan 仍 0 股票/4 现金；该决策不支持 4 槽恢复、不 production、不 formal forward、不实盘、不自动交易。
+
+## 2026-06-29 TREND slot policy 系统接入决策
+
+- 研究问题：TREND capped 2-slot 复核是否已经进入 Daily Plan research preview/audit，而不是只保存在独立日志里。
+- 结论：已进入系统可见路径。`replacement_research_trial_candidate` 现在携带 `slot_review` 和 `paper_review_plan.slot_policy`，以 artifact 里的 2-slot 复核结果作为研究槽上限。
+- 运行证据：`logs\trend_replacement_research_trial_preview_audit_20260629.json` 显示正式 preview 仍 `selected_stock_slots=0 / cash_reserve_slots=4`；TREND candidate 的 recommended/max research slots=2，slot gate=`CANDIDATE_WITH_LEFT_TAIL_REVIEW`，managed win 71.43%，average +9.10，worst -10.10，worst MAE -12.48。
+- 决策：TREND 可以作为 capped 2-slot `RESEARCH_PAPER_ONLY` 替代研究试运行继续推进；若左尾/MAE 监控失败则降回 1 槽或替换候选。
+- 边界：不是 full 4-slot restore，不 production，不 formal forward，不真实持仓，不自动交易。
+
+## 2026-06-29 最高目标措辞修正决策
+
+- 研究问题：用户提出的最高目标是否需要修正：推动一个研究组合上线；失败、被阻断的研究组合进行重做，或找到更强替代组合。
+- 结论：方向正确，但必须修正措辞边界。当前目标应明确为推动一个 `RESEARCH_PAPER_ONLY` 研究组合进入 Daily Plan 可见/可审计路径，而不是 production、formal forward 或实盘上线。
+- 执行口径：失败/阻断的旧袖子不再硬推；只有当重做方案能在收益、胜率、左尾、样本成熟速度或组合互补性上击败 cash/downshift 时才继续，否则优先找更强替代组合。
+- 当前主线：TREND offline-selected capped 1-2 research slots；full 4-slot restoration 仍不支持。
+- 边界：历史/paper 证据可用于研究试运行和替代选择，但不得改名为真实前向或实盘证据。
+
+## 2026-06-29 TREND capped 2-slot research trial 决策
+
+- 研究问题：TREND offline-selected 已进入 Daily Plan preview 后，应先用 1 个研究槽还是允许 2 个研究槽进入 `RESEARCH_PAPER_ONLY` trial。
+- 证据来源：`logs\trend_capped_slot_left_tail_recent_review_20260629.json`，从 DB 重新读取 16 条 offline-selected 样本并按信号日排序计算，不使用 broad paper expansion。
+- 1 槽结果：10 samples，win 70.0%，average +9.10，worst -9.23，worst MAE -12.48，仍需 MAE/左尾监控。
+- 2 槽结果：14 samples，win 71.43%，average +9.10，worst -10.10，worst MAE -12.48；第二槽增量 4 samples，win 75.0%，average +9.10，worst -10.10，worst MAE -10.34。
+- 近期复核：最近半段 8 samples，win 87.5%，average +11.76，worst -9.23，loss rate 12.5%，说明最新离线入选段没有恶化。
+- 决策：允许 capped 2-slot `RESEARCH_PAPER_ONLY` trial，条件是左尾/MAE monitor 保持开启；如 MAE 或 worst return 继续破位，降回 1 槽或替换候选。
+- 边界：不是 4 槽恢复，不 production，不 formal forward，不真实持仓，不自动交易。
+
+## 2026-06-29 TREND Daily Plan preview 暴露决策
+
+- 研究问题：TREND offline-selected 是否已经从诊断日志推进到 Daily Plan research trial 可见路径。
+- 结论：可以进入 Daily Plan research preview/audit surface，但仍只允许 `RESEARCH_PAPER_ONLY`，不是 production、formal forward、真实持仓或自动交易。
+- 实现：`research_selection_downshift_preview()` 新增 `replacement_research_trial_candidate`，从 strategy trial gates 中选取最强 trial candidate；compact 和 audit artifact 同步保留该字段并强制所有交易/forward 边界为 false。
+- 真实探针：`logs\trend_replacement_research_trial_preview_audit_20260629.json` 显示 `selected_stock_slots=0 / cash_reserve_slots=4` 不变，blocked old sleeves 不被恢复；同时暴露 `TREND_PULLBACK / trend_breadth_guard_filter_breadth_ge074_price_position_smooth_avoid_lowr2_highpos` 为 `RESEARCH_TRIAL_SLOT_CANDIDATE`。
+- 候选指标：selected_sample_count=20，managed win 70.0%，managed average +13.44，20d win 70.0%，20d average +17.51；recommended/max research slots=2；full-slot restore=false；review flag=`LEFT_TAIL_REVIEW_REQUIRED`。
+- 决策：下一步推进重点是 capped TREND 研究槽的左尾/近期窗口复核和 paper replay 审计；不得把该候选解释为 4 槽恢复或实盘上线。
+
+## 2026-06-29 最高目标操作层修正决策
+
+- 研究问题：当前最高目标是否需要修正，以便快速完成研究组合上线，同时不把失败旧袖子或历史证据包装成实盘/生产证据。
+- 结论：需要修正操作口径，但不需要放弃目标。修正后目标是：快速推动一个 `RESEARCH_PAPER_ONLY` 研究组合上线；失败/阻断组合用于重做或替换；历史/paper 成熟证据可用于研究推进，但不得改名为 production、formal forward 或真实交易证据。
+- 旧袖子失败边界：`DEFENSIVE_REPLACEMENT` historical Daily Plan research replay mature=32，win 15.625%，average -3.95，worst -8.00；`SECTOR_ROUTE` mature=20，win 25.0%，average -3.65，worst -15.01。因此旧 DEF/SECTOR 不是快速上线主线。
+- 替代主线：`TREND_PULLBACK / trend_breadth_guard_filter_breadth_ge074_price_position_smooth_avoid_lowr2_highpos` offline-selected subset 为 16 samples / 10 anchors / 16 symbols，win 75.0%，average +11.83，worst -10.10。
+- 组合槽位结论：1-slot TREND research variant 可推进；2-slot variant 为 14 samples，win 71.43%，average +9.10，worst -10.10，trend-slot fill 70.0%，可作为 `RESTORE_RESEARCH_TRIAL_CANDIDATE_WITH_LEFT_TAIL_REVIEW`；4-slot variant 不通过，因槽位填充率低且没有更宽组合/真实运行证据。
+- 决策：下一步重点是把 TREND offline-selected 接入或预览为 1-2 槽 `RESEARCH_PAPER_ONLY` 研究候选，并做左尾拆分/近期窗口复核；不再把快速上线解释为恢复旧失败袖子或全 4 个股票槽。
+- 工件：`logs\trend_offline_selected_stock_slot_restoration_diagnostic_20260629.json`。
+- 边界：research only；不 production、不 formal forward、不真实持仓、不自动交易。
+
+## 2026-06-29 TREND offline-selected 子集决策
+
+- 研究问题：TREND broad paper expansion 降温后，是否应继续扩大 paper observation，还是收窄到 capital-ranking 真正选中的 offline-selected 子集。
+- 证据：offline-selected replay 覆盖 16/16，created=0、retained=16，说明最佳候选的 offline-selected rows 已全部可复盘。
+- 子集质量：16 mature / 10 anchors / 16 symbols，managed win 75.0%，average +11.92，worst -11.78，best +41.30，4 TAKE_PROFIT_1 / 12 TIME_EXIT。
+- 对照： broad best-candidate paper set 为 46 mature，win 52.17%，average +5.84，worst -15.26。offline-selected 子集胜率高 +22.83pct，平均收益高 +6.08。
+- 决策：TREND research trial 主线应使用 offline-selected subset，而不是继续 broad paper expansion 或同日 cursor 扫描。下一步必须做 combo-level stock-slot restoration diagnostic，判断这个子集能否替代被 maturity gate 阻断的旧袖子。
+- 边界：historical replay / PAPER_OBSERVATION only；不计 formal forward、不 production、不真实持仓、不自动交易。
+
+## 2026-06-29 TREND trial paper expansion 决策
+
+- 研究问题：TREND gate exposure 修复后，继续扩大同一候选的 paper replay 样本，是否增强其进入 Daily Plan research trial 的证据。
+- 新样本：沿 `2025-09-16` cursor 继续扫描两批，新增 9 条 `TREND_PULLBACK` / best-candidate `PAPER_OBSERVATION`；日志 `logs\trend_trial_paper_replay_continuation_20260629.jsonl`。
+- 成熟复盘：`ReviewService.mature(2025-10-31, backfill_missing=False)` 成功结算历史样本，不请求补数据。最佳候选 mature paper 样本从 38 扩到 46。
+- 结果：扩样后整体 managed win 52.17%、average +5.84、worst -15.26；相比原 38 样本 57.89% / +7.06 明显降温。`2025-09-16` 单日 slice 很弱：14 mature，win 28.57%，average +0.10，worst -14.72。
+- 决策：TREND 仍优于已失败的 REPAIR/WEAK 同类路径，保留为 research-trial 主线；但同日 cursor expansion 不能继续作为最短路径。下一步必须换成 adjacent-date/offline-selected replay，或直接做 combo-level stock-slot restoration 诊断。
+- 边界：historical trial-paper replay only；不计 formal forward、不 production、不真实持仓、不自动交易。
+
+## 2026-06-29 TREND gate exposure 决策
+
+- 研究问题：已通过 capital-ranking 和 coverage diagnostic 的 TREND 候选，是否已经能进入 Daily Plan research trial 的系统可见路径。
+- 结论：可以进入可见候选路径，但仍是 `RESEARCH_PAPER_ONLY / PAPER_OBSERVATION` 研究样本，不是 production 或 formal forward。`strategy_research_summary()` 已接入 `_strategy_trial_candidates()`，`_strategy_quality_gates()` 当前可见 5 个 TREND trial candidates。
+- 主候选：`trend_breadth_guard_filter_breadth_ge074_price_position_smooth_avoid_lowr2_highpos`，selected 20，managed win 70.0%，average +13.44，20d win 70.0%，average +17.51，capital/recent/replacement gates passed，replacement events 127 / helpful 85.83% / average advantage +13.67。
+- REPAIR 撤出：`REPAIR_STRONG_LOWVOL_RECLAIM` 的旧硬编码 auto trial candidate 与最新 coverage rejection 冲突，已撤出当前 summary/gate 自动暴露。它的 filter spec 可继续支持历史纸面复盘，但不能再作为当前 trial entry 主线。
+- 小批验证：TREND `trial-paper-replay` 在 `2025-09-16` 首次创建 4 条 `PAPER_OBSERVATION` 样本；审计 rerun created=0，且输出真实 `trial_candidate_filter_keys`。审计工件 `logs\trend_gate_exposed_research_trial_audit_20260629.json`。
+- 决策：下一步可以扩大 TREND-only paper replay 或 offline-selected replay，并开始比较其对组合层股票槽恢复的贡献；在组合层左尾、机会成本、样本成熟速度和替换事件质量继续过关前，不恢复股票槽。
+- 边界：historical replay / historical trial-paper replay only；不计 formal forward、不 production、不真实持仓、不自动交易。
+
+## 2026-06-29 TREND capital-ranking trial-entry 决策
+
+- 研究问题：WEAK replacement 及 rollover 方向连续失败后，是否存在非 WEAK 的候选源可作为下一条 Daily Plan research trial entry 主线。
+- REPAIR 否决：`REPAIR_STRONG_LOWVOL_RECLAIM` 当前不能作为 trial entry。覆盖诊断显示 offline candidate pool=0，paper-only 6 样本，managed win 16.67%，average -3.73，且 5 个 stop loss。
+- 新候选：`TREND_PULLBACK / trend_breadth_guard_filter_breadth_ge074_price_position_smooth_avoid_lowr2_highpos`。capital-ranking 证据为 `FORWARD_TRIAL_PRIORITY`，selected 20，managed win 70.0%，average +13.44，opportunity acceptable，capital/recent/replacement gates passed，replacement events 127 / helpful 85.83% / average advantage +13.67。
+- 覆盖验证：trial coverage 里 offline pool 143，offline selected 16，offline win 75.0%，average +11.83；paper sample 38，paper win 57.89%，average +7.06；overlap 16，offline selected coverage 100.0%，paper replay overlap 42.11%。
+- 决策：将该 TREND capital-ranking candidate 提升为下一条 `RESEARCH_PAPER_ONLY / Daily Plan research trial entry` 工作流候选。它不是 production，不恢复股票槽，但它比当前 WEAK/replacement 失败路径更接近 trial entry。
+- 阻断缺口：当前 `_strategy_quality_gates()` 和 `strategy_research_summary()` 暴露的 trial candidates 仍为 0，说明独立 experiment 的候选发现尚未接入 Daily Plan gate inventory。下一步必须先修复或记录该 gate exposure gap，再跑 `trial-paper-replay`，否则不能宣称已经进入 Daily Plan research trial。
+- 边界：historical replay / coverage diagnostic only；不计 formal forward、不 production、不真实持仓、不自动交易。
+
+## 2026-06-29 WEAK broader holding decay 否决
+
+- 研究问题：same-symbol rollover 太窄后，是否可以用更宽的 holding replacement rule，把多个正向候选源转化为更多 executed comparable events。
+- 规则假设：老化持仓 age>=8 时，允许 `周期资源 / 先进制造 / 医药健康` 候选替换最弱持仓，排除 `综合行业 / 消费服务 / 农业基础`，并要求候选的 RPS、rank 或 score 不明显弱于持仓。
+- 证据：宽锚点历史 replay 后，best broader row 为 `loss5_break_5d_low / return_capture / replace_broader_holding_decay`：selected 43，win 58.14%，average +2.56，opportunity acceptable，pool events 59 / helpful 55.93% / average +2.23，但 executed comparable replacements 只有 3。
+- 对照：当前 benchmark `baseline_current_config / return_capture / replace_cyclical_capacity_bucket / max4 daily3` 仍有 8 executed events，helpful 87.5%，average advantage +6.25；两者都未达 >=10，但 broader mode 比 benchmark 更慢。
+- 决策：撤回 `replace_broader_holding_decay`，不加入 regular variants，不作为 Daily Plan stock-slot 恢复候选。该结果说明“扩大正向 sector 候选源”仍不能解决事件速度。
+- 下一步：必须换 candidate source 构造或 portfolio framework，例如从候选池生成方式、持仓组合结构、或跨袖子替代矩阵入手；不要继续在 WEAK replacement 条件上放宽/收紧。
+- 边界：historical replay only；不计 formal forward、不 production、不建仓、不下单。
+
+## 2026-06-29 complementary same-symbol rollover 降级决策
+
+- 研究问题：`COMPLEMENTARY_CANDIDATES` 已有的 same-symbol rollover policy 是否能接替 WEAK capacity grid，成为更大的股票槽恢复框架。
+- 证据：日志扫描显示最佳 prior rollover row 只有 1 个 roll candidate / 3 个相关事件，虽 helpful 100%，但 average advantage 仅 +0.14 且样本极薄。2026-06-29 新增两次 budgeted expansion 也没有产生额外候选。
+- 对照：当前仍需打败 WEAK `replace_cyclical_capacity_bucket max4/daily3` benchmark：selected 42，win 61.90%，average +2.06，executed replacement events 8，helpful 87.5%，average advantage +6.25；该 benchmark 自身仍低于 >=10 event gate。
+- 决策：降级 same-symbol duplicate rollover，不作为当前 primary replacement path。它可以保留为诊断/边界保护，但不能承担恢复 Daily Plan stock slots 的主线。
+- 下一步：转向 broader holding replacement framework。规则应比较新候选与当前持仓的可见质量、持仓年龄、行业/低波/RPS/score 差异，并优先把正向 candidate-vs-holding pool 转化为 >=10 个 executed comparable events。
+- 边界：historical replay 和本地日志扫描只算研究证据；不能 relabel 为 formal forward、production、真实持仓或自动交易证据。
+
+## 2026-06-29 最高目标修正决策
+
+- 研究问题：当前最高目标是否应从“持续改进多策略组合”修正为更直接的上线目标。
+- 决策：需要轻微修正。最高目标改为：推动一个研究组合上线为 `RESEARCH_PAPER_ONLY`；失败、被阻断的研究组合必须重做，或寻找更强替代组合。
+- 原因：当前已有 paper launch candidate 和 review plan，但正式 stock slots 仍被 maturity gate 清零；继续硬推旧 sleeve 会拖慢上线闭环。更短路径是保住纸面研究上线闭环，同时用 replacement-event-capable 候选恢复组合能力。
+- 当前边界：`RESEARCH_PAPER_ONLY` 可以快速上线和复盘；不能被解释为 production、formal-forward、真实持仓或自动交易。historical mature replay 可用于研究成熟门槛和策略迭代，但不能重命名为真实前向。
+- 下一步重点：维护 `000685 / 002468` paper launch 审计闭环；同时停止 capacity grid 和 visible-positive bucket 内卷，转向新 candidate source 或更大的 rollover/replacement framework，目标是 executed comparable events >=10 且 selected win/return、opportunity cost、左尾一起改善。
+
+## 2026-06-29 WEAK visible-positive bucket 否决
+
+- 研究问题：在 WEAK capacity grid 卡住后，是否可以用“正向可见桶 + 风险桶排除”的更宽 replacement rule 提高 executed replacement events。
+- 规则假设：允许 `周期资源 / 先进制造 / 医药健康` 候选，排除 `综合行业 / 消费服务 / 农业基础` 和过早替换风险，要求 rank/score 不明显弱于持仓；该规则只用信号日可见上下文。
+- 证据：宽锚点回放后，best row 为 `loss5_break_5d_low / return_capture`，selected 43，win 55.81%，average +2.33，opportunity acceptable，replacement pool 53 events / helpful 66.04% / average +3.91，但 executed comparable replacements 只有 2，远低于 max4/daily3 baseline 的 8，更低于 >=10 门槛。
+- 决策：撤回 `replace_visible_positive_bucket`，不加入常规 variants，不作为 Daily Plan 研究候选。它说明“可见正桶过滤”会提高单次质量但杀掉执行速度，不是当前上线最短路径。
+- 下一步：必须换 candidate source 或重做 rollover/replacement framework，让替换机会先变成足够执行事件，再谈筛选质量；不要继续叠加 visible bucket 过滤。
+- 边界：historical replay only；不计 formal forward、不 production、不恢复股票槽。
+
+## 2026-06-29 WEAK replacement capacity-grid 转向决策
+
+- 研究问题：WEAK `replace_cyclical_capacity_bucket max4/daily3` 已接近门槛，是否可以通过更宽历史锚点或继续调仓位/日限达到 executed replacement events >=10。
+- 证据：宽锚点回放 `2024-01-01` 起、anchor_count 40、batch symbols 20 后，最佳仍是 `baseline_current_config / return_capture / replace_cyclical_capacity_bucket / max4 daily3`：selected 42，win 61.90%，average +2.06，opportunity acceptable，executed real replacement comparable events 8，helpful 87.5%，average advantage +6.25。
+- 否决：`max5/daily3` 没增加事件数且质量下降；`max6/daily3` 事件数下降到 5 且 opportunity high；`daily_limit=2` 相关变体质量更弱。没有任何变体达到 >=10 events。
+- 决策：容量网格和 anchor widening 已经连续不能改善核心门槛，按节奏规则降级。保留 max4/daily3 作为研究对照，但不继续围绕 `max_positions/daily_limit` 调参。
+- 下一步：必须换 candidate source 或更大的 replacement framework，例如把正向 replacement pool 先按候选源扩展，再用执行可见规则替换最弱持仓；在 executed events >=10、selected win/return、opportunity cost 同时过关前，不能恢复 Daily Plan 股票槽。
+- 边界：本轮证据是 historical strategy replay only，不是 real forward，不是 production，不建仓、不下单。
+
+## 2026-06-29 research paper launch review-plan 决策
+
+- 研究问题：`RESEARCH_PAPER_ONLY` 上线候选是否只要出现在 audit artifact 中就足够。
+- 决策：不够。纸面上线必须自带复盘计划，否则无法形成“上线-观察-复盘-淘汰/替换”的策略迭代闭环。
+- 当前实现：`research_launch_candidate.paper_review_plan` 已写入 preview compact 和 audit artifact。当前计划为 signal `2026-06-26` / trade `2026-06-29`，horizon 20，expected review `2026-07-16`。
+- 复盘口径：跟踪 trigger status、managed return、win rate、worst return、MAE、exit reason、cash reserve effect。若未触发，候选降级；若收益/胜率失败，替换被阻断 sleeve；未填满或左尾风险槽继续现金保留。
+- 边界：该 review plan 不创建 outcome、不计 formal forward、不表示真实持仓；它只是 paper launch 的责任清单。真实 outcome 仍必须来自正式 review / 用户确认的真实成交 / 明确 provenance 的 replay。
+- 下一步：在复盘计划之外，继续推进更强替代组合，优先看 WEAK `replace_cyclical_capacity_bucket` 如何从 8 个 executed comparable events 提升到 >=10，避免继续围绕当前失败的 `DEFENSIVE_REPLACEMENT` / `SECTOR_ROUTE` 袖子硬推。
+
+## 2026-06-29 research paper launch 决策
+
+- 研究问题：是否可以在没有实盘证据时快速完成“研究组合上线”。
+- 决策：可以上线为 `RESEARCH_PAPER_ONLY`，不可上线为 production、formal-forward、真实持仓或自动交易。系统现在通过 `research_launch_candidate` 明确承载这个状态。
+- 当前上线候选：`daily-plan-research-downshift-preview` 的 `allocation_stability_preview` 在信号日 `2026-06-26` / 计划日 `2026-06-29` 形成 `PAPER_LAUNCH_CANDIDATE`，股票纸面槽为 `000685 中山公用`、`002468 申通快递`，现金槽 2 个；artifact 为 `logs\daily_plan_research_launch_audit_20260629.json`。
+- 关键边界：artifact 强制 `safe_to_trade=false`、`forward_validation_eligible=false`、`creates_trade_thesis=false`、`creates_position=false`、`places_order=false`、`production_gate_overridden=false`。任何后续 UI/API 使用该字段时都只能解释为研究纸面跟踪候选。
+- 当前收益/胜率口径：`research_launch_candidate` 本身没有实盘收益率或胜率。可用于解释的组合研究口径是 allocation-stability 历史 overlay：3/3 windows passed，average managed return +7.13，average managed win rate 69.87%，worst window -8.87。当前正式 selection 仍被 maturity gate 清零。
+- 否决证据：同一 preview 的正式 `selected_stock_slots=0 / cash_reserve_slots=4`，因为 historical mature replay 中 `DEFENSIVE_REPLACEMENT` 为 32 mature / win 15.625% / average -3.95%，`SECTOR_ROUTE` 为 20 mature / win 25.0% / average -3.65%，均 `REWORK_REQUIRED`。
+- due 边界：`2026-06-29` due review 已执行，但 quick check 仍显示 18 pending / 3 due；原因是 due 符号最新本地 K 线到 `2026-06-26`，不可强行 mature 或伪造收益。
+- 下一步：若用户要求“继续上线”，只能继续丰富 paper launch 的可观察性：行情快照、人工确认边界、paper outcome review、或替换成更强 research-only 候选；不能绕过 maturity gate 或把 historical replay 叫实盘。
+
+## 2026-06-28 replacement event visible-feature split 决策
+
+- 研究问题：TREND/WEAK 的 replacement pool 为正，但 execution rule 触发太少。是否能先找出信号日可见的正/负分桶，再设计更宽的替换规则，而不是继续调单一质量阈值。
+- Single-bucket / capacity A/B 决策：TREND `replace_mild_fast_delta_bucket` 未改善，executed comparable event 仍只有 1，不能继续调该单桶。WEAK `replace_cyclical_candidate_bucket` baseline executed=4 / helpful 75% / +8.37，仍太薄；但 `replace_cyclical_capacity_bucket` baseline executed=8 / helpful 75% / +5.19、opportunity cost acceptable，比旧 best executed=3 明显改善，说明 capacity framework 比单纯候选阈值更接近目标。
+- Capacity grid 决策：`replace_cyclical_capacity_bucket` 的最佳 research-only 容量配置是 baseline `max_positions=4 / daily_limit=3`，selected 37，selected win 62.16%，average +2.43，opportunity cost acceptable，executed real replacement comparable events=8，helpful 87.5%，average replacement advantage +6.25。它改善了 selected win/return 和 executed helpful quality，但仍没达到 >=10 executed event gate；max=6 或 daily_limit=2 没有改善样本速度/质量。容量网格到此降级，不继续在 max_positions/daily_limit 上内卷。
+- 当前候选边界：`replace_cyclical_capacity_bucket` 仍不能上线，原因是 executed comparable events <10；即便最佳 max4/daily3 已有 selected win 62.16%、average +2.43，replacement/recent gates 仍不足以恢复股票槽。它只能作为后续换源/扩样对照候选，不能当成 Daily Plan 生产或 formal forward 证据。
+- 工程证据：replacement-quality 汇总新增 `visible_feature_splits`，只用 candidate/against signal-date context 和持仓状态分桶；收益只用于统计桶表现。日志为 `..\logs\trend_exit_replace_event_pool_splits_20260628.jsonl` 与 `..\logs\weak_exit_filter_event_pool_splits_20260628.jsonl`。
+- TREND 结论：正向不是“质量差越大越好”。更稳定的池子是温和改善：`rps_fast_delta=3_10` 在 time-loss 模式为 7 events / helpful 100% / +16.35；候选 `lowvol 0.25..0.35` 为 25 / 88.0% / +12.22；候选 sector strength `>=0.75` 为 33 / 84.85% / +10.77。风险包括 fast RPS delta `>10`、`先进制造->科技成长`、以及 signal gap `5_9` 的过早替换。
+- WEAK 结论：更像“周期资源内部/转向周期资源”的替换池。baseline 中 candidate `周期资源` 为 15 events / helpful 93.33% / +9.85，`周期资源->周期资源` 为 6 / 100% / +12.49，fast RPS delta `>10` 为 10 / 100% / +5.56。风险是 candidate `综合行业`、`先进制造->综合行业`、signal gap `5_9`。
+- 决策：下一步可以设计一个 broader execution-visible replacement rule，但必须包含排除条件：避开 `综合行业`、过早 5-9 日替换、TREND 中过激 fast-RPS jump 和不佳 sector-pair。候选规则必须先在 TREND/WEAK historical replay 中达到 executed replacement comparable events >=10，且 selected win/return、opportunity cost 不劣化，才允许进入 cash/blocked-slot 替换矩阵。
+- Follow-up 决策：强桶交集执行规则已试错失败并撤回。TREND 的 `replace_visible_bucket_advantage` 只有 1 条 executed comparable event，selected win 42.31%，opportunity cost high；WEAK 广义样本 executed=0，低波子集也只有 1 条。交集诊断显示问题不在单桶质量，而在把多个正向桶相交后样本被杀掉：TREND 单桶 `rps_fast_delta=3_10`、`lowvol 0.25..0.35`、`sector_strength>=0.75` 各自有效，但三者同取不可作为上线候选；WEAK `周期资源` 候选桶足够正向但 current capacity/execution gate 没有接住。
+- 下一步边界：不要继续调 `replace_visible_bucket_advantage` 这种多阈值交集。更短路径是二选一：1) 用单桶 A/B（例如 TREND 只测 mild fast delta 或 WEAK 只测 cyclical candidate）验证 executed 样本速度；2) 重做 capacity replacement framework，让正向 replacement pool 先按候选桶排序替换最差持仓，而不是在入场条件里同时叠加多个正向桶。
+- 禁止项：不能把这些分桶当作生产信号；不能把 replacement pool helpful rate 当成真实前向；不能只因 WEAK 周期资源桶漂亮就恢复 SECTOR_ROUTE 或默认股票槽。
+
+## 2026-06-28 TREND visible-quality replacement mode 决策
+
+- 研究问题：能否用信号日可见的候选质量优势，把 TREND 替换事件池转化为足够多的 executed replacement events。
+- 规则边界：新增 `replace_visible_quality_advantage` 仅用于 `TREND_EXIT_REPLACE` research replay。它不使用未来收益、不进入生产、不自动换仓；条件为持仓 age>=10、候选 lowvol<=0.45、候选 RPS fast/slow 至少一个 >=82、visible quality 比持仓高 4 分以上，且 fast RPS 不显著弱于持仓。
+- 结果：真实库回放只执行 1 个 comparable replacement event，虽然该事件 helpful 100%、average advantage +23.68，但样本速度比旧模式更差；selected win 46.15% 仍低于 50% gate。replacement pool 仍大且正向（152 events / helpful 71.71% / +9.34），但执行规则未能把它转化为可上线证据。
+- 决策：该模式未改善组合上线路径，不能继续围绕单一 quality 差值阈值调参。下一步先做 event pool 的可见特征分桶，例如候选/持仓 sector_group、rps 差值、lowvol 差值、volume/sector_strength、holding age、held exit_reason，再设计规则；若连续再失败，应转向 WEAK replacement 机制或新的候选来源。
+
+## 2026-06-28 replacement-event pivot 决策
+
+- 研究问题：split replacement candidate 没有 replacement comparable events 后，是否存在更适合推进上线的“持仓替换机制”主线，而不是继续寻找更窄选股阈值。
+- TREND 证据：`TREND_EXIT_REPLACE` 证明替换机会池大且方向正。`hold_until_exit` 有 152 replacement comparable events，真实替换 helpful rate 73.03%，average advantage +9.81；`replace_losing_holding_candidate` 同样有 152 events，helpful 73.03%，average +10.84。但执行规则只触发 2-4 个 replacement events，helpful 50%，且 selected win 40%-48%，仍被 `CAPITAL_WIN_GATE_FAILED / REPLACEMENT_SAMPLE_PENDING` 阻断。
+- WEAK 证据：`WEAK_EXIT_FILTER` 提供更可执行但样本薄的替换线。`baseline_current_config` 66 events，helpful 68.18%，average +4.75，best executed events=3 / helpful 100% / average +15.16；`loss5_break_5d_low` 65 events，helpful 66.15%，average +4.28，best executed events=2 / helpful 100% / average +15.25。`lowvol_045_075_rpsslow_80_loss5_break_5d_low` 自身胜率/收益强（26 samples，76.92%，+5.83），但 events 只有 8，best executed events 只有 1。
+- 决策：replacement-event 路径优先级上升。后续不应继续围绕 `REPAIR_STRONG_LOWVOL_SPLIT_RECLAIM` 的 lowvol/rps 阈值扩样，而应重做/扩展持仓替换执行规则：把 TREND/WEAK 的大 replacement advantage 池转化为 >=10 条 executed comparable events，并同时满足 selected win/return、opportunity cost、近期样本和 cash/blocked-slot 左尾约束。
+- 禁止项：这些 replay 不能直接转生产；不能自动换仓；不能把 replacement helpful rate 当作真实前向；不能只因 candidate-vs-holding 事件池漂亮就恢复股票槽。
+
+## 2026-06-28 REPAIR_STRONG_LOWVOL split 扩样降级决策
+
+- 研究问题：`REPAIR_STRONG_LOWVOL_SPLIT_RECLAIM` 的前三段指标很强，但没有 replacement comparable events；本轮验证继续扩相邻窗口是否能形成可替代现金/被阻断股票槽的证据。
+- 执行与结果：offset36 为 2 samples、win 50.0%、average +2.60%；offset48 为 4 samples、win 25.0%、average +1.48%、20d average -0.98%。两段均无 replacement comparable events，也没有改善 opportunity/replacement gate。
+- 扩展聚合：五段合并后 31 samples，managed win 70.97%，average +6.15%，仍优于 broad 版平均收益，但相较前三段 25 samples / win 80.0% / +7.18% 明显回落。
+- 核心阻断：holding window 仍 `STRUCTURE_SPLIT_REQUIRED`，time-exit 仅 4 条、win 50.0%、average +0.60%；full-window 不可上线。replacement comparable events 仍为 0，无法证明满仓时“新候选替换旧持仓”优于持有或现金。
+- 决策：保留 split candidate 作为正收益研究候选，但不再把它作为下一轮唯一主线，也不继续围绕同一 lowvol/rps 阈值族扩样内卷。下一步优先寻找能产生 replacement comparable events 的候选来源或组合持仓替换机制，再做 cash/blocked-slot 替换矩阵。
+- 边界：这仍是 historical research evidence；不能标记为生产、formal forward 或真实交易证据。
+
+## 2026-06-28 REPAIR_STRONG_LOWVOL split candidate 决策
+
+- 研究问题：上轮 `REPAIR_STRONG_LOWVOL_RECLAIM` 已成为 replacement 主线但混有弱桶，本轮验证剔除 `lowvol>=0.35` 与 `rps_fast>=90` 后，是否能形成更强备选 sleeve。
+- 样本边界：只使用 `COMPLEMENTARY_CANDIDATES` historical research experiment；日志为 `..\logs\repair_strong_lowvol_split_focus_20260628.jsonl`、`..\logs\repair_strong_lowvol_split_offset12_20260628.jsonl`、`..\logs\repair_strong_lowvol_split_offset24_20260628.jsonl`，聚合为 `..\logs\repair_strong_lowvol_split_summary_20260628.jsonl`。不写 TradeThesis、不建仓、不自动交易、不计 formal forward。
+- 结果：split candidate 三段均为正，分别为 7 samples / win 71.43% / average +7.28%，11 samples / win 90.91% / average +8.22%，7 samples / win 71.43% / average +5.45%；聚合去重 25 samples，managed win 80.0%，average +7.18%。
+- 相对 broad 版本：`REPAIR_STRONG_LOWVOL_RECLAIM` broad 聚合为 50 samples，win 64.0%，average +4.59%；split 版把样本减半但胜率和平均收益明显提高，证明结构拆分方向有效。
+- 阻断点：生产 gate 仍为 `STRUCTURE_SPLIT_REQUIRED`，原因是仍有 disabled structures；holding window 为 `EARLY_EXIT_PREFERRED`，time-exit 样本只有 2 条且 average +2.10，不足以证明完整持有窗口。`rps_fast 70..80` 仍是弱桶，8 samples / win 50.0% / average +0.90。
+- 决策：`REPAIR_STRONG_LOWVOL_SPLIT_RECLAIM` 升为 replacement 主线的结构拆分继任候选，但不是生产策略。下一步优先扩 early-exit 样本，并做 cash / blocked stock slot 替换对照，要求同时看 average return、worst return、MAE 和样本成熟速度。
+
+## 2026-06-28 REPAIR_STRONG_LOWVOL replacement 主线决策
+
+- 研究问题：默认 research combo 的 `DEFENSIVE_REPLACEMENT / SECTOR_ROUTE` 已被 historical mature gate 拦下后，是否存在比现金更值得继续推进的 replacement sleeve。
+- 样本边界：只使用 `COMPLEMENTARY_CANDIDATES` historical research experiment；不写 TradeThesis、不建仓、不触发自动交易、不计 formal forward。日志为 `..\logs\complementary_replacement_screen_20260628.jsonl`、`..\logs\repair_strong_lowvol_replacement_focus_20260628.jsonl`、`..\logs\repair_strong_lowvol_replacement_offset12_20260628.jsonl`、`..\logs\repair_strong_lowvol_replacement_offset24_20260628.jsonl`，聚合为 `..\logs\repair_strong_lowvol_replacement_summary_20260628.jsonl`。
+- Broad screen 决策：`REPAIR_STRONG_LOWVOL_RECLAIM` 是当前 replacement family 里唯一进入主线的正反馈。首轮 5 samples win 60.0%、average +3.68，selected 4 samples win 75.0%、average +6.34；`EXPANSION_RS_PULLBACK` 同轮 35 samples 仅 win 11.43%、average -5.49，其它 EXPANSION/medical/momentum 方向样本为负或无覆盖，不作为下一主线。
+- 稳定性复核：定向 offset0 / offset12 / offset24 后，聚合去重为 50 samples，managed win 64.0%、average +4.59%，period stability passed。强正反馈分桶包括 `周期资源` 11 samples win 81.82%、average +7.45，`lowvol 0.30..0.35` 9 samples win 88.89%、average +10.04，`rps_fast 80..90` 27 samples win 74.07%、average +6.52。
+- 阻断点：聚合 gate 仍为 `STRUCTURE_SPLIT_REQUIRED`，production_ready=false；风险桶包括 `lowvol>=0.35` 18 samples win 44.44%、average +1.66，以及 `rps_fast>=90` 10 samples win 40.0%、average +0.35。holding window decision 为 `STRUCTURE_SPLIT_REQUIRED` / `EARLY_EXIT_PREFERRED`，需要扩展早退样本，不可直接上线。
+- 决策：把 `REPAIR_STRONG_LOWVOL_RECLAIM` 升为当前 replacement combo 主线候选；下一步做结构拆分与早退验证，优先测试 positive buckets 与风险桶剔除/降权，而不是继续扩已失败的 public utility、core defensive、EXPANSION proxy 或 SECTOR_ROUTE score-floor。
+
 ## 2026-06-28 Daily Plan research maturity gate 决策
 
 - 决策：当前默认 research combo 的两个核心股票 sleeve 在 historical mature gate 中均为 `REWORK_REQUIRED`，因此不再让它们自动占用今日 Daily Plan research stock slots；对应名额改由 `CASH_RESERVE` 承接，直到 sleeve 被重做或替代组合在组合层指标上通过。

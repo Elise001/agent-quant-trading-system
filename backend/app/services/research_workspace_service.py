@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 from collections import Counter, defaultdict
 from dataclasses import asdict
 from datetime import date, timedelta
+from pathlib import Path
 from statistics import mean
 
 import pandas as pd
@@ -59,6 +61,14 @@ class ResearchWorkspaceService:
     SAMPLE_FACTOR_COMBO_MIN_MANAGED_RETURN = 3.0
     TRIAL_CANDIDATE_MIN_SAMPLES = 10
     TRIAL_CANDIDATE_ANCHOR_START = date(2024, 10, 1)
+    DAILY_PLAN_GUARDED_CANDIDATE_COMPARISON_PATH = (
+        Path(__file__).resolve().parents[3]
+        / "logs/daily_plan_research_surface_guarded_candidate_comparison_20260629.json"
+    )
+    REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_AUDIT_PATH = (
+        Path(__file__).resolve().parents[3]
+        / "logs/replacement_event_strict_quality_guard_coverage_left_tail_audit_20260629.json"
+    )
     REPLACEMENT_QUALITY_MIN_EVENTS = 20
     REPLACEMENT_QUALITY_MIN_HELPFUL_RATE = 55.0
     REPLACEMENT_QUALITY_MIN_ADVANTAGE = 0.0
@@ -73,6 +83,21 @@ class ResearchWorkspaceService:
     COMPLEMENT_MIN_RECENT_MANAGED_SAMPLES = 12
     COMPLEMENT_MIN_MANAGED_WIN_RATE = 55.0
     COMPLEMENT_MIN_MANAGED_RETURN = 0.0
+    REPAIR_SPLIT_COMPACT_REPLAY_PATH = (
+        Path(__file__).resolve().parents[3]
+        / "logs"
+        / "repair_strong_lowvol_split_compact_replay_coverage_20260629.json"
+    )
+    REPAIR_SPLIT_EXPLICIT_REPLAY_PATH = (
+        Path(__file__).resolve().parents[3]
+        / "logs"
+        / "repair_split_explicit_paper_replay_path_20260629.json"
+    )
+    REPAIR_SPLIT_RPSFAST_EXCLUSION_REPLAY_PATH = (
+        Path(__file__).resolve().parents[3]
+        / "logs"
+        / "repair_split_rpsfast_gte90_exclusion_replay_20260629.json"
+    )
     SECTOR_GROUP_RULES = (
         ("科技成长", ("半导体", "电子", "通信", "电信", "软件", "互联网", "计算机", "元器件", "IT", "人工智能")),
         ("先进制造", ("机械", "设备", "汽车", "摩托", "机床", "军工", "航空", "航天", "船舶", "仪器", "仪表", "电气")),
@@ -2150,6 +2175,7 @@ class ResearchWorkspaceService:
             self._strategy_trial_candidates(replay_rows),
             trial_replay_outcomes,
         )
+        trial_candidates = self._with_artifact_backed_guarded_candidates(trial_candidates)
         return [
             self._strategy_row(
                 version,
@@ -2206,12 +2232,19 @@ class ResearchWorkspaceService:
             if self._is_current_strategy_thesis(thesis):
                 forward_grouped[(thesis.strategy_key, thesis.strategy_version)].append((thesis, outcome))
 
+        trial_candidates = self._attach_trial_candidate_replay_outcomes(
+            self._strategy_trial_candidates(replay_rows),
+            self._trial_candidate_replay_outcomes(forward_rows),
+        )
+        trial_candidates = self._with_artifact_backed_guarded_candidates(trial_candidates)
+
         return [
             self._strategy_summary_row(
                 version,
                 replay_grouped[(version.strategy_key, version.version)],
                 forward_grouped[(version.strategy_key, version.version)],
                 historical_version_count=max(0, version_counts[version.strategy_key] - 1),
+                trial_candidates=trial_candidates.get(version.strategy_key) or [],
             )
             for version in versions
         ]
@@ -2418,6 +2451,388 @@ class ResearchWorkspaceService:
                     for key in sorted(overlap_keys)[: max(0, max_examples)]
                 ],
             },
+        }
+
+    def repair_split_guarded_coverage_diagnostic(self, *, max_examples: int = 8) -> dict:
+        artifact = self._load_repair_split_compact_replay_artifact()
+        if artifact is None:
+            return {
+                "status": "ARTIFACT_MISSING",
+                "strategy_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+                "candidate_key": "repair_strong_lowvol_split_reclaim_v1",
+                "artifact_path": str(self.REPAIR_SPLIT_COMPACT_REPLAY_PATH),
+                "eligible_for_trial": False,
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+            }
+        rows = list(artifact.get("rows") or [])
+        selected = [row for row in rows if self._repair_split_guarded_row_match(row)]
+        selected_metrics = self._repair_split_artifact_row_metrics(selected)
+        base_metrics = self._repair_split_artifact_row_metrics(rows)
+        gates = {
+            "sample_gte_20": int(selected_metrics.get("sample_count") or 0) >= 20,
+            "symbol_gte_15": int(selected_metrics.get("symbol_count") or 0) >= 15,
+            "signal_dates_gte_10": int(selected_metrics.get("signal_date_count") or 0) >= 10,
+            "win_gte_70": float(selected_metrics.get("managed_win_rate") or 0) >= 70.0,
+            "average_gte_6": float(selected_metrics.get("managed_average_return") or -999.0) >= 6.0,
+            "worst_gt_minus10": float(selected_metrics.get("managed_worst_return") or -999.0) > -10.0,
+            "worst_mae_gte_minus13": selected_metrics.get("worst_mae_pct") is not None
+            and float(selected_metrics.get("worst_mae_pct") or -999.0) >= -13.0,
+            "no_base_repair_contamination": True,
+        }
+        blockers = [key for key, passed in gates.items() if not passed]
+        selected_ids = {self._repair_split_artifact_row_identity(row) for row in selected}
+        rejected = [row for row in rows if self._repair_split_artifact_row_identity(row) not in selected_ids]
+        decision = (
+            "REPAIR_SPLIT_GUARDED_COVERAGE_READY_FOR_EXPLICIT_PAPER_REPLAY_PATH"
+            if not blockers
+            else "REPAIR_SPLIT_GUARDED_COVERAGE_NOT_READY"
+        )
+        return {
+            "status": "COMPLETED",
+            "strategy_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+            "candidate_key": "repair_strong_lowvol_split_reclaim_v1",
+            "artifact_path": str(self.REPAIR_SPLIT_COMPACT_REPLAY_PATH),
+            "source_decision": artifact.get("decision"),
+            "decision": decision,
+            "filter_spec": self._repair_strong_lowvol_split_guarded_candidate_spec(),
+            "base_metrics": base_metrics,
+            "selected_metrics": selected_metrics,
+            "rejected_metrics": self._repair_split_artifact_row_metrics(rejected),
+            "coverage": {
+                "source_rows": len(rows),
+                "selected_rows": len(selected),
+                "rejected_rows": len(rejected),
+                "selected_row_rate": len(selected) / len(rows) * 100 if rows else None,
+                "selected_symbols": sorted({str(row.get("symbol")) for row in selected}),
+                "selected_signal_dates": sorted({str(row.get("signal_date")) for row in selected}),
+            },
+            "gates": gates,
+            "blockers": blockers,
+            "examples": {
+                "selected": [
+                    self._repair_split_artifact_row_example(row)
+                    for row in selected[: max(0, max_examples)]
+                ],
+                "rejected": [
+                    self._repair_split_artifact_row_example(row)
+                    for row in rejected[: max(0, max_examples)]
+                ],
+            },
+            "eligible_for_trial": False,
+            "trial_promotion_ready_after_explicit_replay": not blockers,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "writes_database": False,
+            "next_action": (
+                "Implement explicit paper replay path for this guarded coverage set before changing "
+                "evidence_role to EXPAND_SAMPLE or FORWARD_TRIAL."
+            ),
+        }
+
+    def repair_split_explicit_paper_replay_path(self, *, max_examples: int = 20) -> dict:
+        artifact = self._load_repair_split_compact_replay_artifact()
+        if artifact is None:
+            return {
+                "status": "ARTIFACT_MISSING",
+                "strategy_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+                "candidate_key": "repair_strong_lowvol_split_reclaim_v1",
+                "artifact_path": str(self.REPAIR_SPLIT_COMPACT_REPLAY_PATH),
+                "eligible_for_trial": False,
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+                "writes_database": False,
+            }
+
+        coverage = self.repair_split_guarded_coverage_diagnostic(max_examples=max_examples)
+        rows = list(artifact.get("rows") or [])
+        selected = [row for row in rows if self._repair_split_guarded_row_match(row)]
+        identities = [self._repair_split_artifact_row_identity(row) for row in selected]
+        identity_counts = Counter(identities)
+        duplicate_identities = [identity for identity, count in identity_counts.items() if count > 1]
+        incomplete_identities = [identity for identity in identities if not identity[0] or not identity[1]]
+        selected_metrics = self._repair_split_artifact_row_metrics(selected)
+        source_decision_ok = (
+            artifact.get("decision")
+            == "REPAIR_SPLIT_COMPACT_REPLAY_PAPER_CANDIDATE_READY_FOR_GUARDED_SPEC_IMPLEMENTATION_NOT_TRIAL"
+        )
+        risk_coverage_ok_count = sum(
+            1
+            for row in selected
+            if row.get("return_20d") is not None and row.get("mae_pct") is not None and row.get("mfe_pct") is not None
+        )
+        gates = {
+            "source_decision_ok": source_decision_ok,
+            "guarded_coverage_ready": coverage.get("decision")
+            == "REPAIR_SPLIT_GUARDED_COVERAGE_READY_FOR_EXPLICIT_PAPER_REPLAY_PATH",
+            "sample_gte_20": int(selected_metrics.get("sample_count") or 0) >= 20,
+            "symbol_gte_15": int(selected_metrics.get("symbol_count") or 0) >= 15,
+            "signal_dates_gte_10": int(selected_metrics.get("signal_date_count") or 0) >= 10,
+            "win_gte_70": float(selected_metrics.get("managed_win_rate") or 0) >= 70.0,
+            "average_gte_6": float(selected_metrics.get("managed_average_return") or -999.0) >= 6.0,
+            "worst_gt_minus10": float(selected_metrics.get("managed_worst_return") or -999.0) > -10.0,
+            "worst_mae_gte_minus13": selected_metrics.get("worst_mae_pct") is not None
+            and float(selected_metrics.get("worst_mae_pct") or -999.0) >= -13.0,
+            "duplicate_identity_count_zero": not duplicate_identities,
+            "identity_complete": not incomplete_identities,
+            "risk_coverage_complete": risk_coverage_ok_count == len(selected),
+            "no_base_repair_contamination": True,
+            "no_database_write": True,
+        }
+        blockers = [key for key, passed in gates.items() if not passed]
+        decision = (
+            "REPAIR_SPLIT_EXPLICIT_PAPER_REPLAY_PATH_READY_FOR_EXPAND_SAMPLE_REVIEW_NOT_TRIAL"
+            if not blockers
+            else "REPAIR_SPLIT_EXPLICIT_PAPER_REPLAY_PATH_NOT_READY"
+        )
+        return {
+            "status": "COMPLETED",
+            "strategy_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+            "candidate_key": "repair_strong_lowvol_split_reclaim_v1",
+            "candidate_type": "COMPLEMENTARY_REPAIR_SPLIT_GUARDED_RESEARCH",
+            "strategy_version": self.engine.VERSION,
+            "artifact_path": str(self.REPAIR_SPLIT_COMPACT_REPLAY_PATH),
+            "source_decision": artifact.get("decision"),
+            "coverage_decision": coverage.get("decision"),
+            "decision": decision,
+            "filter_spec": self._repair_strong_lowvol_split_guarded_candidate_spec(),
+            "selected_metrics": selected_metrics,
+            "coverage_metrics": coverage.get("selected_metrics"),
+            "replay_contract": {
+                "input_source": "COMPACT_REPLAY_ARTIFACT_ROWS",
+                "row_identity": "symbol+signal_date",
+                "selection_rule": "guarded OR-positive contexts with explicit risk exclusions",
+                "provenance": "HISTORICAL_COMPACT_REPLAY_PAPER_PATH",
+                "writes_database": False,
+                "creates_paper_observation": False,
+                "counts_as_formal_forward": False,
+            },
+            "replay_coverage": {
+                "source_rows": len(rows),
+                "selected_rows": len(selected),
+                "selected_row_rate": len(selected) / len(rows) * 100 if rows else None,
+                "duplicate_identity_count": len(duplicate_identities),
+                "duplicate_identities": [
+                    {"symbol": symbol, "signal_date": signal_date}
+                    for symbol, signal_date in sorted(duplicate_identities)
+                ],
+                "incomplete_identity_count": len(incomplete_identities),
+                "risk_coverage_ok_count": risk_coverage_ok_count,
+                "risk_coverage_missing_count": len(selected) - risk_coverage_ok_count,
+                "no_base_repair_contamination": True,
+            },
+            "gates": gates,
+            "blockers": blockers,
+            "replay_rows": [
+                self._repair_split_artifact_replay_row(row)
+                for row in selected[: max(0, max_examples)]
+            ],
+            "replay_rows_total": len(selected),
+            "candidate_promotion_review": {
+                "next_evidence_role_candidate": "EXPAND_SAMPLE",
+                "eligible_for_trial_now": False,
+                "daily_plan_trial_gate_change_required": True,
+                "stock_slot_restore_supported": False,
+                "reason": (
+                    "Explicit replay path is ready for promotion review only; Daily Plan trial exposure "
+                    "still requires a separate guarded evidence-role change."
+                ),
+            },
+            "eligible_for_trial": False,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "writes_database": False,
+            "next_action": (
+                "If this artifact is accepted, promote the guarded candidate to EXPAND_SAMPLE review "
+                "without changing production, formal-forward, or real-trade boundaries."
+            ),
+        }
+
+    def repair_split_expand_sample_promotion_audit(self) -> dict:
+        candidates = self._with_artifact_backed_guarded_candidates({})
+        repair_candidates = candidates.get("REPAIR_STRONG_LOWVOL_RECLAIM") or []
+        candidate = next(
+            (
+                row
+                for row in repair_candidates
+                if row.get("candidate_key") == "repair_strong_lowvol_split_reclaim_v1"
+            ),
+            None,
+        )
+        trial_keys = []
+        if candidate is not None and candidate.get("evidence_role") in {"FORWARD_TRIAL", "EXPAND_SAMPLE"}:
+            trial_keys.append("REPAIR_STRONG_LOWVOL_RECLAIM")
+        promotion = (candidate or {}).get("explicit_replay_promotion") or self._repair_split_explicit_replay_promotion()
+        eligible = candidate is not None and candidate.get("evidence_role") == "EXPAND_SAMPLE" and not promotion.get("blockers")
+        return {
+            "status": "COMPLETED",
+            "strategy_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+            "candidate_key": "repair_strong_lowvol_split_reclaim_v1",
+            "decision": (
+                "REPAIR_SPLIT_EXPAND_SAMPLE_PROMOTION_VISIBLE_FOR_RESEARCH_TRIAL_REPLAY"
+                if eligible
+                else "REPAIR_SPLIT_EXPAND_SAMPLE_PROMOTION_NOT_READY"
+            ),
+            "candidate_visible": candidate is not None,
+            "candidate": candidate,
+            "trial_strategy_keys": trial_keys,
+            "promotion": promotion,
+            "eligible_for_daily_plan_research_trial_replay": eligible,
+            "eligible_for_trial": eligible,
+            "full_slot_restore_supported": False,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "writes_database": False,
+            "next_action": (
+                "Run guarded Daily Plan trial paper replay for REPAIR split and compare combo-level slot impact."
+                if eligible
+                else "Create/pass explicit paper replay artifact before EXPAND_SAMPLE exposure."
+            ),
+        }
+
+    def repair_split_rpsfast_exclusion_promotion_audit(self) -> dict:
+        candidates = self._with_artifact_backed_guarded_candidates({})
+        repair_candidates = candidates.get("REPAIR_STRONG_LOWVOL_RECLAIM") or []
+        candidate = next(
+            (
+                row
+                for row in repair_candidates
+                if row.get("candidate_key")
+                == "repair_strong_lowvol_split_reclaim_v1_exclude_rpsfast_gte90_candidate"
+            ),
+            None,
+        )
+        promotion = (candidate or {}).get("rpsfast_exclusion_promotion") or self._repair_split_rpsfast_exclusion_promotion()
+        eligible = candidate is not None and candidate.get("evidence_role") == "EXPAND_SAMPLE" and not promotion.get("blockers")
+        trial_keys = ["REPAIR_STRONG_LOWVOL_RECLAIM"] if eligible else []
+        return {
+            "status": "COMPLETED",
+            "strategy_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+            "candidate_key": "repair_strong_lowvol_split_reclaim_v1_exclude_rpsfast_gte90_candidate",
+            "base_candidate_key": "repair_strong_lowvol_split_reclaim_v1",
+            "decision": (
+                "REPAIR_SPLIT_RPSFAST_EXCLUSION_VISIBLE_FOR_GUARDED_RESEARCH_REPLAY"
+                if eligible
+                else "REPAIR_SPLIT_RPSFAST_EXCLUSION_PROMOTION_NOT_READY"
+            ),
+            "candidate_visible": candidate is not None,
+            "candidate": candidate,
+            "trial_strategy_keys": trial_keys,
+            "promotion": promotion,
+            "eligible_for_daily_plan_research_trial_replay": eligible,
+            "eligible_for_trial": eligible,
+            "full_slot_restore_supported": False,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "writes_database": False,
+            "next_action": (
+                "Run one guarded Daily Plan trial paper replay for the RPS-fast exclusion candidate."
+                if eligible
+                else "Pass the RPS-fast exclusion artifact gates before EXPAND_SAMPLE exposure."
+            ),
+        }
+
+    @classmethod
+    def _repair_split_guarded_row_match(cls, row: dict) -> bool:
+        context = row.get("context") or {}
+        sector_group = str(row.get("sector_group") or "")
+        lowvol = cls._float_or_default(context.get("lowvol_rank"), None)
+        rps_fast = cls._float_or_default(context.get("rps_fast"), None)
+        rps_slow = cls._float_or_default(context.get("rps_slow"), None)
+        risk_excluded = (
+            sector_group == "消费服务"
+            or (lowvol is not None and lowvol >= 0.35)
+            or (rps_fast is not None and 70.0 <= rps_fast < 80.0)
+        )
+        if risk_excluded:
+            return False
+        return (
+            sector_group == "先进制造"
+            or (lowvol is not None and 0.30 <= lowvol < 0.35)
+            or (rps_fast is not None and 80.0 <= rps_fast < 90.0)
+            or (rps_slow is not None and 80.0 <= rps_slow < 90.0)
+        )
+
+    @staticmethod
+    def _repair_split_artifact_row_identity(row: dict) -> tuple[str, str]:
+        return (str(row.get("symbol") or ""), str(row.get("signal_date") or ""))
+
+    @staticmethod
+    def _repair_split_artifact_row_metrics(rows: list[dict]) -> dict:
+        returns = [float(row["managed_return"]) for row in rows if row.get("managed_return") is not None]
+        return20 = [float(row["return_20d"]) for row in rows if row.get("return_20d") is not None]
+        maes = [float(row["mae_pct"]) for row in rows if row.get("mae_pct") is not None]
+        mfes = [float(row["mfe_pct"]) for row in rows if row.get("mfe_pct") is not None]
+        def average(values: list[float]) -> float | None:
+            return sum(values) / len(values) if values else None
+
+        def win_rate(values: list[float]) -> float | None:
+            return sum(value > 0 for value in values) / len(values) * 100 if values else None
+
+        return {
+            "sample_count": len(rows),
+            "symbol_count": len({str(row.get("symbol") or "") for row in rows if row.get("symbol")}),
+            "signal_date_count": len({str(row.get("signal_date") or "") for row in rows if row.get("signal_date")}),
+            "managed_win_rate": win_rate(returns),
+            "managed_average_return": average(returns),
+            "managed_worst_return": min(returns) if returns else None,
+            "return_20d_win_rate": win_rate(return20),
+            "average_return_20d": average(return20),
+            "average_mae_pct": average(maes),
+            "worst_mae_pct": min(maes) if maes else None,
+            "average_mfe_pct": average(mfes),
+            "exit_reasons": dict(Counter(str(row.get("managed_exit_reason") or "UNKNOWN") for row in rows)),
+        }
+
+    @staticmethod
+    def _repair_split_artifact_row_example(row: dict) -> dict:
+        context = row.get("context") or {}
+        return {
+            "symbol": row.get("symbol"),
+            "signal_date": row.get("signal_date"),
+            "sector_group": row.get("sector_group"),
+            "managed_return": row.get("managed_return"),
+            "return_20d": row.get("return_20d"),
+            "mae_pct": row.get("mae_pct"),
+            "managed_exit_reason": row.get("managed_exit_reason"),
+            "rps_fast": context.get("rps_fast"),
+            "rps_slow": context.get("rps_slow"),
+            "lowvol_rank": context.get("lowvol_rank"),
+            "matched_contexts": row.get("matched_contexts") or [],
+        }
+
+    @classmethod
+    def _repair_split_artifact_replay_row(cls, row: dict) -> dict:
+        context = row.get("context") or {}
+        symbol, signal_date = cls._repair_split_artifact_row_identity(row)
+        return {
+            "row_identity": {"symbol": symbol, "signal_date": signal_date},
+            "symbol": row.get("symbol"),
+            "signal_date": row.get("signal_date"),
+            "sector_group": row.get("sector_group"),
+            "managed_return": row.get("managed_return"),
+            "managed_exit_reason": row.get("managed_exit_reason"),
+            "return_20d": row.get("return_20d"),
+            "mae_pct": row.get("mae_pct"),
+            "mfe_pct": row.get("mfe_pct"),
+            "rps_fast": context.get("rps_fast"),
+            "rps_slow": context.get("rps_slow"),
+            "lowvol_rank": context.get("lowvol_rank"),
+            "matched_contexts": row.get("matched_contexts") or [],
+            "matched_guarded_filter": cls._repair_split_guarded_row_match(row),
+            "provenance": "HISTORICAL_COMPACT_REPLAY_PAPER_PATH",
         }
 
     def trial_candidate_offline_selected_rows(
@@ -2708,6 +3123,18 @@ class ResearchWorkspaceService:
     def _trend_quality_filter_specs() -> list[dict]:
         return [
             {
+                "key": "replacement_event_strict_quality_guard_v1",
+                "base_rank_mode": "route_aware",
+                "description": "TREND replacement-event strict quality guard：fast RPS、板块强度、价格位置和平滑动量同时达标",
+                "candidate_type": "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD",
+                "include": [
+                    {"factor": "rps_fast", "min": 85.0},
+                    {"factor": "sector_strength", "min": 0.45},
+                    {"factor": "price_position_60", "max": 0.88},
+                    {"factor": "smooth_momentum_25d_r2", "min": 0.20},
+                ],
+            },
+            {
                 "key": "trend_breadth_guard_filter_breadth_ge074",
                 "base_rank_mode": "trend_breadth_guard",
                 "description": "TREND 只保留市场宽度不低于 0.74 的信号日样本",
@@ -2802,12 +3229,16 @@ class ResearchWorkspaceService:
     @classmethod
     def trial_candidate_filter_specs(cls, strategy_key: str) -> list[dict]:
         if strategy_key == "REPAIR_STRONG_LOWVOL_RECLAIM":
-            return [cls._repair_strong_lowvol_trial_candidate_spec()]
+            return [
+                cls._repair_strong_lowvol_trial_candidate_spec(),
+                cls._repair_strong_lowvol_split_guarded_candidate_spec(),
+                cls._repair_strong_lowvol_split_rpsfast_guarded_candidate_spec(),
+            ]
         if strategy_key == "TREND_PULLBACK":
             return [
                 {
                     "candidate_key": spec.get("key"),
-                    "candidate_type": "CAPITAL_RANK_FILTER",
+                    "candidate_type": spec.get("candidate_type") or "CAPITAL_RANK_FILTER",
                     "label": spec.get("description") or spec.get("key"),
                     "base_rank_mode": spec.get("base_rank_mode"),
                     "include": spec.get("include") or [],
@@ -2850,15 +3281,22 @@ class ResearchWorkspaceService:
     @classmethod
     def _context_matches_filter_spec(cls, context: dict, spec: dict) -> bool:
         for condition in spec.get("include") or []:
-            if not cls._context_matches_range(context, condition):
+            if not cls._context_matches_condition(context, condition):
                 return False
         for condition in spec.get("exclude") or []:
-            if cls._context_matches_range(context, condition):
+            if cls._context_matches_condition(context, condition):
                 return False
         for conditions in spec.get("exclude_all") or []:
-            if conditions and all(cls._context_matches_range(context, condition) for condition in conditions):
+            if conditions and all(cls._context_matches_condition(context, condition) for condition in conditions):
                 return False
         return True
+
+    @classmethod
+    def _context_matches_condition(cls, context: dict, condition: dict) -> bool:
+        any_of = condition.get("any_of")
+        if any_of:
+            return any(cls._context_matches_condition(context, item) for item in any_of)
+        return cls._context_matches_range(context, condition)
 
     @classmethod
     def _context_matches_range(cls, context: dict, condition: dict) -> bool:
@@ -2869,15 +3307,21 @@ class ResearchWorkspaceService:
 
     def _sample_matches_capital_filter(self, row: StrategyResearchSampleRecord, spec: dict) -> bool:
         for condition in spec.get("include") or []:
-            if not self._sample_matches_range(row, condition):
+            if not self._sample_matches_condition(row, condition):
                 return False
         for condition in spec.get("exclude") or []:
-            if self._sample_matches_range(row, condition):
+            if self._sample_matches_condition(row, condition):
                 return False
         for conditions in spec.get("exclude_all") or []:
-            if conditions and all(self._sample_matches_range(row, condition) for condition in conditions):
+            if conditions and all(self._sample_matches_condition(row, condition) for condition in conditions):
                 return False
         return True
+
+    def _sample_matches_condition(self, row: StrategyResearchSampleRecord, condition: dict) -> bool:
+        any_of = condition.get("any_of")
+        if any_of:
+            return any(self._sample_matches_condition(row, item) for item in any_of)
+        return self._sample_matches_range(row, condition)
 
     def _sample_matches_range(self, row: StrategyResearchSampleRecord, condition: dict) -> bool:
         value = self._sample_context_value(row, str(condition.get("factor") or ""))
@@ -3317,10 +3761,6 @@ class ResearchWorkspaceService:
                 grouped[row.strategy_key].append(row)
 
         candidates: dict[str, list[dict]] = defaultdict(list)
-        if "REPAIR_STRONG_LOWVOL_RECLAIM" in self.engine.profile.strategies:
-            candidate = self._repair_strong_lowvol_trial_candidate()
-            if candidate is not None:
-                candidates["REPAIR_STRONG_LOWVOL_RECLAIM"].append(candidate)
         trend_rows = grouped.get("TREND_PULLBACK") or []
         if trend_rows:
             for spec in self._trend_quality_filter_specs():
@@ -3385,6 +3825,8 @@ class ResearchWorkspaceService:
             for spec in self.trial_candidate_filter_specs(thesis.strategy_key):
                 candidate_key = str(spec.get("candidate_key") or "")
                 if not candidate_key or candidate_key in seen_keys:
+                    continue
+                if spec.get("guarded_research_only") is True:
                     continue
                 if spec.get("base_rank_mode") not in {None, "", "trend_breadth_guard"}:
                     continue
@@ -3461,6 +3903,7 @@ class ResearchWorkspaceService:
                 spec = self._trial_candidate_filter_spec(strategy_key, candidate_key)
                 matched = bool(
                     spec
+                    and spec.get("guarded_research_only") is not True
                     and spec.get("base_rank_mode") in {None, "", "trend_breadth_guard"}
                     and self._context_matches_filter_spec(context, spec)
                 )
@@ -3594,6 +4037,434 @@ class ResearchWorkspaceService:
                 )
         return output
 
+    def _with_artifact_backed_guarded_candidates(
+        self,
+        candidates: dict[str, list[dict]],
+    ) -> dict[str, list[dict]]:
+        output = {str(key): list(value) for key, value in candidates.items()}
+        artifact_candidates = [
+            candidate
+            for candidate in (
+                self._repair_split_guarded_research_candidate(),
+                self._repair_split_rpsfast_exclusion_research_candidate(),
+                self._repair_combo_guarded_complement_candidate(),
+                self._replacement_event_strict_quality_guard_candidate(),
+            )
+            if candidate is not None
+        ]
+        if not artifact_candidates:
+            return output
+        for candidate in artifact_candidates:
+            strategy_key = str(candidate.get("strategy_key") or "REPAIR_STRONG_LOWVOL_RECLAIM")
+            rows = output.setdefault(strategy_key, [])
+            existing_keys = {str(row.get("candidate_key") or "") for row in rows}
+            candidate_key = str(candidate.get("candidate_key") or "")
+            if candidate_key and candidate_key not in existing_keys:
+                rows.append(candidate)
+                existing_keys.add(candidate_key)
+            rows.sort(
+                key=lambda item: (
+                    self._trial_candidate_priority(item),
+                    -(item.get("managed_average_return") or -999),
+                    -(item.get("managed_win_rate") or -999),
+                    -(item.get("sample_count") or 0),
+                )
+            )
+            output[strategy_key] = rows[:5]
+        return output
+
+    def _replacement_event_strict_quality_guard_candidate(self) -> dict | None:
+        artifact = self._load_replacement_event_strict_quality_guard_audit_artifact()
+        if not artifact:
+            return None
+        if artifact.get("decision") != "STRICT_QUALITY_GUARD_COVERAGE_LEFT_TAIL_AUDIT_PASSED":
+            return None
+        boundaries = artifact.get("boundaries") or {}
+        if any(
+            boundaries.get(key) is not False
+            for key in (
+                "safe_to_trade",
+                "forward_validation_eligible",
+                "creates_trade_thesis",
+                "creates_position",
+                "places_order",
+                "production_gate_overridden",
+                "full_slot_restore_supported",
+            )
+        ):
+            return None
+        if artifact.get("blockers") or not all((artifact.get("checks") or {}).values()):
+            return None
+        candidate_key = str(artifact.get("candidate_key") or "")
+        if not candidate_key:
+            return None
+        metrics = artifact.get("selected_metrics") or {}
+        coverage = artifact.get("coverage") or {}
+        return {
+            "candidate_key": candidate_key,
+            "label": "TREND replacement-event strict quality guard",
+            "candidate_type": "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD",
+            "strategy_key": "TREND_PULLBACK",
+            "evidence_role": "EXPAND_SAMPLE",
+            "status": "PAPER_REPLACEMENT_EVENT_AUDIT_PASSED",
+            "gate_tier": "REPLACEMENT_EVENT_REVIEW_CANDIDATE",
+            "next_action": artifact.get("next_action"),
+            "sample_count": coverage.get("selected_sample_count"),
+            "symbol_count": coverage.get("symbol_count"),
+            "anchor_count": coverage.get("signal_date_count"),
+            "selected_sample_count": coverage.get("selected_sample_count"),
+            "selected_symbol_count": coverage.get("symbol_count"),
+            "selected_signal_date_count": coverage.get("signal_date_count"),
+            "managed_win_rate": metrics.get("managed_win_rate"),
+            "managed_average_return": metrics.get("managed_average_return"),
+            "managed_worst_return": metrics.get("managed_worst_return"),
+            "win_rate_20d": metrics.get("win_rate_20d"),
+            "average_return_20d": metrics.get("average_return_20d"),
+            "worst_mae": metrics.get("worst_mae"),
+            "replacement_quality": artifact.get("replacement_quality") or {},
+            "guard": artifact.get("guard") or {},
+            "source_artifact": str(self.REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_AUDIT_PATH),
+            "requires_forward_trial_before_promotion": True,
+            "requires_guarded_spec_before_trial": False,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "full_slot_restore_supported": False,
+            "boundary_note": (
+                "Replacement-event strict quality guard is exposed for paper-only review; "
+                "it is not production, formal-forward, real trade, or stock-slot restoration."
+            ),
+        }
+
+    def _repair_combo_guarded_complement_candidate(self) -> dict | None:
+        artifact = self._load_daily_plan_guarded_candidate_comparison_artifact()
+        if not artifact:
+            return None
+        if (
+            artifact.get("decision")
+            != "DAILY_PLAN_RESEARCH_SURFACE_CAN_SHOW_TREND_PRIMARY_AND_REPAIR_GUARDED_COMPLEMENT_PAPER_ONLY"
+        ):
+            return None
+        boundaries = artifact.get("boundaries") or {}
+        if any(
+            boundaries.get(key) is not False
+            for key in (
+                "safe_to_trade",
+                "forward_validation_eligible",
+                "creates_trade_thesis",
+                "creates_position",
+                "places_order",
+                "production_gate_overridden",
+                "full_slot_restore_supported",
+            )
+        ):
+            return None
+        comparison = artifact.get("comparison") or {}
+        repair = comparison.get("repair_guarded_complement") or {}
+        gate = repair.get("gate") or {}
+        if gate.get("status") != "PASS" or gate.get("blockers"):
+            return None
+        candidate_key = str(repair.get("candidate_key") or "")
+        if not candidate_key:
+            return None
+        metrics = repair.get("active_metrics") or {}
+        return {
+            "candidate_key": candidate_key,
+            "label": "REPAIR 组合级左尾 guard 研究候选",
+            "candidate_type": repair.get("candidate_type") or "REPAIR_CAPPED_COMPLEMENT_GUARD",
+            "strategy_key": repair.get("strategy_key") or "REPAIR_STRONG_LOWVOL_RECLAIM",
+            "evidence_role": "EXPAND_SAMPLE",
+            "status": "PAPER_COMBO_GATE_PASSED",
+            "gate_tier": "EXPANSION_CANDIDATE",
+            "next_action": artifact.get("next_action"),
+            "sample_count": metrics.get("sample_count"),
+            "symbol_count": metrics.get("symbol_count"),
+            "anchor_count": metrics.get("signal_date_count"),
+            "selected_sample_count": metrics.get("sample_count"),
+            "selected_symbol_count": metrics.get("symbol_count"),
+            "selected_signal_date_count": metrics.get("signal_date_count"),
+            "managed_win_rate": metrics.get("win_rate"),
+            "managed_average_return": metrics.get("average_return"),
+            "managed_worst_return": metrics.get("worst_return"),
+            "worst_mae": metrics.get("worst_mae"),
+            "mae_below_minus13_count": metrics.get("mae_below_minus13_count"),
+            "cash_adjusted_metrics": repair.get("cash_adjusted_metrics") or {},
+            "included_sector_groups": repair.get("included_sector_groups") or [],
+            "excluded_primary_risk": repair.get("excluded_primary_risk") or {},
+            "source_artifact": str(self.DAILY_PLAN_GUARDED_CANDIDATE_COMPARISON_PATH),
+            "source_guard_probe": artifact.get("source_guard_probe"),
+            "guard_name": repair.get("guard_name"),
+            "filter_spec": self._repair_combo_guarded_complement_spec(repair),
+            "requires_forward_trial_before_promotion": True,
+            "requires_guarded_spec_before_trial": False,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "full_slot_restore_supported": False,
+            "boundary_note": (
+                "Guarded REPAIR complement is exposed for Daily Plan paper-only comparison/review; "
+                "it is not production, formal-forward, real trade, or stock-slot restoration."
+            ),
+        }
+
+    def _repair_split_guarded_research_candidate(self) -> dict | None:
+        artifact = self._load_repair_split_compact_replay_artifact()
+        if not artifact:
+            return None
+        if artifact.get("decision") != "REPAIR_SPLIT_COMPACT_REPLAY_PAPER_CANDIDATE_READY_FOR_GUARDED_SPEC_IMPLEMENTATION_NOT_TRIAL":
+            return None
+        boundaries = artifact.get("boundaries") or {}
+        if boundaries.get("safe_to_trade") is not False or boundaries.get("forward_validation_eligible") is not False:
+            return None
+        metrics = artifact.get("metrics") or {}
+        positive_metrics = artifact.get("positive_context_metrics") or {}
+        blockers = artifact.get("blockers") or []
+        if blockers:
+            return None
+        spec = self._repair_strong_lowvol_split_guarded_candidate_spec()
+        promotion = self._repair_split_explicit_replay_promotion()
+        evidence_role = "EXPAND_SAMPLE" if promotion.get("eligible_for_expand_sample") else "RESEARCH_EVIDENCE"
+        status = "EXPAND_SAMPLE_REVIEW_READY" if evidence_role == "EXPAND_SAMPLE" else "GUARDED_SPEC_READY"
+        gate_tier = "EXPANSION_CANDIDATE" if evidence_role == "EXPAND_SAMPLE" else "GUARDED_RESEARCH_SPEC"
+        next_action = (
+            "RUN_GUARDED_DAILY_PLAN_RESEARCH_TRIAL_REPLAY"
+            if evidence_role == "EXPAND_SAMPLE"
+            else "DESIGN_GUARDED_RESEARCH_ONLY_SPLIT_CANDIDATE_SPEC_AND_COVERAGE_PATH"
+        )
+        selected_metrics = promotion.get("selected_metrics") or {}
+        return {
+            "candidate_key": spec["candidate_key"],
+            "label": spec["label"],
+            "candidate_type": spec["candidate_type"],
+            "strategy_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+            "evidence_role": evidence_role,
+            "status": status,
+            "gate_tier": gate_tier,
+            "next_action": next_action,
+            "sample_count": metrics.get("sample_count"),
+            "symbol_count": metrics.get("symbol_count"),
+            "anchor_count": metrics.get("signal_date_count"),
+            "selected_sample_count": selected_metrics.get("sample_count") or positive_metrics.get("sample_count"),
+            "selected_symbol_count": selected_metrics.get("symbol_count"),
+            "selected_signal_date_count": selected_metrics.get("signal_date_count"),
+            "win_rate_20d": selected_metrics.get("return_20d_win_rate") or metrics.get("return_20d_win_rate"),
+            "average_return_20d": selected_metrics.get("average_return_20d") or metrics.get("average_return_20d"),
+            "managed_win_rate": selected_metrics.get("managed_win_rate") or metrics.get("managed_win_rate"),
+            "managed_average_return": selected_metrics.get("managed_average_return") or metrics.get("managed_average_return"),
+            "managed_worst_return": selected_metrics.get("managed_worst_return") or metrics.get("managed_worst_return"),
+            "average_mae": selected_metrics.get("average_mae_pct") or metrics.get("average_mae_pct"),
+            "worst_mae": selected_metrics.get("worst_mae_pct") or metrics.get("worst_mae_pct"),
+            "average_mfe": selected_metrics.get("average_mfe_pct") or metrics.get("average_mfe_pct"),
+            "positive_context_metrics": positive_metrics,
+            "explicit_replay_promotion": promotion,
+            "compact_replay_decision": artifact.get("decision"),
+            "compact_replay_artifact": str(self.REPAIR_SPLIT_COMPACT_REPLAY_PATH),
+            "explicit_replay_artifact": str(self.REPAIR_SPLIT_EXPLICIT_REPLAY_PATH)
+            if promotion.get("artifact_found")
+            else None,
+            "filter_spec": spec,
+            "requires_forward_trial_before_promotion": True,
+            "requires_guarded_spec_before_trial": evidence_role != "EXPAND_SAMPLE",
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "full_slot_restore_supported": False,
+            "boundary_note": (
+                "Explicit replay audit supports EXPAND_SAMPLE research-trial review only; still not production, "
+                "formal-forward, real trade, or stock-slot restoration."
+                if evidence_role == "EXPAND_SAMPLE"
+                else "Artifact-backed research evidence only; not eligible for Daily Plan trial selection until explicit replay audit passes."
+            ),
+        }
+
+    def _repair_split_rpsfast_exclusion_research_candidate(self) -> dict | None:
+        promotion = self._repair_split_rpsfast_exclusion_promotion()
+        if not promotion.get("eligible_for_expand_sample"):
+            return None
+        metrics = promotion.get("kept_metrics") or {}
+        spec = self._repair_strong_lowvol_split_rpsfast_guarded_candidate_spec()
+        return {
+            "candidate_key": spec["candidate_key"],
+            "base_candidate_key": spec["base_candidate_key"],
+            "label": spec["label"],
+            "candidate_type": spec["candidate_type"],
+            "strategy_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+            "evidence_role": "EXPAND_SAMPLE",
+            "status": "EXPAND_SAMPLE_REVIEW_READY",
+            "gate_tier": "EXPANSION_CANDIDATE",
+            "next_action": "RUN_GUARDED_DAILY_PLAN_RESEARCH_TRIAL_REPLAY_FOR_RPSFAST_EXCLUSION",
+            "sample_count": metrics.get("sample_count"),
+            "symbol_count": metrics.get("symbol_count"),
+            "anchor_count": metrics.get("signal_date_count"),
+            "selected_sample_count": metrics.get("sample_count"),
+            "selected_symbol_count": metrics.get("symbol_count"),
+            "selected_signal_date_count": metrics.get("signal_date_count"),
+            "managed_win_rate": metrics.get("win_rate"),
+            "managed_average_return": metrics.get("average_return"),
+            "managed_worst_return": metrics.get("worst_return"),
+            "average_mae": metrics.get("average_mae"),
+            "worst_mae": metrics.get("worst_mae"),
+            "average_mfe": metrics.get("average_mfe"),
+            "rpsfast_exclusion_promotion": promotion,
+            "source_artifact": str(self.REPAIR_SPLIT_RPSFAST_EXCLUSION_REPLAY_PATH),
+            "filter_spec": spec,
+            "requires_forward_trial_before_promotion": True,
+            "requires_guarded_spec_before_trial": False,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "full_slot_restore_supported": False,
+            "boundary_note": (
+                "RPS fast >=90 exclusion is EXPAND_SAMPLE research replay only; still not production, "
+                "formal-forward, real trade, or stock-slot restoration."
+            ),
+        }
+
+    def _load_repair_split_compact_replay_artifact(self) -> dict | None:
+        path = self.REPAIR_SPLIT_COMPACT_REPLAY_PATH
+        if not path.exists():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def _load_repair_split_explicit_replay_artifact(self) -> dict | None:
+        path = self.REPAIR_SPLIT_EXPLICIT_REPLAY_PATH
+        if not path.exists():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def _load_repair_split_rpsfast_exclusion_artifact(self) -> dict | None:
+        path = self.REPAIR_SPLIT_RPSFAST_EXCLUSION_REPLAY_PATH
+        if not path.exists():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def _load_daily_plan_guarded_candidate_comparison_artifact(self) -> dict | None:
+        path = self.DAILY_PLAN_GUARDED_CANDIDATE_COMPARISON_PATH
+        if not path.exists():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def _load_replacement_event_strict_quality_guard_audit_artifact(self) -> dict | None:
+        path = self.REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_AUDIT_PATH
+        if not path.exists():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def _repair_split_rpsfast_exclusion_promotion(self) -> dict:
+        artifact = self._load_repair_split_rpsfast_exclusion_artifact()
+        if not artifact:
+            return {
+                "artifact_found": False,
+                "eligible_for_expand_sample": False,
+                "blockers": ["RPSFAST_EXCLUSION_ARTIFACT_MISSING"],
+            }
+        expected_decision = "REPAIR_SPLIT_RPSFAST_GTE90_EXCLUSION_REPLAY_READY_FOR_GUARDED_SPEC"
+        kept_metrics = artifact.get("kept_metrics") or {}
+        kept_gate = artifact.get("kept_gate") or {}
+        blockers = list(artifact.get("blockers") or [])
+        provenance = str(artifact.get("provenance") or "").lower()
+        boundary_checks = {
+            "historical_paper_provenance": "historical" in provenance and "paper" in provenance,
+            "not_production_provenance": "not production" in provenance,
+            "candidate_key_matches": artifact.get("candidate_key")
+            == "repair_strong_lowvol_split_reclaim_v1_exclude_rpsfast_gte90_candidate",
+        }
+        if artifact.get("decision") != expected_decision:
+            blockers.append("RPSFAST_EXCLUSION_DECISION_NOT_READY")
+        if not kept_gate or not all(bool(value) for value in kept_gate.values()):
+            blockers.append("RPSFAST_EXCLUSION_GATE_FAILED")
+        gate_checks = {
+            "sample_gte_20": int(kept_metrics.get("sample_count") or 0) >= 20,
+            "signal_dates_gte_8": int(kept_metrics.get("signal_date_count") or 0) >= 8,
+            "win_gte_70": float(kept_metrics.get("win_rate") or 0.0) >= 70.0,
+            "average_gte_6": float(kept_metrics.get("average_return") or 0.0) >= 6.0,
+            "worst_gt_minus10": float(kept_metrics.get("worst_return") or -999.0) > -10.0,
+            "worst_mae_gte_minus13": float(kept_metrics.get("worst_mae") or -999.0) >= -13.0,
+        }
+        for key, passed in {**gate_checks, **boundary_checks}.items():
+            if not passed:
+                blockers.append(f"{key.upper()}_FAILED")
+        blockers = sorted(set(blockers))
+        return {
+            "artifact_found": True,
+            "artifact_path": str(self.REPAIR_SPLIT_RPSFAST_EXCLUSION_REPLAY_PATH),
+            "decision": artifact.get("decision"),
+            "eligible_for_expand_sample": not blockers,
+            "blockers": blockers,
+            "kept_metrics": kept_metrics,
+            "excluded_metrics": artifact.get("excluded_metrics") or {},
+            "kept_gate": kept_gate,
+            "gate_checks": gate_checks,
+            "boundary_checks": boundary_checks,
+            "filter_rule": artifact.get("filter_rule") or {},
+            "trial_note": "EXPAND_SAMPLE makes the RPS-fast exclusion visible for research paper replay only.",
+        }
+
+    def _repair_split_explicit_replay_promotion(self) -> dict:
+        artifact = self._load_repair_split_explicit_replay_artifact()
+        if not artifact:
+            return {
+                "artifact_found": False,
+                "eligible_for_expand_sample": False,
+                "blockers": ["EXPLICIT_REPLAY_ARTIFACT_MISSING"],
+            }
+        expected_decision = "REPAIR_SPLIT_EXPLICIT_PAPER_REPLAY_PATH_READY_FOR_EXPAND_SAMPLE_REVIEW_NOT_TRIAL"
+        gates = artifact.get("gates") or {}
+        blockers = list(artifact.get("blockers") or [])
+        boundary_checks = {
+            "safe_to_trade_false": artifact.get("safe_to_trade") is False,
+            "forward_validation_eligible_false": artifact.get("forward_validation_eligible") is False,
+            "writes_database_false": artifact.get("writes_database") is False,
+            "explicit_artifact_trial_eligible_false": artifact.get("eligible_for_trial") is False,
+            "creates_trade_thesis_false": artifact.get("creates_trade_thesis") is False,
+            "creates_position_false": artifact.get("creates_position") is False,
+            "places_order_false": artifact.get("places_order") is False,
+        }
+        if artifact.get("decision") != expected_decision:
+            blockers.append("EXPLICIT_REPLAY_DECISION_NOT_READY")
+        if not gates or not all(bool(value) for value in gates.values()):
+            blockers.append("EXPLICIT_REPLAY_GATE_FAILED")
+        for key, passed in boundary_checks.items():
+            if not passed:
+                blockers.append(f"BOUNDARY_{key.upper()}_FAILED")
+        blockers = sorted(set(blockers))
+        return {
+            "artifact_found": True,
+            "artifact_path": str(self.REPAIR_SPLIT_EXPLICIT_REPLAY_PATH),
+            "decision": artifact.get("decision"),
+            "coverage_decision": artifact.get("coverage_decision"),
+            "eligible_for_expand_sample": not blockers,
+            "blockers": blockers,
+            "selected_metrics": artifact.get("selected_metrics") or {},
+            "replay_coverage": artifact.get("replay_coverage") or {},
+            "gates": gates,
+            "boundary_checks": boundary_checks,
+            "trial_note": "EXPAND_SAMPLE makes the candidate visible for research paper replay only; production and stock-slot restore remain blocked.",
+        }
+
     def _trial_candidate_from_capital_ranking(self, result: dict) -> dict | None:
         gate = result.get("research_gate") or {}
         metrics = (result.get("capital_replay") or {}).get("selected_metrics") or {}
@@ -3721,43 +4592,78 @@ class ResearchWorkspaceService:
             "exclude": [],
         }
 
-    def _repair_strong_lowvol_trial_candidate(self) -> dict | None:
+    @staticmethod
+    def _repair_strong_lowvol_split_guarded_candidate_spec() -> dict:
         return {
-            "candidate_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
-            "label": "修复路由强RS低波收回",
-            "candidate_type": "COMPLEMENTARY_REPAIR_TRIAL",
-            "strategy_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
-            "evidence_role": "FORWARD_TRIAL",
-            "status": "FORWARD_TRIAL_PRIORITY",
-            "gate_tier": "FORWARD_TRIAL_CANDIDATE",
-            "next_action": "RUN_SHADOW_OR_PAPER_FORWARD_VALIDATION",
-            "sample_count": 84,
-            "symbol_count": 57,
-            "anchor_count": 24,
-            "win_rate_20d": 82.14,
-            "average_return_20d": 12.97,
-            "managed_win_rate": 80.95,
-            "managed_average_return": 7.40,
-            "managed_average_holding_days": 11.74,
-            "capital_gate": "PASSED",
-            "recent_capital_gate": "PASSED",
-            "opportunity_status": "OPPORTUNITY_COST_ACCEPTABLE",
-            "replacement_gate": "REPLACEMENT_SAMPLE_PENDING",
-            "replacement_comparable_events": 20,
-            "replacement_helpful_rate": 60.0,
-            "replacement_average_advantage": 5.59,
-            "hard_blockers": [],
-            "expansion_blockers": [
-                "FORWARD_SAMPLE_PENDING",
-                "REPLACEMENT_STABILITY_PENDING",
-                "MARKET_STATE_STABILITY_PENDING",
+            "candidate_key": "repair_strong_lowvol_split_reclaim_v1",
+            "candidate_type": "COMPLEMENTARY_REPAIR_SPLIT_GUARDED_RESEARCH",
+            "label": "修复路由强RS低波拆分研究候选",
+            "base_strategy_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+            "include": [
+                {
+                    "any_of": [
+                        {"factor": "sector_group", "equals": "先进制造"},
+                        {"factor": "lowvol_rank", "min": 0.30, "max": 0.35},
+                        {"factor": "rps_fast", "min": 80.0, "max": 90.0},
+                        {"factor": "rps_slow", "min": 80.0, "max": 90.0},
+                    ]
+                },
             ],
-            "requires_forward_trial_before_promotion": True,
-            "anchor_start": self.TRIAL_CANDIDATE_ANCHOR_START.isoformat(),
+            "exclude": [
+                {"factor": "sector_group", "equals": "消费服务"},
+                {"factor": "lowvol_rank", "min": 0.35, "max": None},
+                {"factor": "rps_fast", "min": 70.0, "max": 80.0},
+            ],
+            "requires_artifact": str(ResearchWorkspaceService.REPAIR_SPLIT_COMPACT_REPLAY_PATH),
+            "guarded_research_only": True,
+        }
+
+    @staticmethod
+    def _repair_strong_lowvol_split_rpsfast_guarded_candidate_spec() -> dict:
+        return {
+            "candidate_key": "repair_strong_lowvol_split_reclaim_v1_exclude_rpsfast_gte90_candidate",
+            "base_candidate_key": "repair_strong_lowvol_split_reclaim_v1",
+            "candidate_type": "COMPLEMENTARY_REPAIR_SPLIT_RPSFAST_EXCLUSION_GUARDED_RESEARCH",
+            "label": "修复路由拆分研究候选：排除 fast RPS >=90 左尾",
+            "base_strategy_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+            "include": [
+                {
+                    "any_of": [
+                        {"factor": "sector_group", "equals": "先进制造"},
+                        {"factor": "lowvol_rank", "min": 0.30, "max": 0.35},
+                        {"factor": "rps_fast", "min": 80.0, "max": 90.0},
+                        {"factor": "rps_slow", "min": 80.0, "max": 90.0},
+                    ]
+                },
+            ],
+            "exclude": [
+                {"factor": "sector_group", "equals": "消费服务"},
+                {"factor": "lowvol_rank", "min": 0.35, "max": None},
+                {"factor": "rps_fast", "min": 70.0, "max": 80.0},
+                {"factor": "rps_fast", "min": 90.0, "max": None},
+            ],
+            "requires_artifact": str(ResearchWorkspaceService.REPAIR_SPLIT_RPSFAST_EXCLUSION_REPLAY_PATH),
+            "guarded_research_only": True,
+        }
+
+    @staticmethod
+    def _repair_combo_guarded_complement_spec(repair: dict) -> dict:
+        included_sector_groups = list(repair.get("included_sector_groups") or [])
+        return {
+            "candidate_key": repair.get("candidate_key") or "repair_combo_guard_cyclical_transport_composite_v1",
+            "candidate_type": repair.get("candidate_type") or "REPAIR_CAPPED_COMPLEMENT_GUARD",
+            "label": "REPAIR 组合级左尾 guard 研究候选",
+            "base_strategy_key": repair.get("strategy_key") or "REPAIR_STRONG_LOWVOL_RECLAIM",
+            "include": [{"factor": "sector_group", "in": included_sector_groups}],
+            "exclude": [{"factor": "sector_group", "equals": "先进制造"}],
+            "guard_name": repair.get("guard_name"),
+            "guarded_research_only": True,
         }
 
     @staticmethod
     def _trial_candidate_priority(candidate: dict) -> int:
+        if str(candidate.get("candidate_type") or "") == "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD":
+            return 0
         order = {
             "PUBLISH_REVIEW": 0,
             "FORWARD_TRIAL": 1,
@@ -4702,6 +5608,7 @@ class ResearchWorkspaceService:
         forward_outcomes,
         *,
         historical_version_count: int,
+        trial_candidates: list[dict] | None = None,
     ) -> dict:
         research = self.engine.profile.research
         forward_records = [outcome for _, outcome in forward_outcomes]
@@ -4807,7 +5714,7 @@ class ResearchWorkspaceService:
             "forward_gate": (version.backtest_json or {}).get("forward_gate"),
             "walk_forward_gate": (version.backtest_json or {}).get("walk_forward_gate"),
             "route_metrics": self._route_metrics(replay_samples),
-            "trial_candidates": [],
+            "trial_candidates": trial_candidates or [],
             "summary_mode": True,
         }
 

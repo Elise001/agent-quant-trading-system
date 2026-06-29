@@ -46,6 +46,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "daily-plan-research-downshift-preview",
             "trial-paper-replay",
             "trial-coverage-diagnostic",
+            "repair-split-guarded-coverage",
+            "repair-split-explicit-paper-replay",
+            "repair-split-expand-sample-promotion-audit",
+            "repair-split-rpsfast-exclusion-promotion-audit",
             "offline-selected-paper-replay",
             "sector-routing-diagnostic",
             "sector-route-paper-replay",
@@ -2299,6 +2303,9 @@ def compact_daily_plan_research_downshift_preview(result: dict[str, Any]) -> dic
     execution_actionability = result.get("execution_actionability") or {}
     snapshot_diagnostics = execution_actionability.get("snapshot_diagnostics") or {}
     research_maturity_gate = result.get("research_maturity_gate") or {}
+    launch_candidate = result.get("research_launch_candidate") or {}
+    replacement_candidate = result.get("replacement_research_trial_candidate") or {}
+    replacement_candidates = list(result.get("replacement_research_trial_candidates") or [])
     return {
         "status": result.get("status"),
         "signal_date": result.get("signal_date"),
@@ -2410,6 +2417,97 @@ def compact_daily_plan_research_downshift_preview(result: dict[str, Any]) -> dic
             },
             "selected_symbols": (stability_preview.get("selected_symbols") or [])[:6],
         },
+        "research_launch_candidate": {
+            "status": launch_candidate.get("status"),
+            "launch_scope": launch_candidate.get("launch_scope"),
+            "source": launch_candidate.get("source"),
+            "preview_only": bool(launch_candidate.get("preview_only")),
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "requires_manual_execution": bool(launch_candidate.get("requires_manual_execution", True)),
+            "selected_stock_slots": launch_candidate.get("selected_stock_slots") or 0,
+            "cash_reserve_slots": launch_candidate.get("cash_reserve_slots") or 0,
+            "target_slots": launch_candidate.get("target_slots") or 0,
+            "selected_sleeve_counts": launch_candidate.get("selected_sleeve_counts") or {},
+            "selected_symbols": (launch_candidate.get("selected_symbols") or [])[:6],
+            "blockers": launch_candidate.get("blockers") or [],
+            "production_gate_overridden": False,
+            "paper_review_plan": {
+                **(launch_candidate.get("paper_review_plan") or {}),
+                "creates_outcome": False,
+                "counts_as_formal_forward": False,
+            },
+            "note": launch_candidate.get("note"),
+        },
+        "replacement_research_trial_candidate": {
+            "status": replacement_candidate.get("status"),
+            "launch_scope": replacement_candidate.get("launch_scope"),
+            "source": replacement_candidate.get("source"),
+            "preview_only": bool(replacement_candidate.get("preview_only")),
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "production_gate_overridden": False,
+            "strategy_key": replacement_candidate.get("strategy_key"),
+            "candidate_key": replacement_candidate.get("candidate_key"),
+            "candidate_type": replacement_candidate.get("candidate_type"),
+            "evidence_role": replacement_candidate.get("evidence_role"),
+            "gate_tier": replacement_candidate.get("gate_tier"),
+            "next_action": replacement_candidate.get("next_action"),
+            "base_rank_mode": replacement_candidate.get("base_rank_mode"),
+            "metrics": replacement_candidate.get("metrics") or {},
+            "slot_review": replacement_candidate.get("slot_review") or {},
+            "recommended_research_slots": replacement_candidate.get("recommended_research_slots") or 0,
+            "max_research_slots": replacement_candidate.get("max_research_slots") or 0,
+            "full_slot_restore_supported": False,
+            "requires_left_tail_review": bool(replacement_candidate.get("requires_left_tail_review")),
+            "blockers": replacement_candidate.get("blockers") or [],
+            "review_flags": replacement_candidate.get("review_flags") or [],
+            "paper_review_plan": {
+                **(replacement_candidate.get("paper_review_plan") or {}),
+                "creates_outcome": False,
+                "counts_as_formal_forward": False,
+            },
+            "note": replacement_candidate.get("note"),
+        },
+        "replacement_research_trial_candidates": [
+            {
+                "status": item.get("status"),
+                "launch_scope": item.get("launch_scope"),
+                "source": item.get("source"),
+                "preview_only": bool(item.get("preview_only")),
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+                "creates_trade_thesis": False,
+                "creates_position": False,
+                "places_order": False,
+                "production_gate_overridden": False,
+                "strategy_key": item.get("strategy_key"),
+                "candidate_key": item.get("candidate_key"),
+                "candidate_type": item.get("candidate_type"),
+                "evidence_role": item.get("evidence_role"),
+                "gate_tier": item.get("gate_tier"),
+                "metrics": item.get("metrics") or {},
+                "slot_review": item.get("slot_review") or {},
+                "recommended_research_slots": item.get("recommended_research_slots") or 0,
+                "max_research_slots": item.get("max_research_slots") or 0,
+                "full_slot_restore_supported": False,
+                "requires_left_tail_review": bool(item.get("requires_left_tail_review")),
+                "blockers": item.get("blockers") or [],
+                "review_flags": item.get("review_flags") or [],
+                "paper_review_plan": {
+                    **(item.get("paper_review_plan") or {}),
+                    "creates_outcome": False,
+                    "counts_as_formal_forward": False,
+                },
+            }
+            for item in replacement_candidates[:6]
+        ],
         "forward_validation": {
             "eligible": bool(forward.get("eligible")),
             "source": forward.get("source"),
@@ -2426,6 +2524,9 @@ def daily_plan_research_preview_audit_artifact(result: dict[str, Any]) -> dict[s
     compact = compact_daily_plan_research_downshift_preview(result)
     execution = compact.get("execution_actionability") or {}
     stability = compact.get("allocation_stability_preview") or {}
+    launch_candidate = compact.get("research_launch_candidate") or {}
+    replacement_candidate = compact.get("replacement_research_trial_candidate") or {}
+    replacement_candidates = list(compact.get("replacement_research_trial_candidates") or [])
     forward = compact.get("forward_validation") or {}
     return {
         "artifact_type": "DAILY_PLAN_RESEARCH_PREVIEW_EXECUTION_AUDIT",
@@ -2465,6 +2566,53 @@ def daily_plan_research_preview_audit_artifact(result: dict[str, Any]) -> dict[s
             "blockers": stability.get("blockers") or [],
             "production_delta": stability.get("production_delta") or {},
         },
+        "research_launch_candidate": {
+            **launch_candidate,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "production_gate_overridden": False,
+            "paper_review_plan": {
+                **(launch_candidate.get("paper_review_plan") or {}),
+                "creates_outcome": False,
+                "counts_as_formal_forward": False,
+            },
+        },
+        "replacement_research_trial_candidate": {
+            **replacement_candidate,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "production_gate_overridden": False,
+            "full_slot_restore_supported": False,
+            "paper_review_plan": {
+                **(replacement_candidate.get("paper_review_plan") or {}),
+                "creates_outcome": False,
+                "counts_as_formal_forward": False,
+            },
+        },
+        "replacement_research_trial_candidates": [
+            {
+                **item,
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+                "creates_trade_thesis": False,
+                "creates_position": False,
+                "places_order": False,
+                "production_gate_overridden": False,
+                "full_slot_restore_supported": False,
+                "paper_review_plan": {
+                    **(item.get("paper_review_plan") or {}),
+                    "creates_outcome": False,
+                    "counts_as_formal_forward": False,
+                },
+            }
+            for item in replacement_candidates
+        ],
         "forward_validation": {
             "eligible": False,
             "source": forward.get("source"),
@@ -3127,6 +3275,45 @@ def main(argv: list[str] | None = None) -> int:
             output = compact_trial_coverage_diagnostic(result) if args.summary_compact else result
             print("[TRIAL_COVERAGE_DIAGNOSTIC] " + _json(output))
             append_log(args.log_file, {"stage": "trial-coverage-diagnostic", "batch": 1, **result})
+            return 0
+
+        if command == "repair-split-guarded-coverage":
+            result = ResearchWorkspaceService(db).repair_split_guarded_coverage_diagnostic()
+            print("[REPAIR_SPLIT_GUARDED_COVERAGE] " + _json(result))
+            append_log(args.log_file, {"stage": "repair-split-guarded-coverage", "batch": 1, **result})
+            audit_path = write_json_artifact(args.audit_file, result)
+            if audit_path is not None:
+                print(f"[REPAIR_SPLIT_GUARDED_COVERAGE_AUDIT_FILE] {audit_path}")
+            return 0
+
+        if command == "repair-split-explicit-paper-replay":
+            result = ResearchWorkspaceService(db).repair_split_explicit_paper_replay_path()
+            print("[REPAIR_SPLIT_EXPLICIT_PAPER_REPLAY] " + _json(result))
+            append_log(args.log_file, {"stage": "repair-split-explicit-paper-replay", "batch": 1, **result})
+            audit_path = write_json_artifact(args.audit_file, result)
+            if audit_path is not None:
+                print(f"[REPAIR_SPLIT_EXPLICIT_PAPER_REPLAY_AUDIT_FILE] {audit_path}")
+            return 0
+
+        if command == "repair-split-expand-sample-promotion-audit":
+            result = ResearchWorkspaceService(db).repair_split_expand_sample_promotion_audit()
+            print("[REPAIR_SPLIT_EXPAND_SAMPLE_PROMOTION_AUDIT] " + _json(result))
+            append_log(args.log_file, {"stage": "repair-split-expand-sample-promotion-audit", "batch": 1, **result})
+            audit_path = write_json_artifact(args.audit_file, result)
+            if audit_path is not None:
+                print(f"[REPAIR_SPLIT_EXPAND_SAMPLE_PROMOTION_AUDIT_FILE] {audit_path}")
+            return 0
+
+        if command == "repair-split-rpsfast-exclusion-promotion-audit":
+            result = ResearchWorkspaceService(db).repair_split_rpsfast_exclusion_promotion_audit()
+            print("[REPAIR_SPLIT_RPSFAST_EXCLUSION_PROMOTION_AUDIT] " + _json(result))
+            append_log(
+                args.log_file,
+                {"stage": "repair-split-rpsfast-exclusion-promotion-audit", "batch": 1, **result},
+            )
+            audit_path = write_json_artifact(args.audit_file, result)
+            if audit_path is not None:
+                print(f"[REPAIR_SPLIT_RPSFAST_EXCLUSION_PROMOTION_AUDIT_FILE] {audit_path}")
             return 0
 
         if command == "offline-selected-paper-replay":

@@ -3538,6 +3538,28 @@ def synthetic_weak_support_reclaim_history(periods: int = 280) -> pd.DataFrame:
     )
 
 
+def synthetic_defensive_replacement_history(periods: int = 280) -> pd.DataFrame:
+    dates = pd.date_range("2024-01-02", periods=periods, freq="B")
+    close = np.linspace(10.0, 11.2, periods)
+    close[-60:] = np.linspace(10.65, 10.95, 60)
+    high = close * 1.006
+    low = close * 0.994
+    high[-50] = 12.0
+    low[-50] = 10.0
+    volume = np.full(periods, 800_000.0)
+    return pd.DataFrame(
+        {
+            "trade_date": dates.date,
+            "open": close * 0.998,
+            "high": high,
+            "low": low,
+            "close": close,
+            "volume": volume,
+            "amount": volume * close,
+        }
+    )
+
+
 def thesis(
     thesis_id: str,
     symbol: str = "009901",
@@ -3894,6 +3916,16 @@ def test_strategy_diagnostics_explain_unmatched_conditions():
     assert any(item["failed_checks"] for item in diagnostics if not item["matched"])
 
 
+def test_strategy_diagnostics_include_defensive_replacement():
+    engine_service = StrategyEngine()
+    diagnostics = engine_service.diagnose(
+        synthetic_defensive_replacement_history(),
+        context=replace(engine_service.neutral_context("test"), route_regime="WEAK", sector_group="公用运输"),
+    )
+
+    assert "DEFENSIVE_REPLACEMENT" in {item["strategy_key"] for item in diagnostics}
+
+
 def test_deleted_wyckoff_strategy_is_not_diagnosed():
     frame = synthetic_breakout_frame()
     frame["close"] = np.linspace(12, 10.5, len(frame))
@@ -4048,6 +4080,29 @@ def test_weak_support_reclaim_blocks_overly_dull_lowvol_rank():
     row = next(item for item in diagnostics if item["strategy_key"] == "WEAK_SUPPORT_RECLAIM")
     assert row["matched"] is False
     assert "低波动横截面分位不过钝化" in row["failed_checks"]
+
+
+def test_defensive_replacement_emits_shadow_signal_after_engine_wiring():
+    engine_service = StrategyEngine()
+    context = replace(
+        engine_service.neutral_context("test"),
+        route_regime="WEAK",
+        market_breadth_60=0.36,
+        rps_fast=58,
+        rps_slow=70,
+        lowvol_rank=0.70,
+        sector_group="公用运输",
+    )
+
+    signals = engine_service.analyze(
+        synthetic_defensive_replacement_history(),
+        context=context,
+        include_shadow=True,
+    )
+
+    defensive = next(signal for signal in signals if signal.strategy_key == "DEFENSIVE_REPLACEMENT")
+    assert defensive.status == "SHADOW"
+    assert defensive.max_holding_days == 15
 
 
 def test_strategy_engine_can_limit_allowed_strategy_keys():
@@ -11976,6 +12031,25 @@ def test_daily_plan_research_selection_downshift_preview_reports_cash_slots(db, 
     assert stability["production_delta"]["sector_path_diagnostics"]["summary"]["overlay_downshifted"][
         "average_return_pct"
     ] == -4.0
+    launch = preview["research_launch_candidate"]
+    assert launch["status"] == "PAPER_LAUNCH_CANDIDATE"
+    assert launch["launch_scope"] == "RESEARCH_PAPER_ONLY"
+    assert launch["safe_to_trade"] is False
+    assert launch["forward_validation_eligible"] is False
+    assert launch["creates_trade_thesis"] is False
+    assert launch["places_order"] is False
+    assert launch["paper_review_plan"]["status"] == "SCHEDULED"
+    assert launch["paper_review_plan"]["signal_date"] == "2098-03-04"
+    assert launch["paper_review_plan"]["trade_date"] == "2098-03-05"
+    assert launch["paper_review_plan"]["horizon_days"] == 20
+    assert launch["paper_review_plan"]["expected_review_date"] == "2098-03-24"
+    assert launch["paper_review_plan"]["counts_as_formal_forward"] is False
+    assert [item["symbol"] for item in launch["selected_symbols"]] == [
+        "009958",
+        "009959",
+        "009956",
+        "009957",
+    ]
 
 
 def test_daily_plan_research_selection_maturity_gate_blocks_failed_sleeves(db, monkeypatch):
@@ -12084,6 +12158,558 @@ def test_daily_plan_research_selection_maturity_gate_blocks_failed_sleeves(db, m
     assert preview["cash_reserve_slots"] == 4
     assert preview["selected_sleeve_counts"] == {}
     assert preview["selected_symbols"] == []
+
+
+def test_daily_plan_research_selection_preview_exposes_replacement_trial_candidate(db, monkeypatch, tmp_path):
+    service = DailyPlanService(db)
+    context = replace(service.engine.neutral_context("test"), route_regime="WEAK")
+    candidate_key = "trend_breadth_guard_filter_breadth_ge074_price_position_smooth_avoid_lowr2_highpos"
+    slot_review_path = tmp_path / "trend_capped_slot_left_tail_recent_review_20260629.json"
+    slot_review_path.write_text(
+        json.dumps(
+            {
+                "decision": "ALLOW_2_SLOT_RESEARCH_TRIAL_WITH_LEFT_TAIL_MONITOR",
+                "candidate_key": candidate_key,
+                "sample_count": 16,
+                "signal_date_count": 10,
+                "slot_reviews": [
+                    {
+                        "slots": 1,
+                        "gate": "CANDIDATE_WITH_LEFT_TAIL_REVIEW",
+                        "selected_sample_count": 10,
+                        "trend_slot_fill_ratio": 1.0,
+                        "active_metrics": {
+                            "managed_win_rate": 70.0,
+                            "managed_average_return": 9.1,
+                            "managed_worst_return": -9.23,
+                            "worst_mae": -12.48,
+                        },
+                        "review_flags": ["MAE_NEAR_REVIEW_FLOOR"],
+                        "blockers": [],
+                    },
+                    {
+                        "slots": 2,
+                        "gate": "CANDIDATE_WITH_LEFT_TAIL_REVIEW",
+                        "selected_sample_count": 14,
+                        "trend_slot_fill_ratio": 0.7,
+                        "active_metrics": {
+                            "managed_win_rate": 71.43,
+                            "managed_average_return": 9.1,
+                            "managed_worst_return": -10.1,
+                            "worst_mae": -12.48,
+                        },
+                        "review_flags": ["LEFT_TAIL_NEAR_MINUS_10", "MAE_NEAR_REVIEW_FLOOR"],
+                        "blockers": [],
+                    },
+                    {
+                        "slots": 4,
+                        "gate": "REVIEW_REQUIRED",
+                        "blockers": [
+                            "TREND_SLOT_FILL_RATIO_BELOW_60PCT",
+                            "FULL_4_SLOT_RESTORE_NOT_SUPPORTED",
+                        ],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        service,
+        "_daily_plan_research_fallback_candidate_rows",
+        lambda **_: {
+            "rows": [],
+            "route_regime": "WEAK",
+            "market_regime": "REPAIR",
+            "source_eligible": 0,
+            "scanned_symbols": 0,
+        },
+    )
+    monkeypatch.setattr(
+        service,
+        "_research_selection_maturity_gate",
+        lambda **_: {
+            "status": "BLOCKING_RESEARCH_SLEEVES",
+            "source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
+            "start": "2097-12-10",
+            "end": "2098-03-02",
+            "min_mature_samples": 5,
+            "blocked_sleeves": ["DEFENSIVE_REPLACEMENT", "SECTOR_ROUTE"],
+            "effective_sleeve_limits": {
+                "DEFENSIVE_REPLACEMENT": 0,
+                "SECTOR_ROUTE": 0,
+                "WEAK_REPAIR": 0,
+            },
+            "sleeves": [],
+        },
+    )
+    monkeypatch.setattr(
+        service,
+        "_fallback_intraday_actionability",
+        lambda _trade_date, _rows: {},
+    )
+    monkeypatch.setattr(
+        DailyPlanService,
+        "REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATH",
+        slot_review_path,
+    )
+    monkeypatch.setattr(
+        DailyPlanService,
+        "REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS",
+        (slot_review_path,),
+    )
+    monkeypatch.setattr(
+        service,
+        "_strategy_quality_gates",
+        lambda: {
+            "TREND_PULLBACK": {
+                "trial_candidates": [
+                    {
+                        "candidate_key": candidate_key,
+                        "candidate_type": "CAPITAL_RANKING",
+                        "label": "TREND 研究槽",
+                        "evidence_role": "FORWARD_TRIAL",
+                        "gate_tier": "FORWARD_TRIAL_CANDIDATE",
+                        "next_action": "RUN_SHADOW_OR_PAPER_FORWARD_VALIDATION",
+                        "base_rank_mode": "trend_breadth_guard_price_position_smooth_momentum",
+                        "sample_count": 143,
+                        "selected_sample_count": 20,
+                        "managed_win_rate": 70.0,
+                        "managed_average_return": 13.44,
+                        "win_rate_20d": 70.0,
+                        "average_return_20d": 17.51,
+                    }
+                ]
+            }
+        },
+    )
+
+    preview = service.research_selection_downshift_preview(signal_date=date(2098, 3, 4), trade_date=date(2098, 3, 5))
+
+    replacement = preview["replacement_research_trial_candidate"]
+    assert replacement["status"] == "RESEARCH_TRIAL_SLOT_CANDIDATE"
+    assert replacement["launch_scope"] == "RESEARCH_PAPER_ONLY"
+    assert replacement["source"] == "STRATEGY_TRIAL_CANDIDATE_GATE"
+    assert replacement["strategy_key"] == "TREND_PULLBACK"
+    assert replacement["candidate_key"] == candidate_key
+    assert replacement["recommended_research_slots"] == 2
+    assert replacement["max_research_slots"] == 2
+    assert replacement["slot_review"]["source"] == "TREND_CAPPED_SLOT_LEFT_TAIL_RECENT_REVIEW"
+    assert replacement["slot_review"]["selected_slot_review"]["slots"] == 2
+    assert replacement["slot_review"]["selected_slot_review"]["gate"] == "CANDIDATE_WITH_LEFT_TAIL_REVIEW"
+    assert replacement["paper_review_plan"]["slot_policy"]["recommended_research_slots"] == 2
+    assert replacement["paper_review_plan"]["slot_policy"]["selected_slot_gate"] == "CANDIDATE_WITH_LEFT_TAIL_REVIEW"
+    assert replacement["full_slot_restore_supported"] is False
+    assert replacement["requires_left_tail_review"] is True
+    assert replacement["safe_to_trade"] is False
+    assert replacement["forward_validation_eligible"] is False
+    assert replacement["creates_trade_thesis"] is False
+    assert replacement["places_order"] is False
+    assert replacement["paper_review_plan"]["status"] == "SCHEDULED"
+    assert replacement["paper_review_plan"]["counts_as_formal_forward"] is False
+    assert "FULL_4_SLOT_RESTORE_NOT_SUPPORTED_WITHOUT_LIVE_OR_WIDER_COMBO_EVIDENCE" in replacement["blockers"]
+
+
+def test_daily_plan_research_selection_preview_lists_trend_and_repair_candidates(db, monkeypatch, tmp_path):
+    service = DailyPlanService(db)
+    trend_key = "trend_breadth_guard_filter_breadth_ge074_price_position_smooth_avoid_lowr2_highpos"
+    repair_key = "repair_strong_lowvol_split_reclaim_v1"
+    trend_review_path = tmp_path / "trend_review.json"
+    repair_review_path = tmp_path / "repair_review.json"
+    trend_review_path.write_text(
+        json.dumps(
+            {
+                "artifact": "TREND_CAPPED_SLOT_LEFT_TAIL_RECENT_REVIEW",
+                "decision": "KEEP_TREND_CAPPED_2SLOT_RESEARCH_PAPER_ONLY_UNDER_LEFT_TAIL_MONITOR",
+                "candidate_key": trend_key,
+                "sample_count": 16,
+                "signal_date_count": 10,
+                "slot_reviews": [
+                    {
+                        "slots": 2,
+                        "gate": "CANDIDATE_WITH_LEFT_TAIL_REVIEW",
+                        "selected_sample_count": 14,
+                        "trend_slot_fill_ratio": 0.7,
+                        "active_metrics": {
+                            "managed_win_rate": 71.43,
+                            "managed_average_return": 9.1,
+                            "managed_worst_return": -10.1,
+                            "worst_mae": -12.48,
+                        },
+                    },
+                    {
+                        "slots": 4,
+                        "blockers": ["FULL_4_SLOT_RESTORE_NOT_SUPPORTED_WITHOUT_LIVE_OR_WIDER_COMBO_EVIDENCE"],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    repair_review_path.write_text(
+        json.dumps(
+            {
+                "artifact": "REPAIR_SPLIT_CAPPED_2SLOT_RESEARCH_REVIEW_PACKAGE",
+                "decision": "KEEP_REPAIR_SPLIT_CAPPED_2SLOT_RESEARCH_PAPER_ONLY_WITH_SCOPE_MONITOR",
+                "candidate_key": repair_key,
+                "candidate_sample_count": 11,
+                "signal_date_count": 3,
+                "selected_slot_review": {
+                    "slots": 2,
+                    "restore_gate": "REPAIR_SPLIT_RESEARCH_TRIAL_CANDIDATE_WITH_LEFT_TAIL_REVIEW",
+                    "selected_sample_count": 6,
+                    "repair_slot_fill_ratio": 1.0,
+                    "active_metrics": {
+                        "managed_win_rate": 83.33,
+                        "managed_average_return": 9.33,
+                        "managed_worst_return": -7.0,
+                        "worst_mae": -7.73,
+                    },
+                    "blockers": [],
+                },
+                "slot_policy": {
+                    "recommended_research_slots": 2,
+                    "max_research_slots": 2,
+                    "requires_left_tail_review": False,
+                    "full_slot_restore_supported": False,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        service,
+        "_daily_plan_research_fallback_candidate_rows",
+        lambda **_: {"rows": [], "route_regime": "WEAK", "market_regime": "REPAIR", "source_eligible": 0, "scanned_symbols": 0},
+    )
+    monkeypatch.setattr(
+        service,
+        "_research_selection_maturity_gate",
+        lambda **_: {
+            "status": "BLOCKING_RESEARCH_SLEEVES",
+            "blocked_sleeves": ["DEFENSIVE_REPLACEMENT", "SECTOR_ROUTE"],
+            "effective_sleeve_limits": {"DEFENSIVE_REPLACEMENT": 0, "SECTOR_ROUTE": 0, "WEAK_REPAIR": 0},
+            "sleeves": [],
+        },
+    )
+    monkeypatch.setattr(service, "_fallback_intraday_actionability", lambda _trade_date, _rows: {})
+    monkeypatch.setattr(DailyPlanService, "REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATH", trend_review_path)
+    monkeypatch.setattr(
+        DailyPlanService,
+        "REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS",
+        (trend_review_path, repair_review_path),
+    )
+    monkeypatch.setattr(
+        service,
+        "_strategy_quality_gates",
+        lambda: {
+            "TREND_PULLBACK": {
+                "trial_candidates": [
+                    {
+                        "candidate_key": trend_key,
+                        "candidate_type": "CAPITAL_RANKING",
+                        "label": "TREND 研究槽",
+                        "evidence_role": "FORWARD_TRIAL",
+                        "managed_win_rate": 70.0,
+                        "managed_average_return": 13.44,
+                        "selected_sample_count": 20,
+                    }
+                ]
+            },
+            "REPAIR_STRONG_LOWVOL_RECLAIM": {
+                "trial_candidates": [
+                    {
+                        "candidate_key": repair_key,
+                        "candidate_type": "COMPLEMENTARY_REPAIR_SPLIT_GUARDED_RESEARCH",
+                        "label": "REPAIR split 研究槽",
+                        "evidence_role": "EXPAND_SAMPLE",
+                        "managed_win_rate": 90.91,
+                        "managed_average_return": 9.87,
+                        "selected_sample_count": 11,
+                    }
+                ]
+            },
+        },
+    )
+
+    preview = service.research_selection_downshift_preview(signal_date=date(2098, 3, 4), trade_date=date(2098, 3, 5))
+
+    candidates = preview["replacement_research_trial_candidates"]
+    assert preview["replacement_research_trial_candidate"]["candidate_key"] == trend_key
+    assert [item["candidate_key"] for item in candidates] == [trend_key, repair_key]
+    repair = candidates[1]
+    assert repair["slot_review"]["source"] == "REPAIR_SPLIT_CAPPED_2SLOT_RESEARCH_REVIEW_PACKAGE"
+    assert repair["slot_review"]["selected_slot_review"]["slots"] == 2
+    assert repair["slot_review"]["selected_slot_review"]["repair_slot_fill_ratio"] == 1.0
+    assert repair["recommended_research_slots"] == 2
+    assert repair["full_slot_restore_supported"] is False
+    assert repair["safe_to_trade"] is False
+    assert repair["forward_validation_eligible"] is False
+    assert repair["paper_review_plan"]["counts_as_formal_forward"] is False
+
+
+def test_daily_plan_research_selection_preview_lists_guarded_repair_combo_candidate(db, monkeypatch, tmp_path):
+    service = DailyPlanService(db)
+    trend_key = "trend_breadth_guard_filter_breadth_ge074_price_position_smooth_avoid_lowr2_highpos"
+    repair_key = "repair_combo_guard_cyclical_transport_composite_v1"
+    trend_review_path = tmp_path / "trend_review.json"
+    guarded_comparison_path = tmp_path / "guarded_comparison.json"
+    trend_review_path.write_text(
+        json.dumps(
+            {
+                "artifact": "TREND_CAPPED_SLOT_LEFT_TAIL_RECENT_REVIEW",
+                "decision": "KEEP_TREND_CAPPED_2SLOT_RESEARCH_PAPER_ONLY_UNDER_LEFT_TAIL_MONITOR",
+                "candidate_key": trend_key,
+                "sample_count": 16,
+                "signal_date_count": 10,
+                "slot_reviews": [
+                    {
+                        "slots": 2,
+                        "gate": "CANDIDATE_WITH_LEFT_TAIL_REVIEW",
+                        "selected_sample_count": 14,
+                        "trend_slot_fill_ratio": 0.7,
+                        "active_metrics": {
+                            "managed_win_rate": 71.43,
+                            "managed_average_return": 9.1,
+                            "managed_worst_return": -10.1,
+                            "worst_mae": -12.48,
+                        },
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    guarded_comparison_path.write_text(
+        json.dumps(
+            {
+                "artifact": "DAILY_PLAN_RESEARCH_SURFACE_GUARDED_CANDIDATE_COMPARISON",
+                "decision": "DAILY_PLAN_RESEARCH_SURFACE_CAN_SHOW_TREND_PRIMARY_AND_REPAIR_GUARDED_COMPLEMENT_PAPER_ONLY",
+                "boundaries": {
+                    "safe_to_trade": False,
+                    "forward_validation_eligible": False,
+                    "creates_trade_thesis": False,
+                    "creates_position": False,
+                    "places_order": False,
+                    "production_gate_overridden": False,
+                    "full_slot_restore_supported": False,
+                },
+                "comparison": {
+                    "repair_guarded_complement": {
+                        "candidate_key": repair_key,
+                        "strategy_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+                        "candidate_type": "REPAIR_CAPPED_COMPLEMENT_GUARD",
+                        "recommended_research_slots": 2,
+                        "max_research_slots": 2,
+                        "active_metrics": {
+                            "sample_count": 15,
+                            "win_rate": 80.0,
+                            "average_return": 9.105,
+                            "worst_return": -7.0,
+                            "worst_mae": -11.04,
+                            "signal_date_count": 10,
+                            "symbol_count": 13,
+                        },
+                        "gate": {"status": "PASS", "blockers": []},
+                    }
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        service,
+        "_daily_plan_research_fallback_candidate_rows",
+        lambda **_: {
+            "rows": [],
+            "route_regime": "WEAK",
+            "market_regime": "REPAIR",
+            "source_eligible": 0,
+            "scanned_symbols": 0,
+        },
+    )
+    monkeypatch.setattr(
+        service,
+        "_research_selection_maturity_gate",
+        lambda **_: {
+            "status": "BLOCKING_RESEARCH_SLEEVES",
+            "blocked_sleeves": ["DEFENSIVE_REPLACEMENT", "SECTOR_ROUTE"],
+            "effective_sleeve_limits": {"DEFENSIVE_REPLACEMENT": 0, "SECTOR_ROUTE": 0, "WEAK_REPAIR": 0},
+            "sleeves": [],
+        },
+    )
+    monkeypatch.setattr(service, "_fallback_intraday_actionability", lambda _trade_date, _rows: {})
+    monkeypatch.setattr(DailyPlanService, "REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATH", trend_review_path)
+    monkeypatch.setattr(
+        DailyPlanService,
+        "REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS",
+        (trend_review_path, guarded_comparison_path),
+    )
+    monkeypatch.setattr(
+        service,
+        "_strategy_quality_gates",
+        lambda: {
+            "TREND_PULLBACK": {
+                "trial_candidates": [
+                    {
+                        "candidate_key": trend_key,
+                        "candidate_type": "CAPITAL_RANKING",
+                        "label": "TREND 研究槽",
+                        "evidence_role": "FORWARD_TRIAL",
+                        "managed_win_rate": 70.0,
+                        "managed_average_return": 13.44,
+                        "selected_sample_count": 20,
+                    }
+                ]
+            },
+            "REPAIR_STRONG_LOWVOL_RECLAIM": {
+                "trial_candidates": [
+                    {
+                        "candidate_key": repair_key,
+                        "candidate_type": "REPAIR_CAPPED_COMPLEMENT_GUARD",
+                        "label": "REPAIR 组合级左尾 guard 研究候选",
+                        "evidence_role": "EXPAND_SAMPLE",
+                        "managed_win_rate": 80.0,
+                        "managed_average_return": 9.105,
+                        "selected_sample_count": 15,
+                    }
+                ]
+            },
+        },
+    )
+
+    preview = service.research_selection_downshift_preview(signal_date=date(2098, 3, 4), trade_date=date(2098, 3, 5))
+
+    candidates = preview["replacement_research_trial_candidates"]
+    assert [item["candidate_key"] for item in candidates] == [trend_key, repair_key]
+    repair = candidates[1]
+    assert repair["slot_review"]["source"] == "DAILY_PLAN_RESEARCH_SURFACE_GUARDED_CANDIDATE_COMPARISON"
+    assert repair["slot_review"]["selected_slot_review"]["gate"] == "PASS"
+    assert repair["slot_review"]["selected_slot_review"]["selected_sample_count"] == 15
+    assert repair["slot_review"]["selected_slot_review"]["managed_win_rate"] == 80.0
+    assert repair["slot_review"]["selected_slot_review"]["worst_mae"] == -11.04
+    assert repair["recommended_research_slots"] == 2
+    assert repair["requires_left_tail_review"] is False
+    assert repair["safe_to_trade"] is False
+    assert repair["forward_validation_eligible"] is False
+    assert repair["creates_trade_thesis"] is False
+    assert repair["places_order"] is False
+    assert repair["paper_review_plan"]["counts_as_formal_forward"] is False
+    assert "FULL_4_SLOT_RESTORE_NOT_SUPPORTED_WITHOUT_LIVE_OR_WIDER_COMBO_EVIDENCE" in repair["blockers"]
+
+
+def test_daily_plan_research_selection_preview_exposes_simulated_weak_repair_combo_candidate(
+    db, monkeypatch, tmp_path
+):
+    service = DailyPlanService(db)
+    combo_audit = tmp_path / "simulated_combo_slot_impact_validation_20260629.json"
+    combo_audit.write_text(
+        json.dumps(
+            {
+                "artifact": "SIMULATED_COMBO_SLOT_IMPACT_VALIDATION_20260629",
+                "combo_variants_ranked": [
+                    {
+                        "name": "weak_repair_filtered_score_max3",
+                        "slots": 3,
+                        "decision": "SIM_TEST_CANDIDATE",
+                        "blockers": [],
+                        "trade_metrics": {
+                            "samples": 89,
+                            "win_rate_20d": 67.4157,
+                            "avg_return_20d": 7.4577,
+                            "worst_return_20d": -15.2138,
+                            "worst_mae_pct": -18.0325,
+                        },
+                        "slot_summary": {
+                            "signal_dates": 45,
+                            "years": 8,
+                            "avg_slot_fill_rate_pct": 65.9259,
+                            "cash_adjusted_date_win_rate": 68.8889,
+                            "cash_adjusted_avg_date_return": 4.9165,
+                            "cash_adjusted_worst_date_return": -5.0713,
+                        },
+                    },
+                    {
+                        "name": "weak_repair_filtered_unlimited_all_signals",
+                        "slots": None,
+                        "decision": "BORDERLINE_SIM_TEST",
+                        "trade_metrics": {
+                            "samples": 117,
+                            "win_rate_20d": 67.5214,
+                            "avg_return_20d": 7.2897,
+                            "worst_return_20d": -15.2138,
+                            "worst_mae_pct": -18.0325,
+                        },
+                        "slot_summary": {
+                            "signal_dates": 45,
+                            "cash_adjusted_worst_date_return": -15.2138,
+                        },
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(DailyPlanService, "SIMULATED_COMBO_SLOT_VALIDATION_PATH", combo_audit)
+    monkeypatch.setattr(
+        DailyPlanService,
+        "REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS",
+        (combo_audit,),
+    )
+    monkeypatch.setattr(
+        service,
+        "_daily_plan_research_fallback_candidate_rows",
+        lambda **_: {
+            "rows": [],
+            "route_regime": "WEAK",
+            "market_regime": "REPAIR",
+            "source_eligible": 0,
+            "scanned_symbols": 0,
+        },
+    )
+    monkeypatch.setattr(
+        service,
+        "_research_selection_maturity_gate",
+        lambda **_: {
+            "status": "BLOCKING_RESEARCH_SLEEVES",
+            "blocked_sleeves": ["DEFENSIVE_REPLACEMENT", "SECTOR_ROUTE"],
+            "effective_sleeve_limits": {"DEFENSIVE_REPLACEMENT": 0, "SECTOR_ROUTE": 0, "WEAK_REPAIR": 0},
+            "sleeves": [],
+        },
+    )
+    monkeypatch.setattr(service, "_fallback_intraday_actionability", lambda _trade_date, _rows: {})
+    monkeypatch.setattr(service, "_strategy_quality_gates", lambda: {})
+
+    preview = service.research_selection_downshift_preview(signal_date=date(2098, 3, 4), trade_date=date(2098, 3, 5))
+
+    combo = preview["replacement_research_trial_candidate"]
+    assert combo["status"] == "RESEARCH_TRIAL_SLOT_CANDIDATE"
+    assert combo["strategy_key"] == "COMBO_WEAK_REPAIR_FILTERED"
+    assert combo["candidate_key"] == "weak_repair_filtered_combo_v1"
+    assert combo["candidate_type"] == "SIMULATED_WEAK_REPAIR_FILTERED_COMBO"
+    assert combo["recommended_research_slots"] == 3
+    assert combo["max_research_slots"] == 10
+    assert combo["slot_review"]["source"] == "SIMULATED_COMBO_SLOT_IMPACT_VALIDATION_20260629"
+    assert combo["slot_review"]["selected_slot_review"]["gate"] == "SIM_TEST_CANDIDATE"
+    assert combo["slot_review"]["selected_slot_review"]["selected_sample_count"] == 89
+    assert combo["slot_review"]["selected_slot_review"]["signal_date_count"] == 45
+    assert combo["slot_review"]["selected_slot_review"]["unlimited_all_signals_trade_count"] == 117
+    assert combo["slot_review"]["selected_slot_review"]["unlimited_all_signals_signal_dates"] == 45
+    assert combo["paper_review_plan"]["slot_policy"]["selected_slot_gate"] == "SIM_TEST_CANDIDATE"
+    assert combo["safe_to_trade"] is False
+    assert combo["forward_validation_eligible"] is False
+    assert combo["creates_trade_thesis"] is False
+    assert combo["creates_position"] is False
+    assert combo["places_order"] is False
+    assert combo["paper_review_plan"]["counts_as_formal_forward"] is False
+    assert "PAPER_COMBO_REVIEW_REQUIRED" in combo["blockers"]
 
 
 def test_compact_daily_plan_research_downshift_preview_keeps_slot_and_source_summary():
@@ -12203,6 +12829,92 @@ def test_compact_daily_plan_research_downshift_preview_keeps_slot_and_source_sum
             "selected_symbols": [{"symbol": "009958"}, {"symbol": "009959"}],
             "heavy_rows": [{"symbol": "SHOULD_NOT_APPEAR"}],
         },
+        "research_launch_candidate": {
+            "status": "PAPER_LAUNCH_CANDIDATE",
+            "launch_scope": "RESEARCH_PAPER_ONLY",
+            "source": "ALLOCATION_STABILITY_PREVIEW",
+            "preview_only": True,
+            "safe_to_trade": True,
+            "forward_validation_eligible": True,
+            "creates_trade_thesis": True,
+            "creates_position": True,
+            "places_order": True,
+            "requires_manual_execution": True,
+            "selected_stock_slots": 4,
+            "cash_reserve_slots": 0,
+            "target_slots": 4,
+            "selected_sleeve_counts": {"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2},
+            "selected_symbols": [{"symbol": "009958"}, {"symbol": "009959"}],
+            "blockers": [],
+            "production_gate_overridden": True,
+            "paper_review_plan": {
+                "status": "SCHEDULED",
+                "source": "RESEARCH_PAPER_ONLY",
+                "signal_date": "2098-03-04",
+                "trade_date": "2098-03-05",
+                "horizon_days": 20,
+                "expected_review_date": "2098-03-24",
+                "review_metrics": ["managed_return", "win_rate"],
+                "failure_actions": ["replace_blocked_sleeve_if_managed_return_or_win_rate_fails"],
+                "creates_outcome": True,
+                "counts_as_formal_forward": True,
+            },
+            "note": "paper",
+        },
+        "replacement_research_trial_candidate": {
+            "status": "RESEARCH_TRIAL_SLOT_CANDIDATE",
+            "launch_scope": "RESEARCH_PAPER_ONLY",
+            "source": "STRATEGY_TRIAL_CANDIDATE_GATE",
+            "preview_only": True,
+            "safe_to_trade": True,
+            "forward_validation_eligible": True,
+            "creates_trade_thesis": True,
+            "creates_position": True,
+            "places_order": True,
+            "production_gate_overridden": True,
+            "strategy_key": "TREND_PULLBACK",
+            "candidate_key": "trend_breadth_guard_filter_breadth_ge074_price_position_smooth_avoid_lowr2_highpos",
+            "candidate_type": "CAPITAL_RANKING",
+            "evidence_role": "FORWARD_TRIAL",
+            "gate_tier": "FORWARD_TRIAL_CANDIDATE",
+            "next_action": "RUN_SHADOW_OR_PAPER_FORWARD_VALIDATION",
+            "base_rank_mode": "trend_breadth_guard_price_position_smooth_momentum",
+            "metrics": {
+                "sample_count": 143,
+                "selected_sample_count": 20,
+                "managed_win_rate": 70.0,
+                "managed_average_return": 13.44,
+            },
+            "slot_review": {
+                "source": "TREND_CAPPED_SLOT_LEFT_TAIL_RECENT_REVIEW",
+                "selected_slot_review": {
+                    "slots": 2,
+                    "gate": "CANDIDATE_WITH_LEFT_TAIL_REVIEW",
+                    "managed_win_rate": 71.43,
+                },
+            },
+            "recommended_research_slots": 2,
+            "max_research_slots": 2,
+            "full_slot_restore_supported": True,
+            "requires_left_tail_review": True,
+            "blockers": ["FULL_4_SLOT_RESTORE_NOT_SUPPORTED_WITHOUT_LIVE_OR_WIDER_COMBO_EVIDENCE"],
+            "review_flags": ["LEFT_TAIL_REVIEW_REQUIRED"],
+            "paper_review_plan": {
+                "status": "SCHEDULED",
+                "source": "RESEARCH_PAPER_ONLY",
+                "signal_date": "2098-03-04",
+                "trade_date": "2098-03-05",
+                "horizon_days": 20,
+                "expected_review_date": "2098-03-24",
+                "slot_policy": {
+                    "recommended_research_slots": 2,
+                    "selected_slot_gate": "CANDIDATE_WITH_LEFT_TAIL_REVIEW",
+                },
+                "creates_outcome": True,
+                "counts_as_formal_forward": True,
+            },
+            "note": "replacement",
+        },
         "forward_validation": {
             "eligible": False,
             "source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
@@ -12255,6 +12967,53 @@ def test_compact_daily_plan_research_downshift_preview_keeps_slot_and_source_sum
     }
     assert compact["allocation_stability_preview"]["preview_only"] is True
     assert compact["allocation_stability_preview"]["selected_symbols"] == [{"symbol": "009958"}, {"symbol": "009959"}]
+    assert compact["research_launch_candidate"] == {
+        "status": "PAPER_LAUNCH_CANDIDATE",
+        "launch_scope": "RESEARCH_PAPER_ONLY",
+        "source": "ALLOCATION_STABILITY_PREVIEW",
+        "preview_only": True,
+        "safe_to_trade": False,
+        "forward_validation_eligible": False,
+        "creates_trade_thesis": False,
+        "creates_position": False,
+        "places_order": False,
+        "requires_manual_execution": True,
+        "selected_stock_slots": 4,
+        "cash_reserve_slots": 0,
+        "target_slots": 4,
+        "selected_sleeve_counts": {"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2},
+        "selected_symbols": [{"symbol": "009958"}, {"symbol": "009959"}],
+        "blockers": [],
+        "production_gate_overridden": False,
+        "paper_review_plan": {
+            "status": "SCHEDULED",
+            "source": "RESEARCH_PAPER_ONLY",
+            "signal_date": "2098-03-04",
+            "trade_date": "2098-03-05",
+            "horizon_days": 20,
+            "expected_review_date": "2098-03-24",
+            "review_metrics": ["managed_return", "win_rate"],
+            "failure_actions": ["replace_blocked_sleeve_if_managed_return_or_win_rate_fails"],
+            "creates_outcome": False,
+            "counts_as_formal_forward": False,
+        },
+        "note": "paper",
+    }
+    replacement = compact["replacement_research_trial_candidate"]
+    assert replacement["status"] == "RESEARCH_TRIAL_SLOT_CANDIDATE"
+    assert replacement["safe_to_trade"] is False
+    assert replacement["forward_validation_eligible"] is False
+    assert replacement["creates_trade_thesis"] is False
+    assert replacement["creates_position"] is False
+    assert replacement["places_order"] is False
+    assert replacement["production_gate_overridden"] is False
+    assert replacement["full_slot_restore_supported"] is False
+    assert replacement["candidate_key"] == "trend_breadth_guard_filter_breadth_ge074_price_position_smooth_avoid_lowr2_highpos"
+    assert replacement["slot_review"]["selected_slot_review"]["slots"] == 2
+    assert replacement["recommended_research_slots"] == 2
+    assert replacement["paper_review_plan"]["slot_policy"]["selected_slot_gate"] == "CANDIDATE_WITH_LEFT_TAIL_REVIEW"
+    assert replacement["paper_review_plan"]["creates_outcome"] is False
+    assert replacement["paper_review_plan"]["counts_as_formal_forward"] is False
     assert compact["allocation_stability_preview"]["production_delta"] == {
         "matches_production_selection": False,
         "overlay_only_symbols": ["009958", "009959"],
@@ -12320,6 +13079,73 @@ def test_daily_plan_research_preview_audit_artifact_keeps_provenance_boundary():
             "blockers": ["CASH_RESERVE_SLOTS_REMAIN"],
             "production_delta": {"requires_production_gate_change": False},
         },
+        "research_launch_candidate": {
+            "status": "PAPER_LAUNCH_CANDIDATE",
+            "launch_scope": "RESEARCH_PAPER_ONLY",
+            "source": "ALLOCATION_STABILITY_PREVIEW",
+            "preview_only": True,
+            "safe_to_trade": True,
+            "forward_validation_eligible": True,
+            "creates_trade_thesis": True,
+            "creates_position": True,
+            "places_order": True,
+            "requires_manual_execution": True,
+            "selected_stock_slots": 1,
+            "cash_reserve_slots": 3,
+            "target_slots": 4,
+            "selected_sleeve_counts": {"DEFENSIVE_REPLACEMENT": 1},
+            "selected_symbols": [{"symbol": "009965", "name": "审计样本"}],
+            "blockers": ["CASH_RESERVE_SLOTS_REMAIN"],
+            "production_gate_overridden": True,
+            "paper_review_plan": {
+                "status": "SCHEDULED",
+                "source": "RESEARCH_PAPER_ONLY",
+                "signal_date": "2098-03-04",
+                "trade_date": "2098-03-05",
+                "horizon_days": 20,
+                "expected_review_date": "2098-03-24",
+                "review_metrics": ["managed_return", "win_rate"],
+                "failure_actions": ["replace_blocked_sleeve_if_managed_return_or_win_rate_fails"],
+                "creates_outcome": True,
+                "counts_as_formal_forward": True,
+            },
+            "note": "paper",
+        },
+        "replacement_research_trial_candidate": {
+            "status": "RESEARCH_TRIAL_SLOT_CANDIDATE",
+            "launch_scope": "RESEARCH_PAPER_ONLY",
+            "source": "STRATEGY_TRIAL_CANDIDATE_GATE",
+            "preview_only": True,
+            "safe_to_trade": True,
+            "forward_validation_eligible": True,
+            "creates_trade_thesis": True,
+            "creates_position": True,
+            "places_order": True,
+            "production_gate_overridden": True,
+            "strategy_key": "TREND_PULLBACK",
+            "candidate_key": "trend_breadth_guard_filter_breadth_ge074_price_position_smooth_avoid_lowr2_highpos",
+            "metrics": {"managed_win_rate": 70.0, "managed_average_return": 13.44},
+            "slot_review": {
+                "source": "TREND_CAPPED_SLOT_LEFT_TAIL_RECENT_REVIEW",
+                "selected_slot_review": {"slots": 2, "gate": "CANDIDATE_WITH_LEFT_TAIL_REVIEW"},
+            },
+            "recommended_research_slots": 2,
+            "max_research_slots": 2,
+            "full_slot_restore_supported": True,
+            "requires_left_tail_review": True,
+            "blockers": ["FULL_4_SLOT_RESTORE_NOT_SUPPORTED_WITHOUT_LIVE_OR_WIDER_COMBO_EVIDENCE"],
+            "paper_review_plan": {
+                "status": "SCHEDULED",
+                "source": "RESEARCH_PAPER_ONLY",
+                "signal_date": "2098-03-04",
+                "trade_date": "2098-03-05",
+                "horizon_days": 20,
+                "expected_review_date": "2098-03-24",
+                "slot_policy": {"selected_slot_gate": "CANDIDATE_WITH_LEFT_TAIL_REVIEW"},
+                "creates_outcome": True,
+                "counts_as_formal_forward": True,
+            },
+        },
         "forward_validation": {
             "eligible": True,
             "source": "DAILY_PLAN_RESEARCH_TRIAL",
@@ -12337,6 +13163,25 @@ def test_daily_plan_research_preview_audit_artifact_keeps_provenance_boundary():
     assert artifact["execution_actionability"]["manual_confirmation_required"] is True
     assert artifact["allocation_stability"]["safe_to_trade"] is False
     assert artifact["allocation_stability"]["forward_validation_eligible"] is False
+    assert artifact["research_launch_candidate"]["status"] == "PAPER_LAUNCH_CANDIDATE"
+    assert artifact["research_launch_candidate"]["safe_to_trade"] is False
+    assert artifact["research_launch_candidate"]["forward_validation_eligible"] is False
+    assert artifact["research_launch_candidate"]["creates_trade_thesis"] is False
+    assert artifact["research_launch_candidate"]["places_order"] is False
+    assert artifact["research_launch_candidate"]["production_gate_overridden"] is False
+    assert artifact["research_launch_candidate"]["paper_review_plan"]["creates_outcome"] is False
+    assert artifact["research_launch_candidate"]["paper_review_plan"]["counts_as_formal_forward"] is False
+    assert artifact["replacement_research_trial_candidate"]["safe_to_trade"] is False
+    assert artifact["replacement_research_trial_candidate"]["forward_validation_eligible"] is False
+    assert artifact["replacement_research_trial_candidate"]["creates_trade_thesis"] is False
+    assert artifact["replacement_research_trial_candidate"]["creates_position"] is False
+    assert artifact["replacement_research_trial_candidate"]["places_order"] is False
+    assert artifact["replacement_research_trial_candidate"]["production_gate_overridden"] is False
+    assert artifact["replacement_research_trial_candidate"]["full_slot_restore_supported"] is False
+    assert artifact["replacement_research_trial_candidate"]["slot_review"]["selected_slot_review"]["slots"] == 2
+    assert artifact["replacement_research_trial_candidate"]["paper_review_plan"]["slot_policy"]["selected_slot_gate"] == "CANDIDATE_WITH_LEFT_TAIL_REVIEW"
+    assert artifact["replacement_research_trial_candidate"]["paper_review_plan"]["creates_outcome"] is False
+    assert artifact["replacement_research_trial_candidate"]["paper_review_plan"]["counts_as_formal_forward"] is False
     assert artifact["forward_validation"]["eligible"] is False
     assert artifact["provenance_boundary"] == {
         "creates_trade_thesis": False,
@@ -14190,6 +15035,14 @@ def test_daily_plan_merges_new_trial_candidate_into_existing_paper_observation(d
         "trend_breadth_guard_filter_breadth_ge074",
         "trend_breadth_guard_filter_breadth_ge074_price_position_penalty",
     }
+    assert rows[0].features_json["paper_observation"]["trial_candidate_filter_keys"] == [
+        "trend_breadth_guard_filter_breadth_ge074",
+        "trend_breadth_guard_filter_breadth_ge074_price_position_penalty",
+    ]
+    assert rows[0].features_json["trial_candidate_filter_keys"] == [
+        "trend_breadth_guard_filter_breadth_ge074",
+        "trend_breadth_guard_filter_breadth_ge074_price_position_penalty",
+    ]
 
 
 def test_daily_plan_records_repair_trial_candidate_as_paper_observation(db, monkeypatch):
@@ -14394,6 +15247,8 @@ def test_trial_paper_replay_marks_samples_non_official(db, monkeypatch):
     observation = paper.features_json["paper_observation"]
     assert observation["historical_trial_replay"] is True
     assert observation["trial_candidates"][0]["candidate_key"] == "REPAIR_STRONG_LOWVOL_RECLAIM"
+    assert observation["trial_candidate_filter_keys"] == ["REPAIR_STRONG_LOWVOL_RECLAIM"]
+    assert paper.features_json["trial_candidate_filter_keys"] == ["REPAIR_STRONG_LOWVOL_RECLAIM"]
     with pytest.raises(ValueError, match="纸面观察"):
         PortfolioService(db).confirm_buy(paper.thesis_id, price=10, quantity=100, position_pct=1, trade_date=signal_date)
 
@@ -17836,7 +18691,18 @@ def test_strategy_research_weak_exit_filter_experiment_reports_combo_and_decisio
     assert {item["rank_mode"] for item in variants} >= {"weak_default", "rps_slow_priority", "return_capture"}
     assert {
         item["execution_mode"] for item in variants
-    } >= {"hold_until_exit", "replace_high_confidence", "replace_high_confidence_strict"}
+    } >= {
+        "hold_until_exit",
+        "replace_high_confidence",
+        "replace_high_confidence_strict",
+        "replace_cyclical_candidate_bucket",
+        "replace_cyclical_capacity_bucket",
+    }
+    assert any(
+        item["execution_mode"] == "replace_cyclical_capacity_bucket"
+        and (item["max_positions"], item["daily_limit"]) == (6, 2)
+        for item in variants
+    )
     assert "skipped_alpha" in variants[0]
     assert "top_high_return_skipped" not in variants[0]["skipped_alpha"]
     best_capital = by_name["lowvol_045_075_rpsslow_80_loss5_break_5d_low"]["best_capital_replay"]
@@ -17955,11 +18821,16 @@ def test_strategy_research_trend_exit_replace_reports_release_and_replacement(db
     replace = experiments["replace_time_loss_with_stronger_candidate"]["capital_replay"]
     replace_losing = experiments["replace_losing_holding_candidate"]["capital_replay"]
     replace_deep_loss = experiments["replace_deep_loss_mature_holding_candidate"]["capital_replay"]
+    replace_visible = experiments["replace_visible_quality_advantage"]["capital_replay"]
+    replace_mild_fast = experiments["replace_mild_fast_delta_bucket"]["capital_replay"]
     assert early["early_release_quality"]["event_count"] >= 1
     assert replace["executed_replacement_quality"]["event_count"] >= 1
     assert replace["executed_replacement_quality"]["replacement_comparable_event_count"] >= 1
     assert replace_losing["executed_replacement_quality"]["event_count"] >= 1
     assert replace_deep_loss["executed_replacement_quality"]["event_count"] >= 1
+    assert replace_visible["executed_replacement_quality"]["event_count"] >= 1
+    assert replace_visible["executed_replacement_quality"]["replacement_comparable_event_count"] >= 1
+    assert replace_mild_fast["execution_mode"] == "replace_mild_fast_delta_bucket"
     assert replace["selected_sample_count"] >= experiments["hold_until_exit"]["capital_replay"]["selected_sample_count"]
     assert experiments["replace_time_loss_with_stronger_candidate"]["research_gate"]["status"] == "RESEARCH_ONLY"
     assert result["decision"]["status"] == "RESEARCH_ONLY"
@@ -18041,10 +18912,25 @@ def test_weak_exit_filter_replacement_quality_reports_helpful_events(db):
     assert quality["replacement_helpful_count"] == 1
     assert quality["average_replacement_advantage"] == pytest.approx(12.0)
     assert quality["top_helpful"][0]["candidate_symbol"] == "889320"
+    splits = quality["visible_feature_splits"]
+    assert splits["minimum_events"] == 1
+    assert any(
+        item["dimension"] == "candidate_sector_group" and item["key"] == "先进制造"
+        for item in splits["top_positive"]
+    )
+    assert any(
+        item["dimension"] == "sector_group_pair" and item["key"] == "科技成长->先进制造"
+        for item in splits["top_positive"]
+    )
+    assert any(
+        item["dimension"] == "lowvol_delta_bucket" and item["key"] == "-3_3"
+        for item in splits["top_positive"]
+    )
 
     compact_quality = service._weak_exit_filter_replacement_quality([event], include_examples=False)
     assert compact_quality["replace_helpful_count"] == 1
     assert "top_helpful" not in compact_quality
+    assert compact_quality["visible_feature_splits"]["top_positive"]
     assert quality["replace_helpful_rate"] == 100
     assert quality["average_advantage"] == 10.0
 
@@ -19716,6 +20602,90 @@ def test_capital_filter_supports_string_categories(db):
     )
 
 
+def test_replacement_event_strict_quality_guard_filter_spec_matches_replay_context(db):
+    matched = ResearchWorkspaceService.trial_candidate_filter_match(
+        "TREND_PULLBACK",
+        "replacement_event_strict_quality_guard_v1",
+        {
+            "rps_fast": 88.0,
+            "sector_strength": 0.51,
+            "price_position_60": 0.82,
+            "smooth_momentum_25d_r2": 0.42,
+        },
+    )
+    high_position = ResearchWorkspaceService.trial_candidate_filter_match(
+        "TREND_PULLBACK",
+        "replacement_event_strict_quality_guard_v1",
+        {
+            "rps_fast": 88.0,
+            "sector_strength": 0.51,
+            "price_position_60": 0.91,
+            "smooth_momentum_25d_r2": 0.42,
+        },
+    )
+    low_smooth = ResearchWorkspaceService.trial_candidate_filter_match(
+        "TREND_PULLBACK",
+        "replacement_event_strict_quality_guard_v1",
+        {
+            "rps_fast": 88.0,
+            "sector_strength": 0.51,
+            "price_position_60": 0.82,
+            "smooth_momentum_25d_r2": 0.12,
+        },
+    )
+
+    assert matched is not None
+    assert matched["candidate_type"] == "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD"
+    assert matched["base_rank_mode"] == "route_aware"
+    assert matched["matched"] is True
+    assert high_position is not None
+    assert high_position["matched"] is False
+    assert low_smooth is not None
+    assert low_smooth["matched"] is False
+
+
+def test_daily_plan_matches_replacement_event_strict_quality_guard_candidate(db):
+    service = DailyPlanService(db)
+    gate = {
+        "trial_candidates": [
+            {
+                "candidate_key": "replacement_event_strict_quality_guard_v1",
+                "candidate_type": "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD",
+                "label": "TREND replacement-event strict quality guard",
+                "evidence_role": "EXPAND_SAMPLE",
+                "status": "PAPER_REPLACEMENT_EVENT_AUDIT_PASSED",
+                "gate_tier": "REPLACEMENT_EVENT_REVIEW_CANDIDATE",
+                "managed_win_rate": 66.67,
+                "managed_average_return": 15.30,
+            }
+        ]
+    }
+    signal = SimpleNamespace(
+        strategy_key="TREND_PULLBACK",
+        score=91.0,
+        features={
+            "strategy_context": {
+                "rps_fast": 88.0,
+                "sector_strength": 0.51,
+                "price_position_60": 0.82,
+                "smooth_momentum_25d_r2": 0.42,
+            }
+        },
+    )
+
+    matches = service._trial_candidate_matches(signal, gate)
+
+    assert len(matches) == 1
+    assert matches[0]["candidate_key"] == "replacement_event_strict_quality_guard_v1"
+    assert matches[0]["candidate_type"] == "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD"
+    assert matches[0]["filter"]["include"] == [
+        {"factor": "rps_fast", "min": 85.0},
+        {"factor": "sector_strength", "min": 0.45},
+        {"factor": "price_position_60", "max": 0.88},
+        {"factor": "smooth_momentum_25d_r2", "min": 0.20},
+    ]
+
+
 def test_capital_ranking_research_gate_marks_forward_trial_with_context_repair(db):
     service = ResearchWorkspaceService(db)
 
@@ -19800,6 +20770,963 @@ def test_strategy_research_exposes_trial_candidates_without_breaking_rows(db):
 
     assert rows
     assert all("trial_candidates" in item for item in rows)
+
+
+def test_strategy_research_summary_exposes_trial_candidates_for_daily_plan_gates(db, monkeypatch):
+    DailyPlanService(db).seed_strategies()
+    service = ResearchWorkspaceService(db)
+    candidate_key = "trend_breadth_guard_filter_breadth_ge074_price_position_smooth_avoid_lowr2_highpos"
+    monkeypatch.setattr(
+        service,
+        "_strategy_trial_candidates",
+        lambda _rows: {
+            "TREND_PULLBACK": [
+                {
+                    "candidate_key": candidate_key,
+                    "base_rank_mode": "trend_breadth_guard_price_position_smooth_momentum",
+                    "candidate_type": "CAPITAL_RANK_FILTER",
+                    "evidence_role": "FORWARD_TRIAL",
+                    "status": "FORWARD_TRIAL_PRIORITY",
+                    "gate_tier": "FORWARD_TRIAL_CANDIDATE",
+                    "managed_win_rate": 70.0,
+                    "managed_average_return": 13.44,
+                    "requires_forward_trial_before_promotion": True,
+                }
+            ]
+        },
+    )
+
+    trend = next(row for row in service.strategy_research_summary() if row["strategy_key"] == "TREND_PULLBACK")
+
+    assert trend["summary_mode"] is True
+    assert trend["trial_candidates"][0]["candidate_key"] == candidate_key
+    assert trend["trial_candidates"][0]["evidence_role"] == "FORWARD_TRIAL"
+    assert trend["trial_candidates"][0]["requires_forward_trial_before_promotion"] is True
+
+
+def test_artifact_backed_candidates_do_not_auto_expose_rejected_base_repair_trial_candidate(db, tmp_path, monkeypatch):
+    missing = tmp_path / "missing.json"
+    monkeypatch.setattr(ResearchWorkspaceService, "REPAIR_SPLIT_COMPACT_REPLAY_PATH", missing)
+    monkeypatch.setattr(ResearchWorkspaceService, "REPAIR_SPLIT_RPSFAST_EXCLUSION_REPLAY_PATH", missing)
+    monkeypatch.setattr(ResearchWorkspaceService, "DAILY_PLAN_GUARDED_CANDIDATE_COMPARISON_PATH", missing)
+
+    candidates = ResearchWorkspaceService(db)._with_artifact_backed_guarded_candidates({})
+
+    assert candidates.get("REPAIR_STRONG_LOWVOL_RECLAIM") is None
+
+
+def test_strategy_research_summary_exposes_repair_split_guarded_artifact_candidate(db, monkeypatch, tmp_path):
+    artifact = tmp_path / "repair_split_compact.json"
+    explicit = tmp_path / "missing_explicit_replay.json"
+    artifact.write_text(
+        json.dumps(
+            {
+                "decision": "REPAIR_SPLIT_COMPACT_REPLAY_PAPER_CANDIDATE_READY_FOR_GUARDED_SPEC_IMPLEMENTATION_NOT_TRIAL",
+                "metrics": {
+                    "sample_count": 31,
+                    "symbol_count": 27,
+                    "signal_date_count": 17,
+                    "managed_win_rate": 70.97,
+                    "managed_average_return": 6.15,
+                    "managed_worst_return": -8.76,
+                    "return_20d_win_rate": 77.42,
+                    "average_return_20d": 12.23,
+                    "average_mae_pct": -4.93,
+                    "worst_mae_pct": -10.12,
+                    "average_mfe_pct": 11.16,
+                },
+                "positive_context_metrics": {
+                    "sample_count": 27,
+                    "symbol_count": 23,
+                    "signal_date_count": 16,
+                    "managed_win_rate": 77.78,
+                    "managed_average_return": 7.37,
+                    "managed_worst_return": -8.76,
+                    "average_mae_pct": -4.64,
+                    "worst_mae_pct": -10.12,
+                },
+                "blockers": [],
+                "boundaries": {
+                    "safe_to_trade": False,
+                    "forward_validation_eligible": False,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ResearchWorkspaceService, "REPAIR_SPLIT_COMPACT_REPLAY_PATH", artifact)
+    monkeypatch.setattr(ResearchWorkspaceService, "REPAIR_SPLIT_EXPLICIT_REPLAY_PATH", explicit)
+
+    repair = {
+        "trial_candidates": ResearchWorkspaceService(db)._with_artifact_backed_guarded_candidates({})[
+            "REPAIR_STRONG_LOWVOL_RECLAIM"
+        ]
+    }
+    candidate = next(
+        row
+        for row in repair["trial_candidates"]
+        if row["candidate_key"] == "repair_strong_lowvol_split_reclaim_v1"
+    )
+
+    assert candidate["evidence_role"] == "RESEARCH_EVIDENCE"
+    assert candidate["candidate_type"] == "COMPLEMENTARY_REPAIR_SPLIT_GUARDED_RESEARCH"
+    assert candidate["status"] == "GUARDED_SPEC_READY"
+    assert candidate["managed_win_rate"] == 70.97
+    assert candidate["managed_average_return"] == 6.15
+    assert candidate["worst_mae"] == -10.12
+    assert candidate["requires_guarded_spec_before_trial"] is True
+    assert candidate["safe_to_trade"] is False
+    assert candidate["forward_validation_eligible"] is False
+    assert "REPAIR_STRONG_LOWVOL_RECLAIM" not in DailyPlanService._trial_candidate_strategy_keys(
+        {"REPAIR_STRONG_LOWVOL_RECLAIM": {"trial_candidates": [candidate]}}
+    )
+
+
+def test_strategy_research_summary_exposes_repair_combo_guarded_complement_candidate(db, monkeypatch, tmp_path):
+    package = tmp_path / "daily_plan_guarded_comparison.json"
+    package.write_text(
+        json.dumps(
+            {
+                "artifact": "DAILY_PLAN_RESEARCH_SURFACE_GUARDED_CANDIDATE_COMPARISON",
+                "decision": "DAILY_PLAN_RESEARCH_SURFACE_CAN_SHOW_TREND_PRIMARY_AND_REPAIR_GUARDED_COMPLEMENT_PAPER_ONLY",
+                "boundaries": {
+                    "safe_to_trade": False,
+                    "forward_validation_eligible": False,
+                    "creates_trade_thesis": False,
+                    "creates_position": False,
+                    "places_order": False,
+                    "production_gate_overridden": False,
+                    "full_slot_restore_supported": False,
+                },
+                "comparison": {
+                    "repair_guarded_complement": {
+                        "candidate_key": "repair_combo_guard_cyclical_transport_composite_v1",
+                        "strategy_key": "REPAIR_STRONG_LOWVOL_RECLAIM",
+                        "candidate_type": "REPAIR_CAPPED_COMPLEMENT_GUARD",
+                        "guard_name": "cyclical_or_transport_or_composite",
+                        "included_sector_groups": ["周期资源", "公用运输", "综合行业"],
+                        "recommended_research_slots": 2,
+                        "max_research_slots": 2,
+                        "active_metrics": {
+                            "sample_count": 15,
+                            "win_rate": 80.0,
+                            "average_return": 9.105,
+                            "worst_return": -7.0,
+                            "worst_mae": -11.04,
+                            "mae_below_minus13_count": 0,
+                            "signal_date_count": 10,
+                            "symbol_count": 13,
+                        },
+                        "cash_adjusted_metrics": {
+                            "sample_count": 10,
+                            "win_rate": 80.0,
+                            "average_return": 3.41,
+                            "worst_return": -3.5,
+                        },
+                        "gate": {"status": "PASS", "blockers": []},
+                    },
+                },
+                "next_action": "Surface the guarded REPAIR complement in paper-only comparison/review package.",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ResearchWorkspaceService, "DAILY_PLAN_GUARDED_CANDIDATE_COMPARISON_PATH", package)
+
+    candidates = ResearchWorkspaceService(db)._with_artifact_backed_guarded_candidates({})[
+        "REPAIR_STRONG_LOWVOL_RECLAIM"
+    ]
+    candidate = next(
+        row
+        for row in candidates
+        if row["candidate_key"] == "repair_combo_guard_cyclical_transport_composite_v1"
+    )
+
+    assert candidate["evidence_role"] == "EXPAND_SAMPLE"
+    assert candidate["candidate_type"] == "REPAIR_CAPPED_COMPLEMENT_GUARD"
+    assert candidate["managed_win_rate"] == 80.0
+    assert candidate["managed_average_return"] == 9.105
+    assert candidate["worst_mae"] == -11.04
+    assert candidate["selected_sample_count"] == 15
+    assert candidate["included_sector_groups"] == ["周期资源", "公用运输", "综合行业"]
+    assert candidate["safe_to_trade"] is False
+    assert candidate["forward_validation_eligible"] is False
+    assert candidate["places_order"] is False
+
+
+def test_strategy_research_summary_exposes_replacement_event_strict_quality_guard_candidate(
+    db, monkeypatch, tmp_path
+):
+    audit = tmp_path / "replacement_event_strict_quality_guard_audit.json"
+    audit.write_text(
+        json.dumps(
+            {
+                "artifact": "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_COVERAGE_LEFT_TAIL_AUDIT",
+                "candidate_key": "replacement_event_strict_quality_guard_v1",
+                "decision": "STRICT_QUALITY_GUARD_COVERAGE_LEFT_TAIL_AUDIT_PASSED",
+                "coverage": {
+                    "selected_sample_count": 12,
+                    "signal_date_count": 11,
+                    "symbol_count": 12,
+                },
+                "selected_metrics": {
+                    "managed_win_rate": 66.67,
+                    "managed_average_return": 15.30,
+                    "managed_worst_return": -8.12,
+                    "win_rate_20d": 66.67,
+                    "average_return_20d": 15.21,
+                    "worst_mae": -11.12,
+                },
+                "replacement_quality": {
+                    "comparable_event_count": 16,
+                    "replace_helpful_rate": 87.5,
+                    "average_advantage": 14.96,
+                    "harmful_event_rate": 12.5,
+                },
+                "checks": {
+                    "selected_samples_gte10": True,
+                    "managed_win_gte60": True,
+                    "events_gte10": True,
+                },
+                "blockers": [],
+                "next_action": "Wire into paper-only replacement-event review surface.",
+                "boundaries": {
+                    "safe_to_trade": False,
+                    "forward_validation_eligible": False,
+                    "creates_trade_thesis": False,
+                    "creates_position": False,
+                    "places_order": False,
+                    "production_gate_overridden": False,
+                    "full_slot_restore_supported": False,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ResearchWorkspaceService, "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_AUDIT_PATH", audit)
+
+    existing = {
+        "TREND_PULLBACK": [
+            {
+                "candidate_key": f"existing_trend_forward_trial_{index}",
+                "candidate_type": "CAPITAL_RANK_FILTER",
+                "evidence_role": "FORWARD_TRIAL",
+                "managed_average_return": 10.0 + index,
+                "managed_win_rate": 60.0 + index,
+                "selected_sample_count": 20 + index,
+            }
+            for index in range(5)
+        ]
+    }
+    candidates = ResearchWorkspaceService(db)._with_artifact_backed_guarded_candidates(existing)["TREND_PULLBACK"]
+    candidate = next(
+        row
+        for row in candidates
+        if row["candidate_key"] == "replacement_event_strict_quality_guard_v1"
+    )
+
+    assert len(candidates) == 5
+    assert candidate["evidence_role"] == "EXPAND_SAMPLE"
+    assert candidate["candidate_type"] == "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD"
+    assert candidate["status"] == "PAPER_REPLACEMENT_EVENT_AUDIT_PASSED"
+    assert candidate["managed_win_rate"] == 66.67
+    assert candidate["managed_average_return"] == 15.30
+    assert candidate["managed_worst_return"] == -8.12
+    assert candidate["replacement_quality"]["comparable_event_count"] == 16
+    assert candidate["safe_to_trade"] is False
+    assert candidate["forward_validation_eligible"] is False
+    assert candidate["full_slot_restore_supported"] is False
+
+
+def test_daily_plan_slot_review_reads_replacement_event_strict_quality_guard_audit(monkeypatch, tmp_path):
+    audit = tmp_path / "replacement_event_strict_quality_guard_audit.json"
+    audit.write_text(
+        json.dumps(
+            {
+                "artifact": "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_COVERAGE_LEFT_TAIL_AUDIT",
+                "candidate_key": "replacement_event_strict_quality_guard_v1",
+                "decision": "STRICT_QUALITY_GUARD_COVERAGE_LEFT_TAIL_AUDIT_PASSED",
+                "coverage": {
+                    "selected_sample_count": 12,
+                    "signal_date_count": 11,
+                },
+                "selected_metrics": {
+                    "managed_win_rate": 66.67,
+                    "managed_average_return": 15.30,
+                    "managed_worst_return": -8.12,
+                    "worst_mae": -11.12,
+                },
+                "replacement_quality": {
+                    "comparable_event_count": 16,
+                    "replace_helpful_rate": 87.5,
+                    "average_advantage": 14.96,
+                },
+                "checks": {"events_gte10": True},
+                "blockers": [],
+                "boundaries": {
+                    "safe_to_trade": False,
+                    "forward_validation_eligible": False,
+                    "creates_trade_thesis": False,
+                    "creates_position": False,
+                    "places_order": False,
+                    "production_gate_overridden": False,
+                    "full_slot_restore_supported": False,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(DailyPlanService, "REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS", (audit,))
+
+    review = DailyPlanService._replacement_research_slot_review("replacement_event_strict_quality_guard_v1")
+
+    assert review["source"] == "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_COVERAGE_LEFT_TAIL_AUDIT"
+    assert review["selected_slot_review"]["gate"] == "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_PASSED"
+    assert review["selected_slot_review"]["slots"] == 2
+    assert review["selected_slot_review"]["replacement_comparable_events"] == 16
+    assert review["selected_slot_review"]["replacement_helpful_rate"] == 87.5
+    assert review["selected_slot_review"]["managed_worst_return"] == -8.12
+    assert review["slot_policy"]["recommended_research_slots"] == 2
+    assert review["slot_policy"]["requires_left_tail_review"] is False
+    assert "FULL_4_SLOT_RESTORE_NOT_SUPPORTED_WITHOUT_LIVE_OR_WIDER_COMBO_EVIDENCE" in review["slot_policy"][
+        "blockers"
+    ]
+
+
+def test_repair_split_explicit_replay_promotes_candidate_to_expand_sample(db, monkeypatch, tmp_path):
+    compact = tmp_path / "repair_split_compact.json"
+    explicit = tmp_path / "repair_split_explicit.json"
+    compact.write_text(
+        json.dumps(
+            {
+                "decision": "REPAIR_SPLIT_COMPACT_REPLAY_PAPER_CANDIDATE_READY_FOR_GUARDED_SPEC_IMPLEMENTATION_NOT_TRIAL",
+                "metrics": {
+                    "sample_count": 31,
+                    "symbol_count": 27,
+                    "signal_date_count": 17,
+                    "managed_win_rate": 70.97,
+                    "managed_average_return": 6.15,
+                    "managed_worst_return": -8.76,
+                    "return_20d_win_rate": 77.42,
+                    "average_return_20d": 12.23,
+                    "average_mae_pct": -4.93,
+                    "worst_mae_pct": -10.12,
+                    "average_mfe_pct": 11.16,
+                },
+                "positive_context_metrics": {
+                    "sample_count": 27,
+                    "symbol_count": 23,
+                    "signal_date_count": 16,
+                    "managed_win_rate": 77.78,
+                    "managed_average_return": 7.37,
+                    "managed_worst_return": -8.76,
+                },
+                "blockers": [],
+                "boundaries": {
+                    "safe_to_trade": False,
+                    "forward_validation_eligible": False,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    explicit.write_text(
+        json.dumps(
+            {
+                "decision": "REPAIR_SPLIT_EXPLICIT_PAPER_REPLAY_PATH_READY_FOR_EXPAND_SAMPLE_REVIEW_NOT_TRIAL",
+                "coverage_decision": "REPAIR_SPLIT_GUARDED_COVERAGE_READY_FOR_EXPLICIT_PAPER_REPLAY_PATH",
+                "selected_metrics": {
+                    "sample_count": 20,
+                    "symbol_count": 17,
+                    "signal_date_count": 12,
+                    "managed_win_rate": 85.0,
+                    "managed_average_return": 9.14,
+                    "managed_worst_return": -8.76,
+                    "return_20d_win_rate": 85.0,
+                    "average_return_20d": 17.02,
+                    "average_mae_pct": -4.27,
+                    "worst_mae_pct": -10.12,
+                },
+                "replay_coverage": {
+                    "source_rows": 31,
+                    "selected_rows": 20,
+                    "duplicate_identity_count": 0,
+                    "risk_coverage_missing_count": 0,
+                },
+                "gates": {
+                    "source_decision_ok": True,
+                    "guarded_coverage_ready": True,
+                    "sample_gte_20": True,
+                    "symbol_gte_15": True,
+                    "signal_dates_gte_10": True,
+                    "win_gte_70": True,
+                    "average_gte_6": True,
+                    "worst_gt_minus10": True,
+                    "worst_mae_gte_minus13": True,
+                    "duplicate_identity_count_zero": True,
+                    "identity_complete": True,
+                    "risk_coverage_complete": True,
+                    "no_base_repair_contamination": True,
+                    "no_database_write": True,
+                },
+                "blockers": [],
+                "eligible_for_trial": False,
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+                "creates_trade_thesis": False,
+                "creates_position": False,
+                "places_order": False,
+                "writes_database": False,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ResearchWorkspaceService, "REPAIR_SPLIT_COMPACT_REPLAY_PATH", compact)
+    monkeypatch.setattr(ResearchWorkspaceService, "REPAIR_SPLIT_EXPLICIT_REPLAY_PATH", explicit)
+
+    candidate = ResearchWorkspaceService(db)._with_artifact_backed_guarded_candidates({})[
+        "REPAIR_STRONG_LOWVOL_RECLAIM"
+    ][0]
+
+    assert candidate["evidence_role"] == "EXPAND_SAMPLE"
+    assert candidate["status"] == "EXPAND_SAMPLE_REVIEW_READY"
+    assert candidate["gate_tier"] == "EXPANSION_CANDIDATE"
+    assert candidate["selected_sample_count"] == 20
+    assert candidate["selected_symbol_count"] == 17
+    assert candidate["managed_win_rate"] == 85.0
+    assert candidate["managed_average_return"] == 9.14
+    assert candidate["explicit_replay_promotion"]["eligible_for_expand_sample"] is True
+    assert candidate["safe_to_trade"] is False
+    assert candidate["forward_validation_eligible"] is False
+    assert candidate["full_slot_restore_supported"] is False
+    assert "REPAIR_STRONG_LOWVOL_RECLAIM" in DailyPlanService._trial_candidate_strategy_keys(
+        {"REPAIR_STRONG_LOWVOL_RECLAIM": {"trial_candidates": [candidate]}}
+    )
+
+
+def test_backfill_research_data_repair_split_expand_sample_promotion_audit(db, monkeypatch, tmp_path):
+    compact = tmp_path / "repair_split_compact.json"
+    explicit = tmp_path / "repair_split_explicit.json"
+    compact.write_text(
+        json.dumps(
+            {
+                "decision": "REPAIR_SPLIT_COMPACT_REPLAY_PAPER_CANDIDATE_READY_FOR_GUARDED_SPEC_IMPLEMENTATION_NOT_TRIAL",
+                "metrics": {
+                    "sample_count": 31,
+                    "symbol_count": 27,
+                    "signal_date_count": 17,
+                    "managed_win_rate": 70.97,
+                    "managed_average_return": 6.15,
+                    "managed_worst_return": -8.76,
+                    "return_20d_win_rate": 77.42,
+                    "average_return_20d": 12.23,
+                    "average_mae_pct": -4.93,
+                    "worst_mae_pct": -10.12,
+                    "average_mfe_pct": 11.16,
+                },
+                "positive_context_metrics": {"sample_count": 27},
+                "blockers": [],
+                "boundaries": {
+                    "safe_to_trade": False,
+                    "forward_validation_eligible": False,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    explicit.write_text(
+        json.dumps(
+            {
+                "decision": "REPAIR_SPLIT_EXPLICIT_PAPER_REPLAY_PATH_READY_FOR_EXPAND_SAMPLE_REVIEW_NOT_TRIAL",
+                "selected_metrics": {
+                    "sample_count": 20,
+                    "symbol_count": 17,
+                    "signal_date_count": 12,
+                    "managed_win_rate": 85.0,
+                    "managed_average_return": 9.14,
+                },
+                "gates": {
+                    "source_decision_ok": True,
+                    "guarded_coverage_ready": True,
+                    "sample_gte_20": True,
+                    "symbol_gte_15": True,
+                    "signal_dates_gte_10": True,
+                    "win_gte_70": True,
+                    "average_gte_6": True,
+                    "worst_gt_minus10": True,
+                    "worst_mae_gte_minus13": True,
+                    "duplicate_identity_count_zero": True,
+                    "identity_complete": True,
+                    "risk_coverage_complete": True,
+                    "no_base_repair_contamination": True,
+                    "no_database_write": True,
+                },
+                "blockers": [],
+                "eligible_for_trial": False,
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+                "creates_trade_thesis": False,
+                "creates_position": False,
+                "places_order": False,
+                "writes_database": False,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ResearchWorkspaceService, "REPAIR_SPLIT_COMPACT_REPLAY_PATH", compact)
+    monkeypatch.setattr(ResearchWorkspaceService, "REPAIR_SPLIT_EXPLICIT_REPLAY_PATH", explicit)
+    audit = tmp_path / "promotion_audit.json"
+
+    exit_code = backfill_research_data_main(
+        [
+            "repair-split-expand-sample-promotion-audit",
+            "--audit-file",
+            str(audit),
+        ]
+    )
+
+    payload = json.loads(audit.read_text(encoding="utf-8"))
+    assert exit_code == 0
+    assert payload["decision"] == "REPAIR_SPLIT_EXPAND_SAMPLE_PROMOTION_VISIBLE_FOR_RESEARCH_TRIAL_REPLAY"
+    assert payload["candidate"]["evidence_role"] == "EXPAND_SAMPLE"
+    assert payload["trial_strategy_keys"] == ["REPAIR_STRONG_LOWVOL_RECLAIM"]
+    assert payload["eligible_for_daily_plan_research_trial_replay"] is True
+    assert payload["full_slot_restore_supported"] is False
+    assert payload["safe_to_trade"] is False
+    assert payload["forward_validation_eligible"] is False
+    assert payload["writes_database"] is False
+
+
+def test_daily_plan_repair_split_expand_sample_matches_guarded_context(db):
+    service = DailyPlanService(db)
+    gate = {
+        "trial_candidates": [
+            {
+                "candidate_key": "repair_strong_lowvol_split_reclaim_v1",
+                "candidate_type": "COMPLEMENTARY_REPAIR_SPLIT_GUARDED_RESEARCH",
+                "label": "修复路由强RS低波拆分研究候选",
+                "evidence_role": "EXPAND_SAMPLE",
+                "status": "EXPAND_SAMPLE_REVIEW_READY",
+                "gate_tier": "EXPANSION_CANDIDATE",
+                "managed_win_rate": 85.0,
+                "managed_average_return": 9.14,
+            }
+        ]
+    }
+    signal = SimpleNamespace(
+        strategy_key="REPAIR_STRONG_LOWVOL_RECLAIM",
+        score=91.0,
+        features={
+            "strategy_context": {
+                "sector_group": "先进制造",
+                "rps_fast": 84.0,
+                "rps_slow": 86.0,
+                "lowvol_rank": 0.31,
+            }
+        },
+    )
+    risk_signal = SimpleNamespace(
+        strategy_key="REPAIR_STRONG_LOWVOL_RECLAIM",
+        score=92.0,
+        features={
+            "strategy_context": {
+                "sector_group": "先进制造",
+                "rps_fast": 75.0,
+                "rps_slow": 86.0,
+                "lowvol_rank": 0.31,
+            }
+        },
+    )
+
+    matches = service._trial_candidate_matches(signal, gate)
+    rejected = service._trial_candidate_matches(risk_signal, gate)
+
+    assert len(matches) == 1
+    assert matches[0]["candidate_key"] == "repair_strong_lowvol_split_reclaim_v1"
+    assert matches[0]["evidence_role"] == "EXPAND_SAMPLE"
+    assert rejected == []
+
+
+def test_repair_split_rpsfast_exclusion_candidate_visible_from_artifact(db, monkeypatch, tmp_path):
+    artifact = tmp_path / "repair_split_rpsfast.json"
+    artifact.write_text(
+        json.dumps(
+            {
+                "decision": "REPAIR_SPLIT_RPSFAST_GTE90_EXCLUSION_REPLAY_READY_FOR_GUARDED_SPEC",
+                "candidate_key": "repair_strong_lowvol_split_reclaim_v1_exclude_rpsfast_gte90_candidate",
+                "provenance": "Historical Daily Plan PAPER_OBSERVATION replay; not production or formal-forward.",
+                "kept_metrics": {
+                    "sample_count": 23,
+                    "signal_date_count": 9,
+                    "symbol_count": 19,
+                    "win_rate": 82.61,
+                    "average_return": 9.02,
+                    "worst_return": -7.0,
+                    "average_mae": -4.22,
+                    "worst_mae": -12.5,
+                    "average_mfe": 25.56,
+                },
+                "kept_gate": {
+                    "sample_gte_20": True,
+                    "signal_dates_gte_8": True,
+                    "win_gte_70": True,
+                    "avg_return_gte_6": True,
+                    "worst_return_gt_minus10": True,
+                    "worst_mae_gte_minus13": True,
+                },
+                "excluded_metrics": {"sample_count": 2, "worst_mae": -15.12},
+                "blockers": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ResearchWorkspaceService, "REPAIR_SPLIT_RPSFAST_EXCLUSION_REPLAY_PATH", artifact)
+
+    payload = ResearchWorkspaceService(db).repair_split_rpsfast_exclusion_promotion_audit()
+    candidate = payload["candidate"]
+
+    assert payload["decision"] == "REPAIR_SPLIT_RPSFAST_EXCLUSION_VISIBLE_FOR_GUARDED_RESEARCH_REPLAY"
+    assert payload["trial_strategy_keys"] == ["REPAIR_STRONG_LOWVOL_RECLAIM"]
+    assert candidate["candidate_key"] == "repair_strong_lowvol_split_reclaim_v1_exclude_rpsfast_gte90_candidate"
+    assert candidate["base_candidate_key"] == "repair_strong_lowvol_split_reclaim_v1"
+    assert candidate["evidence_role"] == "EXPAND_SAMPLE"
+    assert candidate["managed_win_rate"] == 82.61
+    assert candidate["managed_average_return"] == 9.02
+    assert candidate["worst_mae"] == -12.5
+    assert candidate["safe_to_trade"] is False
+    assert candidate["forward_validation_eligible"] is False
+    assert "REPAIR_STRONG_LOWVOL_RECLAIM" in DailyPlanService._trial_candidate_strategy_keys(
+        {"REPAIR_STRONG_LOWVOL_RECLAIM": {"trial_candidates": [candidate]}}
+    )
+
+
+def test_daily_plan_repair_split_rpsfast_exclusion_rejects_high_fast_rps(db):
+    service = DailyPlanService(db)
+    gate = {
+        "trial_candidates": [
+            {
+                "candidate_key": "repair_strong_lowvol_split_reclaim_v1_exclude_rpsfast_gte90_candidate",
+                "candidate_type": "COMPLEMENTARY_REPAIR_SPLIT_RPSFAST_EXCLUSION_GUARDED_RESEARCH",
+                "label": "修复路由拆分研究候选：排除 fast RPS >=90 左尾",
+                "evidence_role": "EXPAND_SAMPLE",
+                "status": "EXPAND_SAMPLE_REVIEW_READY",
+                "gate_tier": "EXPANSION_CANDIDATE",
+                "managed_win_rate": 82.61,
+                "managed_average_return": 9.02,
+            }
+        ]
+    }
+    accepted_signal = SimpleNamespace(
+        strategy_key="REPAIR_STRONG_LOWVOL_RECLAIM",
+        score=91.0,
+        features={
+            "strategy_context": {
+                "sector_group": "周期资源",
+                "rps_fast": 86.0,
+                "rps_slow": 88.0,
+                "lowvol_rank": 0.31,
+            }
+        },
+    )
+    high_fast_rps_signal = SimpleNamespace(
+        strategy_key="REPAIR_STRONG_LOWVOL_RECLAIM",
+        score=92.0,
+        features={
+            "strategy_context": {
+                "sector_group": "先进制造",
+                "rps_fast": 91.0,
+                "rps_slow": 86.0,
+                "lowvol_rank": 0.28,
+            }
+        },
+    )
+
+    matches = service._trial_candidate_matches(accepted_signal, gate)
+    rejected = service._trial_candidate_matches(high_fast_rps_signal, gate)
+
+    assert len(matches) == 1
+    assert matches[0]["candidate_key"] == "repair_strong_lowvol_split_reclaim_v1_exclude_rpsfast_gte90_candidate"
+    assert rejected == []
+
+
+def test_repair_split_guarded_filter_spec_matches_only_research_context():
+    spec = ResearchWorkspaceService.trial_candidate_filter_match(
+        "REPAIR_STRONG_LOWVOL_RECLAIM",
+        "repair_strong_lowvol_split_reclaim_v1",
+        {
+            "rps_fast": 91.0,
+            "rps_slow": 86.0,
+            "lowvol_rank": 0.28,
+            "sector_group": "先进制造",
+        },
+    )
+    rejected = ResearchWorkspaceService.trial_candidate_filter_match(
+        "REPAIR_STRONG_LOWVOL_RECLAIM",
+        "repair_strong_lowvol_split_reclaim_v1",
+        {
+            "rps_fast": 75.0,
+            "rps_slow": 86.0,
+            "lowvol_rank": 0.32,
+            "sector_group": "先进制造",
+        },
+    )
+
+    assert spec is not None
+    assert spec["matched"] is True
+    assert spec["guarded_research_only"] is True
+    assert rejected is not None
+    assert rejected["matched"] is False
+
+
+def test_repair_split_guarded_coverage_diagnostic_promotes_explicit_replay_path(db, monkeypatch, tmp_path):
+    artifact = tmp_path / "repair_split_compact.json"
+    rows = []
+    for index in range(20):
+        rows.append(
+            {
+                "symbol": f"88{index:04d}",
+                "signal_date": f"2098-04-{(index % 12) + 1:02d}",
+                "sector_group": "先进制造" if index % 2 == 0 else "科技成长",
+                "managed_return": 10.0 if index < 17 else -8.0,
+                "managed_exit_reason": "TAKE_PROFIT_1" if index < 17 else "STOP_LOSS",
+                "return_20d": 10.0 if index < 17 else -4.0,
+                "mae_pct": -10.0 if index == 19 else -4.0,
+                "mfe_pct": 12.0,
+                "matched_contexts": ["sector_group_advanced_manufacturing"] if index % 2 == 0 else ["rps_slow_80_90"],
+                "context": {
+                    "rps_fast": 85.0 if index % 3 == 0 else 91.0,
+                    "rps_slow": 86.0,
+                    "lowvol_rank": 0.32 if index % 3 == 1 else 0.28,
+                },
+            }
+        )
+    rows.extend(
+        [
+            {
+                "symbol": "889990",
+                "signal_date": "2098-05-01",
+                "sector_group": "科技成长",
+                "managed_return": 12.0,
+                "managed_exit_reason": "TAKE_PROFIT_1",
+                "return_20d": 12.0,
+                "mae_pct": -3.0,
+                "mfe_pct": 15.0,
+                "matched_contexts": ["rps_fast_80_90"],
+                "context": {"rps_fast": 75.0, "rps_slow": 86.0, "lowvol_rank": 0.32},
+            },
+            {
+                "symbol": "889991",
+                "signal_date": "2098-05-02",
+                "sector_group": "消费服务",
+                "managed_return": 12.0,
+                "managed_exit_reason": "TAKE_PROFIT_1",
+                "return_20d": 12.0,
+                "mae_pct": -3.0,
+                "mfe_pct": 15.0,
+                "matched_contexts": ["rps_slow_80_90"],
+                "context": {"rps_fast": 91.0, "rps_slow": 86.0, "lowvol_rank": 0.32},
+            },
+        ]
+    )
+    artifact.write_text(
+        json.dumps(
+            {
+                "decision": "REPAIR_SPLIT_COMPACT_REPLAY_PAPER_CANDIDATE_READY_FOR_GUARDED_SPEC_IMPLEMENTATION_NOT_TRIAL",
+                "rows": rows,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ResearchWorkspaceService, "REPAIR_SPLIT_COMPACT_REPLAY_PATH", artifact)
+
+    result = ResearchWorkspaceService(db).repair_split_guarded_coverage_diagnostic()
+
+    assert result["decision"] == "REPAIR_SPLIT_GUARDED_COVERAGE_READY_FOR_EXPLICIT_PAPER_REPLAY_PATH"
+    assert result["selected_metrics"]["sample_count"] == 20
+    assert result["selected_metrics"]["symbol_count"] == 20
+    assert result["selected_metrics"]["signal_date_count"] == 12
+    assert result["selected_metrics"]["managed_win_rate"] == 85.0
+    assert result["selected_metrics"]["managed_average_return"] == pytest.approx(7.3)
+    assert result["selected_metrics"]["managed_worst_return"] == -8.0
+    assert result["selected_metrics"]["worst_mae_pct"] == -10.0
+    assert result["coverage"]["rejected_rows"] == 2
+    assert result["blockers"] == []
+    assert result["eligible_for_trial"] is False
+    assert result["trial_promotion_ready_after_explicit_replay"] is True
+    assert result["writes_database"] is False
+
+
+def test_backfill_research_data_repair_split_guarded_coverage_writes_audit(db, monkeypatch, tmp_path):
+    artifact = tmp_path / "repair_split_compact.json"
+    rows = []
+    for index in range(20):
+        rows.append(
+            {
+                "symbol": f"77{index:04d}",
+                "signal_date": f"2098-06-{(index % 10) + 1:02d}",
+                "sector_group": "先进制造",
+                "managed_return": 9.0 if index < 17 else -7.0,
+                "managed_exit_reason": "TIME_EXIT",
+                "return_20d": 11.0 if index < 17 else -3.0,
+                "mae_pct": -9.0,
+                "mfe_pct": 13.0,
+                "matched_contexts": ["sector_group_advanced_manufacturing"],
+                "context": {"rps_fast": 91.0, "rps_slow": 86.0, "lowvol_rank": 0.28},
+            }
+        )
+    artifact.write_text(
+        json.dumps(
+            {
+                "decision": "REPAIR_SPLIT_COMPACT_REPLAY_PAPER_CANDIDATE_READY_FOR_GUARDED_SPEC_IMPLEMENTATION_NOT_TRIAL",
+                "rows": rows,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ResearchWorkspaceService, "REPAIR_SPLIT_COMPACT_REPLAY_PATH", artifact)
+    audit = tmp_path / "guarded_coverage_audit.json"
+
+    exit_code = backfill_research_data_main(
+        [
+            "repair-split-guarded-coverage",
+            "--audit-file",
+            str(audit),
+        ]
+    )
+
+    payload = json.loads(audit.read_text(encoding="utf-8"))
+    assert exit_code == 0
+    assert payload["decision"] == "REPAIR_SPLIT_GUARDED_COVERAGE_READY_FOR_EXPLICIT_PAPER_REPLAY_PATH"
+    assert payload["selected_metrics"]["sample_count"] == 20
+    assert payload["eligible_for_trial"] is False
+
+
+def test_repair_split_explicit_paper_replay_path_ready_for_expand_sample_review(db, monkeypatch, tmp_path):
+    artifact = tmp_path / "repair_split_compact.json"
+    rows = []
+    for index in range(20):
+        rows.append(
+            {
+                "symbol": f"66{index:04d}",
+                "signal_date": f"2098-07-{(index % 12) + 1:02d}",
+                "sector_group": "先进制造" if index % 2 == 0 else "科技成长",
+                "managed_return": 9.0 if index < 17 else -7.0,
+                "managed_exit_reason": "TAKE_PROFIT_1" if index < 17 else "TIME_EXIT",
+                "return_20d": 13.0 if index < 17 else -3.0,
+                "mae_pct": -10.0 if index == 19 else -4.0,
+                "mfe_pct": 14.0,
+                "matched_contexts": ["sector_group_advanced_manufacturing"] if index % 2 == 0 else ["rps_slow_80_90"],
+                "context": {
+                    "rps_fast": 85.0 if index % 3 == 0 else 91.0,
+                    "rps_slow": 86.0,
+                    "lowvol_rank": 0.32 if index % 3 == 1 else 0.28,
+                },
+            }
+        )
+    rows.append(
+        {
+            "symbol": "669990",
+            "signal_date": "2098-08-01",
+            "sector_group": "消费服务",
+            "managed_return": 13.0,
+            "managed_exit_reason": "TAKE_PROFIT_1",
+            "return_20d": 13.0,
+            "mae_pct": -3.0,
+            "mfe_pct": 16.0,
+            "matched_contexts": ["rps_slow_80_90"],
+            "context": {"rps_fast": 91.0, "rps_slow": 86.0, "lowvol_rank": 0.32},
+        }
+    )
+    artifact.write_text(
+        json.dumps(
+            {
+                "decision": "REPAIR_SPLIT_COMPACT_REPLAY_PAPER_CANDIDATE_READY_FOR_GUARDED_SPEC_IMPLEMENTATION_NOT_TRIAL",
+                "rows": rows,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ResearchWorkspaceService, "REPAIR_SPLIT_COMPACT_REPLAY_PATH", artifact)
+
+    result = ResearchWorkspaceService(db).repair_split_explicit_paper_replay_path()
+
+    assert result["decision"] == "REPAIR_SPLIT_EXPLICIT_PAPER_REPLAY_PATH_READY_FOR_EXPAND_SAMPLE_REVIEW_NOT_TRIAL"
+    assert result["selected_metrics"]["sample_count"] == 20
+    assert result["selected_metrics"]["managed_win_rate"] == 85.0
+    assert result["replay_coverage"]["source_rows"] == 21
+    assert result["replay_coverage"]["selected_rows"] == 20
+    assert result["replay_coverage"]["duplicate_identity_count"] == 0
+    assert result["replay_coverage"]["risk_coverage_missing_count"] == 0
+    assert result["blockers"] == []
+    assert result["replay_contract"]["writes_database"] is False
+    assert result["replay_contract"]["creates_paper_observation"] is False
+    assert result["candidate_promotion_review"]["next_evidence_role_candidate"] == "EXPAND_SAMPLE"
+    assert result["candidate_promotion_review"]["eligible_for_trial_now"] is False
+    assert result["safe_to_trade"] is False
+    assert result["forward_validation_eligible"] is False
+    assert result["writes_database"] is False
+    assert len(result["replay_rows"]) == 20
+    assert all(row["matched_guarded_filter"] is True for row in result["replay_rows"])
+
+
+def test_backfill_research_data_repair_split_explicit_paper_replay_writes_audit(db, monkeypatch, tmp_path):
+    artifact = tmp_path / "repair_split_compact.json"
+    rows = []
+    for index in range(20):
+        rows.append(
+            {
+                "symbol": f"55{index:04d}",
+                "signal_date": f"2098-09-{(index % 10) + 1:02d}",
+                "sector_group": "先进制造",
+                "managed_return": 9.0 if index < 17 else -6.0,
+                "managed_exit_reason": "TIME_EXIT",
+                "return_20d": 12.0 if index < 17 else -2.0,
+                "mae_pct": -9.0,
+                "mfe_pct": 13.0,
+                "matched_contexts": ["sector_group_advanced_manufacturing"],
+                "context": {"rps_fast": 91.0, "rps_slow": 86.0, "lowvol_rank": 0.28},
+            }
+        )
+    artifact.write_text(
+        json.dumps(
+            {
+                "decision": "REPAIR_SPLIT_COMPACT_REPLAY_PAPER_CANDIDATE_READY_FOR_GUARDED_SPEC_IMPLEMENTATION_NOT_TRIAL",
+                "rows": rows,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ResearchWorkspaceService, "REPAIR_SPLIT_COMPACT_REPLAY_PATH", artifact)
+    audit = tmp_path / "explicit_paper_replay_audit.json"
+
+    exit_code = backfill_research_data_main(
+        [
+            "repair-split-explicit-paper-replay",
+            "--audit-file",
+            str(audit),
+        ]
+    )
+
+    payload = json.loads(audit.read_text(encoding="utf-8"))
+    assert exit_code == 0
+    assert payload["decision"] == "REPAIR_SPLIT_EXPLICIT_PAPER_REPLAY_PATH_READY_FOR_EXPAND_SAMPLE_REVIEW_NOT_TRIAL"
+    assert payload["selected_metrics"]["sample_count"] == 20
+    assert payload["candidate_promotion_review"]["next_evidence_role_candidate"] == "EXPAND_SAMPLE"
+    assert payload["eligible_for_trial"] is False
+    assert payload["writes_database"] is False
 
 
 def test_strategy_research_attaches_historical_trial_replay_to_trial_candidates(db, monkeypatch):
@@ -22376,6 +24303,32 @@ def test_strategy_research_backfill_limits_preload_and_anchor_evaluation(db, mon
     }
 
 
+def test_strategy_research_backfill_empty_evaluated_anchors_returns_status(db, monkeypatch):
+    service = StrategyResearchService(db)
+    dates = [date(2090, 1, day) for day in range(1, 5)]
+    history_calls = []
+    monkeypatch.setattr(service, "_history_rows", lambda *_args, **_kwargs: history_calls.append(True) or ([], []))
+    plan = StrategyBackfillPlan(
+        status="READY",
+        target=100,
+        strategies={"TREND_PULLBACK"},
+        anchor_dates=dates,
+        runnable_anchor_dates=dates,
+        allowed_sector_groups={"科技成长"},
+    )
+
+    result = service.backfill(
+        max_symbols=1,
+        plan=plan,
+        anchor_eval_offset=len(dates),
+    )
+
+    assert result["status"] == "NO_EVALUATED_ANCHOR"
+    assert result["stop_reason"] == "NO_EVALUATED_ANCHOR"
+    assert result["evaluated_anchor_dates"] == []
+    assert history_calls == []
+
+
 def test_strategy_research_backfill_stops_before_symbol_when_time_budget_reached(db, monkeypatch):
     service = StrategyResearchService(db)
     dates = [date(2090, 1, day) for day in range(1, 13)]
@@ -22599,6 +24552,50 @@ def test_strategy_research_diagnose_limits_preload_and_anchor_evaluation(db, mon
         "cross_section_dates": 0,
         "cross_section_pending_dates": 2,
     }
+
+
+def test_strategy_research_diagnose_missing_strategy_row_is_blocker(db, monkeypatch):
+    service = StrategyResearchService(db)
+    dates = [date(2090, 1, 1) + timedelta(days=index) for index in range(140)]
+    plan = StrategyBackfillPlan(
+        status="READY",
+        target=100,
+        strategies={"DEFENSIVE_REPLACEMENT"},
+        anchor_dates=[dates[125]],
+        runnable_anchor_dates=[dates[125]],
+    )
+    frame = pd.DataFrame(
+        {
+            "trade_date": dates,
+            "open": [10] * len(dates),
+            "high": [11] * len(dates),
+            "low": [9] * len(dates),
+            "close": [10] * len(dates),
+            "volume": [1_000_000] * len(dates),
+            "trade_status": ["TRADING"] * len(dates),
+            "is_st": [False] * len(dates),
+        }
+    )
+    monkeypatch.setattr(service, "prepare_backfill_plan", lambda **_kwargs: plan)
+    monkeypatch.setattr(
+        service,
+        "_history_rows",
+        lambda *_args, **_kwargs: ([("000001", "银行", frame)], ["000001"]),
+    )
+    monkeypatch.setattr(service.contexts, "strategy_context", lambda *_args: service.engine.neutral_context("test"))
+    monkeypatch.setattr(service, "_preload_research_contexts", fake_context_preload)
+    monkeypatch.setattr(
+        service.engine,
+        "diagnose",
+        lambda *_args, **_kwargs: [{"strategy_key": "TREND_PULLBACK", "matched": False, "failed_checks": []}],
+    )
+
+    result = service.diagnose_backfill_candidates(strategy_key="DEFENSIVE_REPLACEMENT", max_symbols=1)
+
+    assert result["diagnosed"] == 1
+    assert result["matched"] == 0
+    assert result["top_blockers"] == {"NO_STRATEGY_DIAGNOSIS": 1}
+    assert result["symbols"][0]["top_blockers"] == {"NO_STRATEGY_DIAGNOSIS": 1}
 
 
 def test_strategy_research_experiment_restores_rule_overrides(db, monkeypatch):
@@ -23059,6 +25056,9 @@ def test_strategy_research_complementary_candidate_strong_lowvol_repair_variant(
     assert strong["sample_count"] == 1
     assert strong["samples"][0]["rps_fast"] == 68.0
     assert strong["samples"][0]["rps_slow"] == 84.0
+    split = next(item for item in result["experiments"] if item["name"] == "REPAIR_STRONG_LOWVOL_SPLIT_RECLAIM")
+    assert split["sample_count"] == 0
+    assert "低波分位过高" in split["top_blockers"]
     narrow = next(item for item in result["experiments"] if item["name"] == "REPAIR_FILTERED_LOWVOL_RPS")
     assert narrow["sample_count"] == 0
     assert "低波分位过高" in narrow["top_blockers"]
@@ -24533,11 +26533,11 @@ def test_strategy_research_complementary_candidate_filters_candidate_specs(db, m
     result = service.experiment_complementary_candidates(
         max_symbols=1,
         anchor_eval_limit=1,
-        candidate_keys={"EXPANSION_FILTERED_LOWVOL_MID"},
+        candidate_keys={"REPAIR_STRONG_LOWVOL_SPLIT_RECLAIM"},
     )
 
-    assert result["candidate_keys"] == ["EXPANSION_FILTERED_LOWVOL_MID"]
-    assert {item["name"] for item in result["experiments"]} == {"EXPANSION_FILTERED_LOWVOL_MID"}
+    assert result["candidate_keys"] == ["REPAIR_STRONG_LOWVOL_SPLIT_RECLAIM"]
+    assert {item["name"] for item in result["experiments"]} == {"REPAIR_STRONG_LOWVOL_SPLIT_RECLAIM"}
 
     missing = service.experiment_complementary_candidates(
         max_symbols=1,
@@ -24547,6 +26547,80 @@ def test_strategy_research_complementary_candidate_filters_candidate_specs(db, m
 
     assert missing["status"] == "NO_MATCHING_CANDIDATE_SPEC"
     assert missing["experiments"] == []
+
+
+def test_strategy_research_complementary_candidate_breakout_like_research_only(db, monkeypatch):
+    service = StrategyResearchService(db)
+    dates = [date(2094, 1, 1) + timedelta(days=index) for index in range(170)]
+    anchor = dates[130]
+    plan = StrategyBackfillPlan(
+        status="READY",
+        target=100,
+        strategies={"TREND_PULLBACK", "WEAK_SUPPORT_RECLAIM"},
+        anchor_dates=[anchor],
+        runnable_anchor_dates=[anchor],
+    )
+    closes = [10.0 + min(index, 110) * 0.01 for index in range(len(dates))]
+    for index in range(110, 130):
+        closes[index] = 11.1 + (index - 110) * 0.035
+    closes[130] = 12.2
+    for index in range(131, len(dates)):
+        closes[index] = 12.25 + (index - 131) * 0.08
+    volumes = [1_000_000] * len(dates)
+    for index in range(126, 131):
+        volumes[index] = 1_800_000
+    frame = pd.DataFrame(
+        {
+            "trade_date": dates,
+            "open": closes,
+            "high": [value * 1.02 for value in closes],
+            "low": [value * 0.99 for value in closes],
+            "close": closes,
+            "volume": volumes,
+            "trade_status": ["TRADING"] * len(dates),
+            "is_st": [False] * len(dates),
+        }
+    )
+    monkeypatch.setattr(service, "prepare_backfill_plan", lambda **_kwargs: plan)
+    monkeypatch.setattr(service, "_history_rows", lambda *_args, **_kwargs: ([("000001", "电气设备", frame)], ["000001"]))
+    monkeypatch.setattr(service, "_preload_research_contexts", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(
+        service,
+        "_preload_selection_routes",
+        lambda dates: [service.contexts._route_cache.setdefault(item, {"route_regime": "EXPANSION"}) for item in dates],
+    )
+    monkeypatch.setattr(
+        service.contexts,
+        "strategy_context",
+        lambda *_args: StrategyContext(
+            regime="RISK_ON",
+            route_regime="EXPANSION",
+            sector_strength=0.72,
+            sector_state="ADVANCING",
+            rps_fast=86.0,
+            rps_slow=82.0,
+            market_breadth_60=0.62,
+            lowvol_rank=0.44,
+            sector_group="先进制造",
+        ),
+    )
+
+    result = service.experiment_complementary_candidates(
+        max_symbols=1,
+        anchor_eval_limit=1,
+        candidate_keys={"EXPANSION_HOTVOL_BREAKOUT_RELAXED"},
+    )
+
+    assert result["candidate_keys"] == ["EXPANSION_HOTVOL_BREAKOUT_RELAXED"]
+    breakout = result["experiments"][0]
+    assert breakout["name"] == "EXPANSION_HOTVOL_BREAKOUT_RELAXED"
+    assert breakout["sample_count"] == 1
+    sample = breakout["samples"][0]
+    assert sample["route_regime"] == "EXPANSION"
+    assert sample["strategy_context"]["candidate_family"] == "BREAKOUT_LIKE"
+    assert sample["strategy_context"]["candidate_key"] == "EXPANSION_HOTVOL_BREAKOUT_RELAXED"
+    assert sample["symbol"] == "000001"
+    assert "BREAKOUT_IGNITION" not in {item["name"] for item in result["experiments"]}
 
 
 def test_strategy_research_complementary_candidate_symbol_limit_caps_ranked_pool(db, monkeypatch):

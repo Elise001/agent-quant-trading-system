@@ -69,6 +69,7 @@ class CandidateExperimentSpec:
     route_regimes: tuple[str, ...]
     stop_buffer_pct: float
     take_profit_r_multiple: float
+    candidate_family: str | None = None
     allowed_sector_groups: tuple[str, ...] = ()
     excluded_sector_groups: tuple[str, ...] = ()
     allowed_sectors: tuple[str, ...] = ()
@@ -83,6 +84,8 @@ class CandidateExperimentSpec:
     maximum_market_breadth_60: float | None = None
     minimum_sector_strength: float | None = None
     maximum_price_position_60: float | None = None
+    minimum_volume_ratio_5_60: float | None = None
+    maximum_volume_ratio_5_60: float | None = None
 
 
 class StrategyResearchService:
@@ -395,6 +398,20 @@ class StrategyResearchService:
                 summary["stop_reason"] = "TIME_BUDGET_REACHED"
             return summary
 
+        if not evaluated_anchor_dates:
+            summary = build_summary(
+                created=0,
+                evaluated_symbols=0,
+                last_evaluated_symbol=None,
+                last_selected_symbol=None,
+                selected_symbols=[],
+                context_preload=None,
+                time_budget_reached=False,
+            )
+            summary["status"] = "NO_EVALUATED_ANCHOR"
+            summary["stop_reason"] = "NO_EVALUATED_ANCHOR"
+            return summary
+
         per_anchor_target = ceil(target / max(1, len(evaluated_anchor_dates)))
         context_preload = self._preload_research_contexts(
             evaluated_anchor_dates,
@@ -675,6 +692,26 @@ class StrategyResearchService:
             anchor_eval_limit,
             anchor_eval_offset=anchor_eval_offset,
         )
+        if not evaluated_anchor_dates:
+            return {
+                "status": "NO_EVALUATED_ANCHOR",
+                "strategy_key": strategy_key,
+                "max_symbols": max_symbols,
+                "symbol_after": symbol_after,
+                "next_symbol_after": symbol_after,
+                "selected_symbols": [],
+                "diagnosed": 0,
+                "matched": 0,
+                "top_blockers": {},
+                "top_blocker_rates": {},
+                "symbols": [],
+                "runnable_anchor_dates": plan.runnable_anchor_dates,
+                "evaluated_anchor_dates": [],
+                "anchor_eval_limit": anchor_eval_limit,
+                "anchor_eval_offset": anchor_eval_offset,
+                "preload_cross_sections": preload_cross_sections,
+                "context_preload": {"route_dates": 0, "cross_section_dates": 0, "cross_section_pending_dates": 0},
+            }
         context_preload = self._preload_research_contexts(
             evaluated_anchor_dates,
             cross_section_limit=preload_cross_sections,
@@ -706,12 +743,19 @@ class StrategyResearchService:
                 signal_date = history_date(history["trade_date"].iloc[-1])
                 context = self.contexts.strategy_context(symbol, sector, signal_date)
                 row = next(
-                    item
-                    for item in self.engine.diagnose(history, context=context)
-                    if item["strategy_key"] == strategy_key
+                    (
+                        item
+                        for item in self.engine.diagnose(history, context=context)
+                        if item["strategy_key"] == strategy_key
+                    ),
+                    None,
                 )
                 symbol_diagnosed += 1
                 diagnosed += 1
+                if row is None:
+                    symbol_blockers["NO_STRATEGY_DIAGNOSIS"] += 1
+                    blockers["NO_STRATEGY_DIAGNOSIS"] += 1
+                    continue
                 if row.get("matched"):
                     symbol_matched += 1
                     matched += 1
@@ -1433,6 +1477,60 @@ class StrategyResearchService:
                 maximum_rps_slow=90.0,
             ),
             CandidateExperimentSpec(
+                key="EXPANSION_HOTVOL_BREAKOUT_RESEARCH",
+                label="扩张路由放量突破研究候选",
+                route_regimes=("EXPANSION", "HOT"),
+                stop_buffer_pct=0.08,
+                take_profit_r_multiple=1.8,
+                candidate_family="BREAKOUT_LIKE",
+                allowed_sector_groups=("科技成长", "先进制造", "周期资源"),
+                minimum_rps_fast=75.0,
+                minimum_rps_slow=70.0,
+                minimum_lowvol_rank=0.10,
+                maximum_lowvol_rank=0.80,
+                minimum_market_breadth_60=0.45,
+                minimum_sector_strength=0.55,
+                maximum_price_position_60=0.96,
+                minimum_volume_ratio_5_60=1.15,
+                maximum_volume_ratio_5_60=2.80,
+            ),
+            CandidateExperimentSpec(
+                key="EXPANSION_HOTVOL_BREAKOUT_RELAXED",
+                label="扩张路由放量突破宽召回研究候选",
+                route_regimes=("EXPANSION", "HOT"),
+                stop_buffer_pct=0.08,
+                take_profit_r_multiple=1.8,
+                candidate_family="BREAKOUT_LIKE",
+                allowed_sector_groups=("科技成长", "先进制造", "周期资源"),
+                minimum_rps_fast=68.0,
+                minimum_rps_slow=62.0,
+                minimum_lowvol_rank=0.00,
+                maximum_lowvol_rank=0.90,
+                minimum_market_breadth_60=0.35,
+                minimum_sector_strength=0.50,
+                maximum_price_position_60=0.98,
+                minimum_volume_ratio_5_60=1.02,
+                maximum_volume_ratio_5_60=3.20,
+            ),
+            CandidateExperimentSpec(
+                key="EXPANSION_HOTVOL_BREAKOUT_TIGHT",
+                label="扩张路由强势放量突破紧过滤",
+                route_regimes=("EXPANSION", "HOT"),
+                stop_buffer_pct=0.08,
+                take_profit_r_multiple=1.8,
+                candidate_family="BREAKOUT_LIKE",
+                allowed_sector_groups=("科技成长", "先进制造", "周期资源"),
+                minimum_rps_fast=80.0,
+                minimum_rps_slow=75.0,
+                minimum_lowvol_rank=0.15,
+                maximum_lowvol_rank=0.65,
+                minimum_market_breadth_60=0.55,
+                minimum_sector_strength=0.60,
+                maximum_price_position_60=0.92,
+                minimum_volume_ratio_5_60=1.20,
+                maximum_volume_ratio_5_60=2.60,
+            ),
+            CandidateExperimentSpec(
                 key="EXPANSION_FILTERED_MEDICAL_LOWVOL",
                 label="扩张路由医药低波RS过滤回踩",
                 route_regimes=("EXPANSION",),
@@ -1463,6 +1561,18 @@ class StrategyResearchService:
                 minimum_lowvol_rank=0.20,
                 maximum_lowvol_rank=0.60,
                 minimum_rps_fast=60.0,
+                minimum_rps_slow=80.0,
+            ),
+            CandidateExperimentSpec(
+                key="REPAIR_STRONG_LOWVOL_SPLIT_RECLAIM",
+                label="修复路由强RS低波结构拆分收回",
+                route_regimes=("REPAIR",),
+                stop_buffer_pct=0.07,
+                take_profit_r_multiple=1.8,
+                minimum_lowvol_rank=0.20,
+                maximum_lowvol_rank=0.35,
+                minimum_rps_fast=60.0,
+                maximum_rps_fast=90.0,
                 minimum_rps_slow=80.0,
             ),
         ]
@@ -2214,9 +2324,12 @@ class StrategyResearchService:
             and features["price_position_60"] > spec.maximum_price_position_60
         ):
             failed.append("六十日区间位置过高")
-        if spec.key.startswith("REPAIR_"):
+        family = spec.candidate_family or ("REPAIR" if spec.key.startswith("REPAIR_") else "EXPANSION")
+        if family == "REPAIR" or spec.key.startswith("REPAIR_"):
             failed.extend(self._repair_candidate_failures(features, context))
-        elif spec.key.startswith("EXPANSION_"):
+        elif family == "BREAKOUT_LIKE":
+            failed.extend(self._breakout_like_candidate_failures(features, context, spec))
+        elif family == "EXPANSION" or spec.key.startswith("EXPANSION_"):
             failed.extend(self._expansion_candidate_failures(features, context, spec))
         else:
             failed.append("未知互补候选")
@@ -2234,7 +2347,8 @@ class StrategyResearchService:
             "lowvol_rank": context.lowvol_rank,
             "sector_group": context.sector_group,
             "sector": sector,
-            "candidate_family": spec.key,
+            "candidate_family": spec.candidate_family or spec.key,
+            "candidate_key": spec.key,
             **features,
         }
         signal = SimpleNamespace(
@@ -2296,6 +2410,34 @@ class StrategyResearchService:
             ("六十日回撤处于修复区", -0.22 <= features["drawdown_60"] <= -0.03),
             ("六十日区间位置不过热", features["price_position_60"] <= 0.72),
             ("短期量能不过热", features["volume_ratio_5_60"] <= 1.8),
+        ]
+        return [label for label, passed in checks if not passed]
+
+    @staticmethod
+    def _breakout_like_candidate_failures(
+        features: dict[str, Any],
+        context: StrategyContext,
+        spec: CandidateExperimentSpec | None = None,
+    ) -> list[str]:
+        maximum_price_position = (
+            spec.maximum_price_position_60 if spec and spec.maximum_price_position_60 is not None else 0.96
+        )
+        minimum_volume_ratio = (
+            spec.minimum_volume_ratio_5_60 if spec and spec.minimum_volume_ratio_5_60 is not None else 1.15
+        )
+        maximum_volume_ratio = (
+            spec.maximum_volume_ratio_5_60 if spec and spec.maximum_volume_ratio_5_60 is not None else 2.8
+        )
+        checks = [
+            ("站上二十日均线", features["above_ma20"]),
+            ("站上五十日均线", features["above_ma50"]),
+            ("站上一百二十日均线", features["above_ma120"]),
+            ("接近六十日高位突破区", 0.55 <= features["price_position_60"] <= maximum_price_position),
+            ("六十日回撤不过深", features["drawdown_60"] >= -0.16),
+            ("五日量能有效放大", minimum_volume_ratio <= features["volume_ratio_5_60"] <= maximum_volume_ratio),
+            ("短周期相对强度靠前", context.rps_fast >= 72),
+            ("中周期相对强度靠前", context.rps_slow >= 68),
+            ("低波分位不过热", context.lowvol_rank <= (spec.maximum_lowvol_rank if spec else 0.80)),
         ]
         return [label for label, passed in checks if not passed]
 
@@ -3507,6 +3649,8 @@ class StrategyResearchService:
         rank_mode: str = "weak_default",
         execution_mode: str = "hold_until_exit",
         include_examples: bool = True,
+        max_positions: int = 5,
+        daily_limit: int = 3,
     ) -> dict[str, Any]:
         by_day: defaultdict[Any, list[tuple[StrategyResearchSampleRecord, dict[str, Any]]]] = defaultdict(list)
         for row, plan in valid:
@@ -3526,7 +3670,7 @@ class StrategyResearchService:
                 reverse=True,
             )
             for row, plan in ranked:
-                if selected_today >= 3:
+                if selected_today >= daily_limit:
                     skipped.append((row, plan))
                     skipped_details.append(
                         self._weak_exit_filter_skip_detail(
@@ -3539,7 +3683,7 @@ class StrategyResearchService:
                         )
                     )
                     continue
-                if len(open_positions) >= 5:
+                if len(open_positions) >= max_positions:
                     weakest = self._weakest_exit_filter_position(open_positions)
                     if weakest:
                         event = self._weak_exit_filter_replacement_event(row, plan, weakest)
@@ -3602,8 +3746,8 @@ class StrategyResearchService:
         return {
             "rank_mode": rank_mode,
             "execution_mode": execution_mode,
-            "max_positions": 5,
-            "daily_limit": 3,
+            "max_positions": max_positions,
+            "daily_limit": daily_limit,
             "selected_sample_count": len(selected),
             "skipped_sample_count": len(skipped),
             "selected_metrics": selected_metrics,
@@ -3743,6 +3887,8 @@ class StrategyResearchService:
             "replace_time_loss_with_stronger_candidate",
             "replace_losing_holding_candidate",
             "replace_deep_loss_mature_holding_candidate",
+            "replace_visible_quality_advantage",
+            "replace_mild_fast_delta_bucket",
         )
 
     @staticmethod
@@ -3753,6 +3899,8 @@ class StrategyResearchService:
             "replace_time_loss_with_stronger_candidate": "TREND 低预期持仓被强候选替换",
             "replace_losing_holding_candidate": "TREND 亏损持仓被候选替换",
             "replace_deep_loss_mature_holding_candidate": "TREND 深亏且持有较久持仓被候选替换",
+            "replace_visible_quality_advantage": "TREND 可见质量优势替换",
+            "replace_mild_fast_delta_bucket": "TREND 单桶 RPS 温和改善替换",
         }
         return labels.get(execution_mode, execution_mode)
 
@@ -3825,6 +3973,10 @@ class StrategyResearchService:
             return self._trend_replace_losing_holding(candidate, held_position, min_loss=0.0, min_age_days=10)
         if execution_mode == "replace_deep_loss_mature_holding_candidate":
             return self._trend_replace_losing_holding(candidate, held_position, min_loss=3.0, min_age_days=14)
+        if execution_mode == "replace_visible_quality_advantage":
+            return self._trend_replace_visible_quality_advantage(candidate, held_position)
+        if execution_mode == "replace_mild_fast_delta_bucket":
+            return self._trend_replace_mild_fast_delta_bucket(candidate, held_position)
         if execution_mode != "replace_time_loss_with_stronger_candidate":
             return False
         if held_position.get("exit_reason") != "TIME_EXIT":
@@ -3868,6 +4020,44 @@ class StrategyResearchService:
             and candidate_quality >= held_quality - 1.0
             and candidate_rps_slow >= held_rps_slow
         )
+
+    def _trend_replace_visible_quality_advantage(
+        self,
+        candidate: StrategyResearchSampleRecord,
+        held_position: dict[str, Any],
+    ) -> bool:
+        held_age_days = self._weak_exit_filter_held_age_days(candidate.signal_date, held_position.get("signal_date"))
+        if held_age_days < 10:
+            return False
+        context = self._record_strategy_context(candidate)
+        held_context = held_position.get("strategy_context") or {}
+        candidate_quality = self._trend_visible_quality(context, float(candidate.score or 0.0))
+        held_quality = float(held_position.get("visible_quality") or 0.0)
+        candidate_rps_fast = self._as_float(context.get("rps_fast")) or 0.0
+        candidate_rps_slow = self._as_float(context.get("rps_slow")) or 0.0
+        candidate_lowvol = self._as_float(context.get("lowvol_rank")) or 1.0
+        held_rps_fast = self._as_float(held_context.get("rps_fast")) or 0.0
+        return (
+            candidate_lowvol <= 0.45
+            and max(candidate_rps_fast, candidate_rps_slow) >= 82.0
+            and candidate_quality >= held_quality + 4.0
+            and candidate_rps_fast >= held_rps_fast - 2.0
+        )
+
+    def _trend_replace_mild_fast_delta_bucket(
+        self,
+        candidate: StrategyResearchSampleRecord,
+        held_position: dict[str, Any],
+    ) -> bool:
+        held_age_days = self._weak_exit_filter_held_age_days(candidate.signal_date, held_position.get("signal_date"))
+        if held_age_days < 10:
+            return False
+        context = self._record_strategy_context(candidate)
+        held_context = held_position.get("strategy_context") or {}
+        candidate_rps_fast = self._as_float(context.get("rps_fast")) or 0.0
+        held_rps_fast = self._as_float(held_context.get("rps_fast")) or 0.0
+        fast_delta = candidate_rps_fast - held_rps_fast
+        return 3.0 <= fast_delta <= 10.0
 
     @staticmethod
     def _weakest_trend_position(open_positions: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -4003,6 +4193,21 @@ class StrategyResearchService:
                 include_examples=False,
             )
             variants.append(self._compact_weak_exit_filter_capital_replay(replay))
+        for max_positions, daily_limit in (
+            (4, 3),
+            (5, 2),
+            (6, 2),
+            (6, 3),
+        ):
+            replay = self._weak_exit_filter_capital_replay(
+                valid,
+                rank_mode="return_capture",
+                execution_mode="replace_cyclical_capacity_bucket",
+                max_positions=max_positions,
+                daily_limit=daily_limit,
+                include_examples=False,
+            )
+            variants.append(self._compact_weak_exit_filter_capital_replay(replay))
         return variants
 
     @staticmethod
@@ -4021,6 +4226,8 @@ class StrategyResearchService:
             "hold_until_exit",
             "replace_high_confidence",
             "replace_high_confidence_strict",
+            "replace_cyclical_candidate_bucket",
+            "replace_cyclical_capacity_bucket",
         )
 
     @staticmethod
@@ -4232,6 +4439,17 @@ class StrategyResearchService:
                 and rank_advantage >= -2.0
                 and candidate_score >= held_score - 2.0
             )
+        if execution_mode == "replace_cyclical_candidate_bucket":
+            candidate_sector = str(candidate_context.get("sector_group") or "UNKNOWN")
+            return (
+                held_age_days >= 10
+                and candidate_sector == "周期资源"
+                and rank_advantage >= -8.0
+                and candidate_score >= held_score - 10.0
+            )
+        if execution_mode == "replace_cyclical_capacity_bucket":
+            candidate_sector = str(candidate_context.get("sector_group") or "UNKNOWN")
+            return held_age_days >= 5 and candidate_sector == "周期资源"
         return False
 
     @staticmethod
@@ -4505,10 +4723,410 @@ class StrategyResearchService:
             if replacement_advantages
             else None,
         }
+        visible_feature_splits = StrategyResearchService._replacement_visible_feature_splits(
+            replacement_comparable,
+        )
+        if visible_feature_splits["top_positive"] or visible_feature_splits["top_risk"]:
+            summary["visible_feature_splits"] = visible_feature_splits
         if include_examples:
             summary["top_helpful"] = sorted(helpful, key=lambda item: float(item["advantage"]), reverse=True)[:5]
             summary["top_harmful"] = sorted(harmful, key=lambda item: float(item["advantage"]))[:5]
         return summary
+
+    @staticmethod
+    def _replacement_visible_feature_splits(events: list[dict[str, Any]]) -> dict[str, Any]:
+        minimum_events = min(3, len(events)) if events else 3
+        dimensions = {
+            "candidate_sector_group": lambda event: StrategyResearchService._replacement_context_value(
+                event,
+                "candidate",
+                "sector_group",
+            ),
+            "against_sector_group": lambda event: StrategyResearchService._replacement_context_value(
+                event,
+                "against",
+                "sector_group",
+            ),
+            "sector_group_pair": lambda event: StrategyResearchService._replacement_pair_value(
+                StrategyResearchService._replacement_context_value(event, "against", "sector_group"),
+                StrategyResearchService._replacement_context_value(event, "candidate", "sector_group"),
+            ),
+            "candidate_route_regime": lambda event: StrategyResearchService._replacement_context_value(
+                event,
+                "candidate",
+                "route_regime",
+            ),
+            "against_route_regime": lambda event: StrategyResearchService._replacement_context_value(
+                event,
+                "against",
+                "route_regime",
+            ),
+            "route_regime_pair": lambda event: StrategyResearchService._replacement_pair_value(
+                StrategyResearchService._replacement_context_value(event, "against", "route_regime"),
+                StrategyResearchService._replacement_context_value(event, "candidate", "route_regime"),
+            ),
+            "candidate_lowvol_bucket": lambda event: StrategyResearchService._replacement_lowvol_bucket(
+                StrategyResearchService._replacement_context_value(event, "candidate", "lowvol_rank"),
+            ),
+            "against_lowvol_bucket": lambda event: StrategyResearchService._replacement_lowvol_bucket(
+                StrategyResearchService._replacement_context_value(event, "against", "lowvol_rank"),
+            ),
+            "lowvol_delta_bucket": lambda event: StrategyResearchService._replacement_delta_bucket(
+                StrategyResearchService._replacement_numeric_delta(event, "lowvol_rank"),
+            ),
+            "candidate_rps_fast_bucket": lambda event: StrategyResearchService._replacement_rps_bucket(
+                StrategyResearchService._replacement_context_value(event, "candidate", "rps_fast"),
+            ),
+            "candidate_rps_slow_bucket": lambda event: StrategyResearchService._replacement_rps_bucket(
+                StrategyResearchService._replacement_context_value(event, "candidate", "rps_slow"),
+            ),
+            "rps_fast_delta_bucket": lambda event: StrategyResearchService._replacement_delta_bucket(
+                StrategyResearchService._replacement_numeric_delta(event, "rps_fast"),
+            ),
+            "rps_slow_delta_bucket": lambda event: StrategyResearchService._replacement_delta_bucket(
+                StrategyResearchService._replacement_numeric_delta(event, "rps_slow"),
+            ),
+            "candidate_sector_strength_bucket": lambda event: StrategyResearchService._replacement_rank_bucket(
+                StrategyResearchService._replacement_context_value(event, "candidate", "sector_strength"),
+            ),
+            "sector_strength_delta_bucket": lambda event: StrategyResearchService._replacement_delta_bucket(
+                StrategyResearchService._replacement_numeric_delta(event, "sector_strength"),
+            ),
+            "candidate_score_bucket": lambda event: StrategyResearchService._replacement_score_bucket(
+                event.get("candidate_score"),
+            ),
+            "score_delta_bucket": lambda event: StrategyResearchService._replacement_delta_bucket(
+                StrategyResearchService._replacement_score_delta(event),
+            ),
+            "signal_gap_bucket": lambda event: StrategyResearchService._replacement_day_gap_bucket(
+                event.get("against_signal_date"),
+                event.get("candidate_signal_date"),
+            ),
+            "against_holding_days_bucket": lambda event: StrategyResearchService._replacement_holding_days_bucket(
+                event.get("against_holding_days"),
+            ),
+        }
+        grouped: defaultdict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for event in events:
+            for dimension, key_fn in dimensions.items():
+                key = key_fn(event)
+                if key and key != "UNKNOWN":
+                    grouped[(dimension, key)].append(event)
+
+        summaries = []
+        dimension_counts: Counter[str] = Counter()
+        for (dimension, key), rows in grouped.items():
+            if len(rows) < minimum_events:
+                continue
+            dimension_counts[dimension] += 1
+            advantages = [float(row["replacement_advantage"]) for row in rows]
+            helpful_count = sum(value > 0 for value in advantages)
+            comparable_advantages = [
+                float(row["advantage"])
+                for row in rows
+                if row.get("advantage") is not None
+            ]
+            summaries.append(
+                {
+                    "dimension": dimension,
+                    "key": key,
+                    "event_count": len(rows),
+                    "replacement_helpful_count": helpful_count,
+                    "replacement_helpful_rate": helpful_count / len(rows) * 100,
+                    "average_replacement_advantage": sum(advantages) / len(advantages),
+                    "average_advantage": sum(comparable_advantages) / len(comparable_advantages)
+                    if comparable_advantages
+                    else None,
+                }
+            )
+
+        top_positive = sorted(
+            summaries,
+            key=lambda item: (
+                float(item["replacement_helpful_rate"]),
+                float(item["average_replacement_advantage"]),
+                int(item["event_count"]),
+            ),
+            reverse=True,
+        )[:8]
+        top_risk = sorted(
+            summaries,
+            key=lambda item: (
+                float(item["replacement_helpful_rate"]),
+                float(item["average_replacement_advantage"]),
+                -int(item["event_count"]),
+            ),
+        )[:8]
+        return {
+            "minimum_events": minimum_events,
+            "top_positive": top_positive,
+            "top_risk": top_risk,
+            "dimension_counts": dict(sorted(dimension_counts.items())),
+            "named_intersections": StrategyResearchService._replacement_named_intersections(events, minimum_events),
+        }
+
+    @staticmethod
+    def _replacement_named_intersections(events: list[dict[str, Any]], minimum_events: int) -> dict[str, Any]:
+        checks = {
+            "trend_mild_fast_delta": lambda event: StrategyResearchService._replacement_delta_in_range(
+                event,
+                "rps_fast",
+                3.0,
+                10.0,
+            ),
+            "trend_mid_lowvol": lambda event: StrategyResearchService._replacement_value_in_range(
+                event,
+                "candidate",
+                "lowvol_rank",
+                0.25,
+                0.35,
+            ),
+            "trend_high_sector_strength": lambda event: (
+                StrategyResearchService._as_float(
+                    StrategyResearchService._replacement_context_value(event, "candidate", "sector_strength")
+                )
+                or 0.0
+            )
+            >= 0.75,
+            "trend_mild_fast_and_mid_lowvol": lambda event: (
+                StrategyResearchService._replacement_delta_in_range(event, "rps_fast", 3.0, 10.0)
+                and StrategyResearchService._replacement_value_in_range(event, "candidate", "lowvol_rank", 0.25, 0.35)
+            ),
+            "trend_mild_fast_lowvol_strength": lambda event: (
+                StrategyResearchService._replacement_delta_in_range(event, "rps_fast", 3.0, 10.0)
+                and StrategyResearchService._replacement_value_in_range(event, "candidate", "lowvol_rank", 0.25, 0.35)
+                and (
+                    StrategyResearchService._as_float(
+                        StrategyResearchService._replacement_context_value(event, "candidate", "sector_strength")
+                    )
+                    or 0.0
+                )
+                >= 0.75
+            ),
+            "weak_cyclical_candidate": lambda event: StrategyResearchService._replacement_context_value(
+                event,
+                "candidate",
+                "sector_group",
+            )
+            == "周期资源",
+            "weak_cyclical_fast_delta_gt10": lambda event: (
+                StrategyResearchService._replacement_context_value(event, "candidate", "sector_group") == "周期资源"
+                and (
+                    StrategyResearchService._replacement_numeric_delta(event, "rps_fast") is not None
+                    and float(StrategyResearchService._replacement_numeric_delta(event, "rps_fast") or 0.0) > 10.0
+                )
+            ),
+            "risk_comprehensive_candidate": lambda event: StrategyResearchService._replacement_context_value(
+                event,
+                "candidate",
+                "sector_group",
+            )
+            == "综合行业",
+            "risk_early_signal_gap_5_9": lambda event: StrategyResearchService._replacement_day_gap_bucket(
+                event.get("against_signal_date"),
+                event.get("candidate_signal_date"),
+            )
+            == "5_9",
+        }
+        output = {}
+        for name, check in checks.items():
+            matched = [event for event in events if check(event)]
+            if len(matched) < minimum_events:
+                continue
+            output[name] = StrategyResearchService._replacement_event_group_summary(matched)
+        return output
+
+    @staticmethod
+    def _replacement_event_group_summary(events: list[dict[str, Any]]) -> dict[str, Any]:
+        advantages = [
+            float(event["replacement_advantage"])
+            for event in events
+            if event.get("replacement_advantage") is not None
+        ]
+        if not advantages:
+            return {
+                "event_count": len(events),
+                "replacement_helpful_count": 0,
+                "replacement_helpful_rate": None,
+                "average_replacement_advantage": None,
+            }
+        helpful_count = sum(value > 0 for value in advantages)
+        return {
+            "event_count": len(events),
+            "replacement_helpful_count": helpful_count,
+            "replacement_helpful_rate": helpful_count / len(advantages) * 100,
+            "average_replacement_advantage": sum(advantages) / len(advantages),
+        }
+
+    @staticmethod
+    def _replacement_value_in_range(
+        event: dict[str, Any],
+        side: str,
+        key: str,
+        minimum: float,
+        maximum: float,
+    ) -> bool:
+        value = StrategyResearchService._as_float(
+            StrategyResearchService._replacement_context_value(event, side, key),
+        )
+        return value is not None and minimum <= value < maximum
+
+    @staticmethod
+    def _replacement_delta_in_range(
+        event: dict[str, Any],
+        key: str,
+        minimum: float,
+        maximum: float,
+    ) -> bool:
+        value = StrategyResearchService._replacement_numeric_delta(event, key)
+        return value is not None and minimum <= value <= maximum
+
+    @staticmethod
+    def _replacement_context_value(event: dict[str, Any], side: str, key: str) -> Any:
+        context = event.get(f"{side}_strategy_context") or {}
+        return context.get(key)
+
+    @staticmethod
+    def _replacement_pair_value(left: Any, right: Any) -> str:
+        left_key = str(left) if left not in (None, "") else "UNKNOWN"
+        right_key = str(right) if right not in (None, "") else "UNKNOWN"
+        if left_key == "UNKNOWN" and right_key == "UNKNOWN":
+            return "UNKNOWN"
+        return f"{left_key}->{right_key}"
+
+    @staticmethod
+    def _replacement_numeric_delta(event: dict[str, Any], key: str) -> float | None:
+        candidate = StrategyResearchService._as_float(
+            StrategyResearchService._replacement_context_value(event, "candidate", key),
+        )
+        against = StrategyResearchService._as_float(
+            StrategyResearchService._replacement_context_value(event, "against", key),
+        )
+        if candidate is None or against is None:
+            return None
+        return candidate - against
+
+    @staticmethod
+    def _replacement_score_delta(event: dict[str, Any]) -> float | None:
+        candidate = StrategyResearchService._as_float(event.get("candidate_score"))
+        against = StrategyResearchService._as_float(event.get("against_score"))
+        if candidate is None or against is None:
+            return None
+        return candidate - against
+
+    @staticmethod
+    def _replacement_lowvol_bucket(value: Any) -> str:
+        rank = StrategyResearchService._as_float(value)
+        if rank is None:
+            return "UNKNOWN"
+        if rank < 0.25:
+            return "lt_0_25"
+        if rank < 0.35:
+            return "0_25_0_35"
+        if rank < 0.45:
+            return "0_35_0_45"
+        if rank < 0.60:
+            return "0_45_0_60"
+        return "gte_0_60"
+
+    @staticmethod
+    def _replacement_rank_bucket(value: Any) -> str:
+        rank = StrategyResearchService._as_float(value)
+        if rank is None:
+            return "UNKNOWN"
+        if rank < 0.25:
+            return "lt_0_25"
+        if rank < 0.50:
+            return "0_25_0_50"
+        if rank < 0.75:
+            return "0_50_0_75"
+        return "gte_0_75"
+
+    @staticmethod
+    def _replacement_rps_bucket(value: Any) -> str:
+        rank = StrategyResearchService._as_float(value)
+        if rank is None:
+            return "UNKNOWN"
+        if rank < 60:
+            return "lt_60"
+        if rank < 70:
+            return "60_70"
+        if rank < 80:
+            return "70_80"
+        if rank < 90:
+            return "80_90"
+        return "gte_90"
+
+    @staticmethod
+    def _replacement_score_bucket(value: Any) -> str:
+        score = StrategyResearchService._as_float(value)
+        if score is None:
+            return "UNKNOWN"
+        if score < 70:
+            return "lt_70"
+        if score < 80:
+            return "70_80"
+        if score < 90:
+            return "80_90"
+        return "gte_90"
+
+    @staticmethod
+    def _replacement_delta_bucket(value: Any) -> str:
+        delta = StrategyResearchService._as_float(value)
+        if delta is None:
+            return "UNKNOWN"
+        if delta <= -10:
+            return "lte_-10"
+        if delta < -3:
+            return "-10_-3"
+        if delta <= 3:
+            return "-3_3"
+        if delta <= 10:
+            return "3_10"
+        return "gt_10"
+
+    @staticmethod
+    def _replacement_day_gap_bucket(left: Any, right: Any) -> str:
+        left_date = StrategyResearchService._parse_iso_date(left)
+        right_date = StrategyResearchService._parse_iso_date(right)
+        if left_date is None or right_date is None:
+            return "UNKNOWN"
+        days = (right_date - left_date).days
+        if days < 5:
+            return "lt_5"
+        if days < 10:
+            return "5_9"
+        if days < 15:
+            return "10_14"
+        if days <= 20:
+            return "15_20"
+        return "gt_20"
+
+    @staticmethod
+    def _replacement_holding_days_bucket(value: Any) -> str:
+        days = StrategyResearchService._as_float(value)
+        if days is None:
+            return "UNKNOWN"
+        if days < 5:
+            return "lt_5"
+        if days < 10:
+            return "5_9"
+        if days < 15:
+            return "10_14"
+        if days <= 20:
+            return "15_20"
+        return "gt_20"
+
+    @staticmethod
+    def _parse_iso_date(value: Any) -> date | None:
+        if isinstance(value, date):
+            return value
+        if not value:
+            return None
+        try:
+            return date.fromisoformat(str(value)[:10])
+        except ValueError:
+            return None
 
     def _weak_exit_filter_rank_key(
         self,

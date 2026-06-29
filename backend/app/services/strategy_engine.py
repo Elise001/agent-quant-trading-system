@@ -386,6 +386,7 @@ class StrategyEngine:
             self._trend_evaluation(features, context),
             self._weak_support_reclaim_evaluation(features, context),
             self._repair_strong_lowvol_reclaim_evaluation(features, context),
+            self._defensive_replacement_evaluation(features, context),
         ]
 
     def _trend_evaluation(self, f: dict[str, Any], context: StrategyContext) -> StrategyEvaluation:
@@ -522,6 +523,53 @@ class StrategyEngine:
             ),
         )
         return StrategyEvaluation("REPAIR_STRONG_LOWVOL_RECLAIM", rule, (path,))
+
+    def _defensive_replacement_evaluation(self, f: dict[str, Any], context: StrategyContext) -> StrategyEvaluation:
+        rule = self.profile.strategies["DEFENSIVE_REPLACEMENT"]
+        breadth = context.market_breadth_60 if context.market_breadth_60 is not None else 0.0
+        path = ConditionPath(
+            key="DEFENSIVE_REPLACEMENT",
+            label="弱市低波防守替代路径",
+            mode="ALL",
+            conditions=(
+                ConditionResult("WEAK_ROUTE", "当前路由处于弱市防守区", context.route_regime in rule.allowed_route_regimes),
+                ConditionResult("WEAK_NOT_EXTREME", "弱市广度未进入极端冰点", breadth >= rule.minimum_market_breadth_60),
+                ConditionResult("ABOVE_MA20", "最新价站上二十日均线", f["close"] > f["ma20"]),
+                ConditionResult("RPS_FAST", "短周期相对强度达到防守替代门槛", context.rps_fast >= rule.minimum_rps_fast),
+                ConditionResult("RPS_SLOW", "中周期相对强度达到防守替代门槛", context.rps_slow >= rule.minimum_rps_slow),
+                ConditionResult(
+                    "LOW_VOL_RANK",
+                    "低波动横截面分位达到防守门槛",
+                    self._lowvol_rank(context) >= rule.minimum_lowvol_rank,
+                ),
+                ConditionResult(
+                    "LOW_VOL_RANK_CEILING",
+                    "低波动横截面分位不过钝化",
+                    self._lowvol_rank(context) <= rule.maximum_lowvol_rank,
+                ),
+                ConditionResult(
+                    "DRAWDOWN_60",
+                    "六十日回撤受控",
+                    f["drawdown_60"] >= rule.minimum_drawdown_60,
+                ),
+                ConditionResult(
+                    "PRICE_POSITION_60",
+                    "六十日区间位置不过热",
+                    f["price_position_60"] <= rule.maximum_price_position_60,
+                ),
+                ConditionResult(
+                    "VOLUME_NOT_OVERHEATED",
+                    "短期量能不过热",
+                    not rule.maximum_volume_ratio or f["dry_volume_ratio"] <= rule.maximum_volume_ratio,
+                ),
+                ConditionResult(
+                    "DEFENSIVE_SECTOR_GROUP",
+                    "行业组属于弱市防守替代方向",
+                    not rule.allowed_sector_groups or context.sector_group in set(rule.allowed_sector_groups),
+                ),
+            ),
+        )
+        return StrategyEvaluation("DEFENSIVE_REPLACEMENT", rule, (path,))
 
     def _build_signal(
         self,

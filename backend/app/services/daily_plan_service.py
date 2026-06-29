@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import time
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from statistics import mean
 from types import SimpleNamespace
 from typing import Any
@@ -65,6 +67,24 @@ class DailyPlanService:
         "sector_first_loss_reclaim_3d_wait"
     )
     RESEARCH_SELECTION_STABILITY_PREVIEW_SECTOR_RULE = "sector_first_loss_reclaim_3d_wait"
+    REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATH = (
+        Path(__file__).resolve().parents[3]
+        / "logs/trend_capped_slot_left_tail_recent_review_20260629.json"
+    )
+    SIMULATED_COMBO_SLOT_VALIDATION_PATH = (
+        Path(__file__).resolve().parents[3]
+        / "logs/simulated_combo_slot_impact_validation_20260629.json"
+    )
+    REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS = (
+        REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATH,
+        Path(__file__).resolve().parents[3]
+        / "logs/repair_split_capped_2slot_research_review_package_20260629.json",
+        Path(__file__).resolve().parents[3]
+        / "logs/daily_plan_research_surface_guarded_candidate_comparison_20260629.json",
+        Path(__file__).resolve().parents[3]
+        / "logs/replacement_event_strict_quality_guard_coverage_left_tail_audit_20260629.json",
+        SIMULATED_COMBO_SLOT_VALIDATION_PATH,
+    )
     PRODUCTION_WALK_FORWARD_STATUSES = {"MANUAL_REVIEW_REQUIRED", "PASSED"}
 
     def __init__(self, db: Session):
@@ -318,6 +338,13 @@ class DailyPlanService:
                 "note": "研究选择预览不生成 thesis，不计入正式前向门禁。",
             }
         )
+        strategy_gates = self._strategy_quality_gates()
+        replacement_research_trial_candidates = self._replacement_research_trial_candidate_summaries(
+            strategy_gates,
+            signal_date=signal_date,
+            trade_date=trade_date,
+            horizon_days=int(self.engine.profile.research.horizon_days or 20),
+        )
         return {
             "status": "COMPLETED",
             "signal_date": signal_date.isoformat(),
@@ -340,6 +367,19 @@ class DailyPlanService:
             "selected_sleeve_counts": self._count_fallback_row_sleeves(selected),
             "research_maturity_gate": research_maturity_gate,
             "allocation_stability_preview": stability_preview,
+            "research_launch_candidate": self._research_launch_candidate_summary(
+                stability_preview,
+                signal_date=signal_date,
+                trade_date=trade_date,
+                horizon_days=int(self.engine.profile.research.horizon_days or 20),
+            ),
+            "replacement_research_trial_candidate": self._replacement_research_trial_candidate_summary(
+                strategy_gates,
+                signal_date=signal_date,
+                trade_date=trade_date,
+                horizon_days=int(self.engine.profile.research.horizon_days or 20),
+            ),
+            "replacement_research_trial_candidates": replacement_research_trial_candidates,
             "execution_actionability": execution_actionability,
             "forward_validation": forward_validation,
             "downshifted_symbols": [
@@ -351,6 +391,604 @@ class DailyPlanService:
                 for row in selected[:12]
             ],
             "note": "Daily Plan research selection preview only; no trade thesis, position, or broker action is created.",
+        }
+
+    @staticmethod
+    def _research_launch_candidate_summary(
+        stability_preview: dict[str, Any],
+        *,
+        signal_date: date,
+        trade_date: date | None,
+        horizon_days: int,
+    ) -> dict[str, Any]:
+        selected_symbols = list(stability_preview.get("selected_symbols") or [])
+        selected_stock_slots = int(stability_preview.get("selected_stock_slots") or 0)
+        cash_reserve_slots = int(stability_preview.get("cash_reserve_slots") or 0)
+        target_slots = int(stability_preview.get("target_slots") or 0)
+        status = "PAPER_LAUNCH_CANDIDATE" if selected_stock_slots > 0 else "NO_PAPER_LAUNCH_CANDIDATE"
+        expected_review_date = signal_date + timedelta(days=max(1, horizon_days))
+        return {
+            "status": status,
+            "launch_scope": "RESEARCH_PAPER_ONLY",
+            "source": "ALLOCATION_STABILITY_PREVIEW",
+            "preview_only": True,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "requires_manual_execution": True,
+            "selected_stock_slots": selected_stock_slots,
+            "cash_reserve_slots": cash_reserve_slots,
+            "target_slots": target_slots,
+            "selected_sleeve_counts": stability_preview.get("selected_sleeve_counts") or {},
+            "selected_symbols": selected_symbols[:12],
+            "blockers": stability_preview.get("blockers") or [],
+            "production_gate_overridden": False,
+            "paper_review_plan": {
+                "status": "SCHEDULED" if selected_stock_slots > 0 else "NOT_SCHEDULED",
+                "source": "RESEARCH_PAPER_ONLY",
+                "signal_date": signal_date.isoformat(),
+                "trade_date": trade_date.isoformat() if trade_date else None,
+                "horizon_days": horizon_days,
+                "expected_review_date": expected_review_date.isoformat(),
+                "review_metrics": [
+                    "paper_trigger_status",
+                    "managed_return",
+                    "win_rate",
+                    "worst_return",
+                    "mae",
+                    "exit_reason",
+                    "cash_reserve_effect",
+                ],
+                "failure_actions": [
+                    "downgrade_candidate_if_not_triggerable",
+                    "replace_blocked_sleeve_if_managed_return_or_win_rate_fails",
+                    "keep_cash_reserve_for_unfilled_or_left_tail_slots",
+                ],
+                "creates_outcome": False,
+                "counts_as_formal_forward": False,
+            },
+            "note": "研究纸面上线候选仅用于观察与手工复盘，不写入正式前向样本，也不触发实盘交易。",
+        }
+
+    @staticmethod
+    def _replacement_research_trial_candidate_summary(
+        strategy_gates: dict[str, dict],
+        *,
+        signal_date: date,
+        trade_date: date | None,
+        horizon_days: int,
+    ) -> dict[str, Any]:
+        candidates = DailyPlanService._replacement_research_trial_candidate_summaries(
+            strategy_gates,
+            signal_date=signal_date,
+            trade_date=trade_date,
+            horizon_days=horizon_days,
+        )
+        if candidates:
+            return candidates[0]
+        return DailyPlanService._empty_replacement_research_trial_candidate_summary(
+            signal_date=signal_date,
+            trade_date=trade_date,
+            horizon_days=horizon_days,
+        )
+
+    @staticmethod
+    def _empty_replacement_research_trial_candidate_summary(
+        *,
+        signal_date: date,
+        trade_date: date | None,
+        horizon_days: int,
+    ) -> dict[str, Any]:
+        expected_review_date = signal_date + timedelta(days=max(1, horizon_days))
+        return {
+            "status": "NO_REPLACEMENT_RESEARCH_TRIAL_CANDIDATE",
+            "launch_scope": "RESEARCH_PAPER_ONLY",
+            "source": "STRATEGY_TRIAL_CANDIDATE_GATE",
+            "preview_only": True,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "production_gate_overridden": False,
+            "recommended_research_slots": 0,
+            "max_research_slots": 0,
+            "full_slot_restore_supported": False,
+            "blockers": ["NO_TRIAL_CANDIDATE_EXPOSED_BY_STRATEGY_GATES"],
+            "paper_review_plan": {
+                "status": "NOT_SCHEDULED",
+                "source": "RESEARCH_PAPER_ONLY",
+                "signal_date": signal_date.isoformat(),
+                "trade_date": trade_date.isoformat() if trade_date else None,
+                "horizon_days": horizon_days,
+                "expected_review_date": expected_review_date.isoformat(),
+                "creates_outcome": False,
+                "counts_as_formal_forward": False,
+            },
+            "note": "当前策略门禁未暴露可替代 blocked sleeve 的研究候选。",
+        }
+
+    @staticmethod
+    def _replacement_research_trial_candidate_summaries(
+        strategy_gates: dict[str, dict],
+        *,
+        signal_date: date,
+        trade_date: date | None,
+        horizon_days: int,
+    ) -> list[dict[str, Any]]:
+        ranked: list[dict[str, Any]] = []
+        for strategy_key, gate in strategy_gates.items():
+            for candidate in gate.get("trial_candidates") or []:
+                if candidate.get("evidence_role") not in {"FORWARD_TRIAL", "EXPAND_SAMPLE"}:
+                    continue
+                ranked.append(
+                    {
+                        "strategy_key": strategy_key,
+                        "candidate": candidate,
+                        "score": (
+                            0,
+                            float(candidate.get("managed_average_return") or -999.0),
+                            float(candidate.get("managed_win_rate") or -999.0),
+                            int(candidate.get("selected_sample_count") or 0),
+                        ),
+                    }
+                )
+        combo_candidate = DailyPlanService._simulated_combo_trial_candidate_from_artifact()
+        if combo_candidate is not None and not any(
+            str(item["candidate"].get("candidate_key") or "") == str(combo_candidate.get("candidate_key") or "")
+            for item in ranked
+        ):
+            ranked.append(
+                {
+                    "strategy_key": "COMBO_WEAK_REPAIR_FILTERED",
+                    "candidate": combo_candidate,
+                    "score": (
+                        1,
+                        float(combo_candidate.get("managed_average_return") or -999.0),
+                        float(combo_candidate.get("managed_win_rate") or -999.0),
+                        int(combo_candidate.get("selected_sample_count") or 0),
+                    ),
+                }
+            )
+        ranked.sort(key=lambda item: item["score"], reverse=True)
+        expected_review_date = signal_date + timedelta(days=max(1, horizon_days))
+        summaries: list[dict[str, Any]] = []
+        for item in ranked:
+            candidate = item["candidate"]
+            slot_review = DailyPlanService._replacement_research_slot_review(candidate.get("candidate_key"))
+            slot_policy = (slot_review or {}).get("slot_policy") or {}
+            recommended_slots = int(slot_policy.get("recommended_research_slots") or 2)
+            max_slots = int(slot_policy.get("max_research_slots") or recommended_slots)
+            slot_review_metrics = (slot_review or {}).get("selected_slot_review") or {}
+            review_flags = list(slot_policy.get("review_flags") or ["LEFT_TAIL_REVIEW_REQUIRED"])
+            blockers = list(slot_policy.get("blockers") or [])
+            if not blockers:
+                blockers = ["FULL_4_SLOT_RESTORE_NOT_SUPPORTED_WITHOUT_LIVE_OR_WIDER_COMBO_EVIDENCE"]
+            requires_left_tail_review = bool(slot_policy.get("requires_left_tail_review", True))
+            metrics = {
+                "sample_count": candidate.get("sample_count"),
+                "selected_sample_count": candidate.get("selected_sample_count"),
+                "managed_win_rate": candidate.get("managed_win_rate"),
+                "managed_average_return": candidate.get("managed_average_return"),
+                "win_rate_20d": candidate.get("win_rate_20d"),
+                "average_return_20d": candidate.get("average_return_20d"),
+            }
+            summaries.append(
+                {
+                    "status": "RESEARCH_TRIAL_SLOT_CANDIDATE",
+                    "launch_scope": "RESEARCH_PAPER_ONLY",
+                    "source": "STRATEGY_TRIAL_CANDIDATE_GATE",
+                    "preview_only": True,
+                    "safe_to_trade": False,
+                    "forward_validation_eligible": False,
+                    "creates_trade_thesis": False,
+                    "creates_position": False,
+                    "places_order": False,
+                    "production_gate_overridden": False,
+                    "strategy_key": item["strategy_key"],
+                    "candidate_key": candidate.get("candidate_key"),
+                    "candidate_type": candidate.get("candidate_type"),
+                    "label": candidate.get("label"),
+                    "evidence_role": candidate.get("evidence_role"),
+                    "gate_tier": candidate.get("gate_tier"),
+                    "next_action": candidate.get("next_action"),
+                    "base_rank_mode": candidate.get("base_rank_mode"),
+                    "metrics": metrics,
+                    "slot_review": slot_review,
+                    "recommended_research_slots": recommended_slots,
+                    "max_research_slots": max_slots,
+                    "full_slot_restore_supported": False,
+                    "requires_left_tail_review": requires_left_tail_review,
+                    "blockers": blockers,
+                    "review_flags": review_flags,
+                    "paper_review_plan": {
+                        "status": "SCHEDULED",
+                        "source": "RESEARCH_PAPER_ONLY",
+                        "signal_date": signal_date.isoformat(),
+                        "trade_date": trade_date.isoformat() if trade_date else None,
+                        "horizon_days": horizon_days,
+                        "expected_review_date": expected_review_date.isoformat(),
+                        "review_metrics": [
+                            "paper_trigger_status",
+                            "managed_return",
+                            "win_rate",
+                            "worst_return",
+                            "mae",
+                            "slot_fill",
+                            "candidate_vs_cash",
+                            "left_tail_monitor",
+                        ],
+                        "slot_policy": {
+                            "recommended_research_slots": recommended_slots,
+                            "max_research_slots": max_slots,
+                            "selected_slot_gate": slot_review_metrics.get("gate"),
+                            "requires_left_tail_review": requires_left_tail_review,
+                            "full_slot_restore_supported": False,
+                        },
+                        "failure_actions": [
+                            "downgrade_to_one_research_slot_if_left_tail_fails",
+                            "keep_cash_reserve_for_unfilled_or_left_tail_slots",
+                            "replace_candidate_if_offline_selected_edge_decays",
+                        ],
+                        "creates_outcome": False,
+                        "counts_as_formal_forward": False,
+                    },
+                    "note": "替代研究候选只用于 capped research trial 预览；不得视为生产恢复、正式前向或真实持仓。",
+                }
+            )
+        return summaries
+
+    @staticmethod
+    def _simulated_combo_trial_candidate_from_artifact() -> dict[str, Any] | None:
+        path = DailyPlanService.SIMULATED_COMBO_SLOT_VALIDATION_PATH
+        if path not in DailyPlanService.REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS:
+            return None
+        if not path.exists():
+            return None
+        try:
+            artifact = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if artifact.get("artifact") != "SIMULATED_COMBO_SLOT_IMPACT_VALIDATION_20260629":
+            return None
+        variants = list(artifact.get("combo_variants_ranked") or [])
+        selected = next(
+            (
+                row
+                for row in variants
+                if row.get("name") == "weak_repair_filtered_score_max3"
+                and row.get("decision") == "SIM_TEST_CANDIDATE"
+            ),
+            None,
+        )
+        if selected is None:
+            selected = next((row for row in variants if row.get("decision") == "SIM_TEST_CANDIDATE"), None)
+        if selected is None:
+            return None
+        trade_metrics = selected.get("trade_metrics") or {}
+        slot_summary = selected.get("slot_summary") or {}
+        return {
+            "candidate_key": "weak_repair_filtered_combo_v1",
+            "candidate_type": "SIMULATED_WEAK_REPAIR_FILTERED_COMBO",
+            "label": "WEAK+REPAIR 过滤组合研究候选",
+            "evidence_role": "EXPAND_SAMPLE",
+            "gate_tier": "SIM_TEST_CANDIDATE",
+            "next_action": "SHOW_IN_DAILY_PLAN_RESEARCH_PREVIEW_AND_RUN_PAPER_REVIEW",
+            "base_rank_mode": selected.get("name"),
+            "sample_count": trade_metrics.get("samples"),
+            "selected_sample_count": trade_metrics.get("samples"),
+            "signal_date_count": slot_summary.get("signal_dates"),
+            "managed_win_rate": trade_metrics.get("win_rate_20d"),
+            "managed_average_return": trade_metrics.get("avg_return_20d"),
+            "win_rate_20d": trade_metrics.get("win_rate_20d"),
+            "average_return_20d": trade_metrics.get("avg_return_20d"),
+        }
+
+    @staticmethod
+    def _replacement_research_slot_review(candidate_key: Any) -> dict[str, Any] | None:
+        if not candidate_key:
+            return None
+        paths = list(DailyPlanService.REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS)
+        if DailyPlanService.REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATH not in paths:
+            paths.insert(0, DailyPlanService.REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATH)
+        for path in paths:
+            review = DailyPlanService._replacement_research_slot_review_from_path(candidate_key, path)
+            if review is not None:
+                return review
+        return None
+
+    @staticmethod
+    def _replacement_research_slot_review_from_path(candidate_key: Any, path: Path) -> dict[str, Any] | None:
+        if not path.exists():
+            return None
+        try:
+            artifact = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if str(artifact.get("candidate_key") or "") != str(candidate_key):
+            simulated_combo_review = DailyPlanService._simulated_combo_slot_review(candidate_key, artifact, path)
+            if simulated_combo_review is not None:
+                return simulated_combo_review
+            comparison_review = DailyPlanService._replacement_research_comparison_slot_review(
+                candidate_key,
+                artifact,
+                path,
+            )
+            if comparison_review is not None:
+                return comparison_review
+            return None
+        raw_slot_reviews = artifact.get("slot_reviews") or []
+        if isinstance(raw_slot_reviews, dict):
+            slot_reviews = list(raw_slot_reviews.values())
+        else:
+            slot_reviews = list(raw_slot_reviews)
+        if not slot_reviews and artifact.get("selected_slot_review"):
+            slot_reviews = [artifact.get("selected_slot_review") or {}]
+        if not slot_reviews and artifact.get("artifact") == "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_COVERAGE_LEFT_TAIL_AUDIT":
+            return DailyPlanService._replacement_event_strict_quality_slot_review(artifact, path)
+        selected = next((row for row in slot_reviews if int(row.get("slots") or 0) == 2), None)
+        if selected is None:
+            selected = next((row for row in slot_reviews if int(row.get("slots") or 0) == 1), None)
+        if selected is None:
+            return None
+        selected_slots = int(selected.get("slots") or 0)
+        full_slot = next((row for row in slot_reviews if int(row.get("slots") or 0) == 4), None)
+        active = selected.get("active_metrics") or {}
+        review_flags = list(selected.get("review_flags") or [])
+        blockers = ["FULL_4_SLOT_RESTORE_NOT_SUPPORTED_WITHOUT_LIVE_OR_WIDER_COMBO_EVIDENCE"]
+        if (full_slot or {}).get("blockers"):
+            blockers = sorted(set(blockers + list((full_slot or {}).get("blockers") or [])))
+        if selected.get("blockers"):
+            blockers = sorted(set(blockers + list(selected.get("blockers") or [])))
+        slot_policy = artifact.get("slot_policy") or {}
+        if slot_policy.get("blockers"):
+            blockers = sorted(set(blockers + list(slot_policy.get("blockers") or [])))
+        source = artifact.get("artifact") or (
+            "TREND_CAPPED_SLOT_LEFT_TAIL_RECENT_REVIEW"
+            if "trend" in path.name
+            else "REPLACEMENT_RESEARCH_SLOT_REVIEW"
+        )
+        fill_ratio = (
+            selected.get("trend_slot_fill_ratio")
+            if selected.get("trend_slot_fill_ratio") is not None
+            else selected.get("repair_slot_fill_ratio")
+        )
+        return {
+            "source": source,
+            "artifact": str(path),
+            "decision": artifact.get("decision"),
+            "sample_count": (
+                artifact.get("sample_count")
+                or artifact.get("candidate_sample_count")
+                or ((artifact.get("coverage_replay") or {}).get("sample_count"))
+            ),
+            "signal_date_count": artifact.get("signal_date_count")
+            or ((artifact.get("coverage_replay") or {}).get("signal_date_count")),
+            "selected_slot_review": {
+                "slots": selected_slots,
+                "gate": selected.get("gate") or selected.get("restore_gate"),
+                "selected_sample_count": selected.get("selected_sample_count"),
+                "trend_slot_fill_ratio": selected.get("trend_slot_fill_ratio"),
+                "repair_slot_fill_ratio": selected.get("repair_slot_fill_ratio"),
+                "slot_fill_ratio": fill_ratio,
+                "managed_win_rate": active.get("managed_win_rate"),
+                "managed_average_return": active.get("managed_average_return"),
+                "managed_worst_return": active.get("managed_worst_return"),
+                "worst_mae": active.get("worst_mae"),
+                "review_flags": review_flags,
+                "blockers": selected.get("blockers") or [],
+            },
+            "slot_policy": {
+                "recommended_research_slots": int(slot_policy.get("recommended_research_slots") or selected_slots),
+                "max_research_slots": int(slot_policy.get("max_research_slots") or selected_slots),
+                "requires_left_tail_review": bool(
+                    slot_policy.get("requires_left_tail_review", bool(review_flags or "LEFT_TAIL" in str(selected.get("gate") or "")))
+                ),
+                "review_flags": list(slot_policy.get("review_flags") or review_flags or ["LEFT_TAIL_REVIEW_REQUIRED"]),
+                "blockers": blockers,
+            },
+        }
+
+    @staticmethod
+    def _simulated_combo_slot_review(
+        candidate_key: Any,
+        artifact: dict[str, Any],
+        path: Path,
+    ) -> dict[str, Any] | None:
+        if artifact.get("artifact") != "SIMULATED_COMBO_SLOT_IMPACT_VALIDATION_20260629":
+            return None
+        if str(candidate_key) != "weak_repair_filtered_combo_v1":
+            return None
+        variants = list(artifact.get("combo_variants_ranked") or [])
+        selected = next(
+            (
+                row
+                for row in variants
+                if row.get("name") == "weak_repair_filtered_score_max3"
+                and row.get("decision") == "SIM_TEST_CANDIDATE"
+            ),
+            None,
+        )
+        if selected is None:
+            selected = next((row for row in variants if row.get("decision") == "SIM_TEST_CANDIDATE"), None)
+        if selected is None:
+            return None
+        unlimited = next(
+            (row for row in variants if row.get("name") == "weak_repair_filtered_unlimited_all_signals"),
+            None,
+        )
+        trade_metrics = selected.get("trade_metrics") or {}
+        slot_summary = selected.get("slot_summary") or {}
+        unlimited_summary = (unlimited or {}).get("slot_summary") or {}
+        unlimited_metrics = (unlimited or {}).get("trade_metrics") or {}
+        blockers = ["PAPER_COMBO_REVIEW_REQUIRED"]
+        blockers = sorted(set(blockers + list(selected.get("blockers") or [])))
+        slots = int(selected.get("slots") or 0)
+        return {
+            "source": artifact.get("artifact"),
+            "artifact": str(path),
+            "decision": selected.get("decision"),
+            "sample_count": trade_metrics.get("samples"),
+            "signal_date_count": slot_summary.get("signal_dates"),
+            "selected_slot_review": {
+                "slots": slots,
+                "gate": selected.get("decision"),
+                "selected_sample_count": trade_metrics.get("samples"),
+                "signal_date_count": slot_summary.get("signal_dates"),
+                "years": slot_summary.get("years"),
+                "slot_fill_ratio": (
+                    (float(slot_summary.get("avg_slot_fill_rate_pct")) / 100.0)
+                    if slot_summary.get("avg_slot_fill_rate_pct") is not None
+                    else None
+                ),
+                "managed_win_rate": trade_metrics.get("win_rate_20d"),
+                "managed_average_return": trade_metrics.get("avg_return_20d"),
+                "managed_worst_return": trade_metrics.get("worst_return_20d"),
+                "worst_mae": trade_metrics.get("worst_mae_pct"),
+                "date_win_rate": slot_summary.get("cash_adjusted_date_win_rate"),
+                "date_average_return": slot_summary.get("cash_adjusted_avg_date_return"),
+                "worst_date_return": slot_summary.get("cash_adjusted_worst_date_return"),
+                "unlimited_all_signals_trade_count": unlimited_metrics.get("samples"),
+                "unlimited_all_signals_signal_dates": unlimited_summary.get("signal_dates"),
+                "unlimited_all_signals_worst_date_return": unlimited_summary.get("cash_adjusted_worst_date_return"),
+                "review_flags": [
+                    "SIMULATED_COMBO_COVERAGE_PASSED",
+                    "PAPER_COMBO_REVIEW_REQUIRED",
+                    "UNLIMITED_ALL_SIGNALS_LEFT_TAIL_MONITOR",
+                ],
+                "blockers": selected.get("blockers") or [],
+            },
+            "slot_policy": {
+                "recommended_research_slots": slots,
+                "max_research_slots": 10,
+                "requires_left_tail_review": True,
+                "review_flags": [
+                    "SIMULATED_COMBO_COVERAGE_PASSED",
+                    "PAPER_COMBO_REVIEW_REQUIRED",
+                    "UNLIMITED_ALL_SIGNALS_LEFT_TAIL_MONITOR",
+                ],
+                "blockers": blockers,
+            },
+        }
+
+    @staticmethod
+    def _replacement_event_strict_quality_slot_review(artifact: dict[str, Any], path: Path) -> dict[str, Any] | None:
+        if artifact.get("decision") != "STRICT_QUALITY_GUARD_COVERAGE_LEFT_TAIL_AUDIT_PASSED":
+            return None
+        boundaries = artifact.get("boundaries") or {}
+        if any(
+            boundaries.get(key) is not False
+            for key in (
+                "safe_to_trade",
+                "forward_validation_eligible",
+                "creates_trade_thesis",
+                "creates_position",
+                "places_order",
+                "production_gate_overridden",
+                "full_slot_restore_supported",
+            )
+        ):
+            return None
+        coverage = artifact.get("coverage") or {}
+        metrics = artifact.get("selected_metrics") or {}
+        quality = artifact.get("replacement_quality") or {}
+        blockers = ["FULL_4_SLOT_RESTORE_NOT_SUPPORTED_WITHOUT_LIVE_OR_WIDER_COMBO_EVIDENCE"]
+        blockers = sorted(set(blockers + list(artifact.get("blockers") or [])))
+        return {
+            "source": artifact.get("artifact") or "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_COVERAGE_LEFT_TAIL_AUDIT",
+            "artifact": str(path),
+            "decision": artifact.get("decision"),
+            "sample_count": coverage.get("selected_sample_count"),
+            "signal_date_count": coverage.get("signal_date_count"),
+            "selected_slot_review": {
+                "slots": 2,
+                "gate": "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_PASSED",
+                "selected_sample_count": coverage.get("selected_sample_count"),
+                "trend_slot_fill_ratio": None,
+                "repair_slot_fill_ratio": None,
+                "slot_fill_ratio": None,
+                "managed_win_rate": metrics.get("managed_win_rate"),
+                "managed_average_return": metrics.get("managed_average_return"),
+                "managed_worst_return": metrics.get("managed_worst_return"),
+                "worst_mae": metrics.get("worst_mae"),
+                "replacement_comparable_events": quality.get("comparable_event_count"),
+                "replacement_helpful_rate": quality.get("replace_helpful_rate"),
+                "average_replacement_advantage": quality.get("average_advantage"),
+                "review_flags": [
+                    "REPLACEMENT_EVENT_AUDIT_PASSED",
+                    "PAPER_REPLACEMENT_EVENT_REVIEW_REQUIRED",
+                ],
+                "blockers": artifact.get("blockers") or [],
+            },
+            "slot_policy": {
+                "recommended_research_slots": 2,
+                "max_research_slots": 2,
+                "requires_left_tail_review": False,
+                "review_flags": [
+                    "REPLACEMENT_EVENT_AUDIT_PASSED",
+                    "PAPER_REPLACEMENT_EVENT_REVIEW_REQUIRED",
+                ],
+                "blockers": blockers,
+            },
+        }
+
+    @staticmethod
+    def _replacement_research_comparison_slot_review(
+        candidate_key: Any,
+        artifact: dict[str, Any],
+        path: Path,
+    ) -> dict[str, Any] | None:
+        comparison = artifact.get("comparison") or {}
+        repair = comparison.get("repair_guarded_complement") or {}
+        if str(repair.get("candidate_key") or "") != str(candidate_key):
+            return None
+        boundaries = artifact.get("boundaries") or {}
+        if any(
+            boundaries.get(key) is not False
+            for key in (
+                "safe_to_trade",
+                "forward_validation_eligible",
+                "creates_trade_thesis",
+                "creates_position",
+                "places_order",
+                "production_gate_overridden",
+                "full_slot_restore_supported",
+            )
+        ):
+            return None
+        active = repair.get("active_metrics") or {}
+        gate = repair.get("gate") or {}
+        blockers = ["FULL_4_SLOT_RESTORE_NOT_SUPPORTED_WITHOUT_LIVE_OR_WIDER_COMBO_EVIDENCE"]
+        blockers = sorted(set(blockers + list(gate.get("blockers") or [])))
+        selected_slots = int(repair.get("recommended_research_slots") or repair.get("max_research_slots") or 2)
+        return {
+            "source": artifact.get("artifact") or "DAILY_PLAN_RESEARCH_SURFACE_GUARDED_CANDIDATE_COMPARISON",
+            "artifact": str(path),
+            "decision": artifact.get("decision"),
+            "sample_count": active.get("sample_count"),
+            "signal_date_count": active.get("signal_date_count"),
+            "selected_slot_review": {
+                "slots": selected_slots,
+                "gate": gate.get("status"),
+                "selected_sample_count": active.get("sample_count"),
+                "repair_slot_fill_ratio": None,
+                "slot_fill_ratio": None,
+                "managed_win_rate": active.get("win_rate"),
+                "managed_average_return": active.get("average_return"),
+                "managed_worst_return": active.get("worst_return"),
+                "worst_mae": active.get("worst_mae"),
+                "review_flags": ["LEFT_TAIL_GUARD_PASSED", "PAPER_COMBO_REVIEW_REQUIRED"],
+                "blockers": gate.get("blockers") or [],
+            },
+            "slot_policy": {
+                "recommended_research_slots": selected_slots,
+                "max_research_slots": int(repair.get("max_research_slots") or selected_slots),
+                "requires_left_tail_review": False,
+                "review_flags": ["LEFT_TAIL_GUARD_PASSED", "PAPER_COMBO_REVIEW_REQUIRED"],
+                "blockers": blockers,
+            },
         }
 
     def _research_selection_maturity_gate(self, *, signal_date: date) -> dict[str, Any]:
@@ -11308,6 +11946,7 @@ class DailyPlanService:
             "shadow_matched": shadow_matched,
             "created": created,
             "trial_candidate_selection_counts": self._paper_trial_candidate_counts(selected),
+            "trial_candidate_filter_keys": sorted(self._paper_trial_candidate_counts(selected)),
             "production_strategy_keys": sorted(production_strategy_keys),
             "research_observation_keys": sorted(research_observation_keys),
             "trial_candidate_keys": sorted(trial_candidate_keys),
@@ -11401,6 +12040,7 @@ class DailyPlanService:
                     "raw_created": result.get("created") or 0,
                     "strategy_keys": sorted({row.strategy_key for row in retained}),
                     "trial_candidate_keys": result.get("trial_candidate_keys") or [],
+                    "trial_candidate_filter_keys": result.get("trial_candidate_filter_keys") or [],
                     "trial_candidate_selection_counts": result.get("trial_candidate_selection_counts") or {},
                     "eligible": result.get("eligible") or 0,
                     "source_eligible": result.get("source_eligible") or 0,
@@ -12141,6 +12781,11 @@ class DailyPlanService:
             "price_position_60",
             "smooth_momentum_25d_score",
             "smooth_momentum_25d_r2",
+            "lowvol_rank",
+            "rps_fast",
+            "rps_slow",
+            "sector_group",
+            "market_breadth_60",
         ):
             if context.get(key) is None and features.get(key) is not None:
                 context[key] = features.get(key)
@@ -12275,6 +12920,15 @@ class DailyPlanService:
                 seen.add(candidate_key)
         return counts
 
+    @staticmethod
+    def _trial_candidate_metadata(trial_matches: list[dict] | None) -> dict[str, Any]:
+        candidates = DailyPlanService._dedupe_trial_matches(list(trial_matches or []))
+        keys = sorted({str(item.get("candidate_key") or "") for item in candidates if item.get("candidate_key")})
+        return {
+            "trial_candidates": candidates,
+            "trial_candidate_filter_keys": keys,
+        }
+
     def _feature_float(self, signal, context: dict, key: str, default: float) -> float:
         value = (signal.features or {}).get(key)
         if value is None:
@@ -12337,13 +12991,17 @@ class DailyPlanService:
             ]
             if not additions:
                 return False
-            paper["trial_candidates"] = [*current, *additions]
+            trial_metadata = self._trial_candidate_metadata([*current, *additions])
+            paper["trial_candidates"] = trial_metadata["trial_candidates"]
+            paper["trial_candidate_filter_keys"] = trial_metadata["trial_candidate_filter_keys"]
+            features["trial_candidate_filter_keys"] = trial_metadata["trial_candidate_filter_keys"]
             paper["blocked_by"] = paper.get("blocked_by") or blocked_by
             paper["observation_gate"] = paper.get("observation_gate") or observation_gate
             features["paper_observation"] = paper
             existing.features_json = features
             existing.score = max(float(existing.score or 0), float(score or 0))
             return True
+        trial_metadata = self._trial_candidate_metadata(trial_matches)
         self.db.add(
             self._thesis_from_signal(
                 symbol,
@@ -12362,8 +13020,9 @@ class DailyPlanService:
                     "paper_observation": {
                         "blocked_by": blocked_by,
                         "observation_gate": observation_gate,
-                        "trial_candidates": trial_matches or [],
+                        **trial_metadata,
                     },
+                    "trial_candidate_filter_keys": trial_metadata["trial_candidate_filter_keys"],
                 },
             )
         )

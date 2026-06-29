@@ -4,6 +4,30 @@ This is a compact runtime issue handbook. Keep only recurring or high-impact pit
 
 ## Agent Execution Friction
 
+### Strategy Backfill Must Return Structured Empty-Window Results
+
+- Symptom: Historical backfill or diagnose crashes with `min() arg is an empty sequence` or `StopIteration` when anchor offset/limit removes all evaluated anchors or when a configured strategy is not emitted by the engine diagnosis tree.
+- Trigger: Using `--strategy-anchor-eval-offset`, narrow anchor windows, or newly configured shadow strategies before engine `_evaluate()` wiring exists.
+- Cause: Backfill assumed at least one evaluated anchor, and diagnose assumed every configured strategy appears in `StrategyEngine.diagnose()`.
+- Workaround: Return `NO_EVALUATED_ANCHOR` for empty evaluated anchors, count missing strategy diagnosis rows as `NO_STRATEGY_DIAGNOSIS`, and verify shadow strategies are included in `StrategyEngine._evaluate()` before declaring sample scarcity.
+- Verification: Focused tests cover empty anchor handling, missing diagnosis row handling, and DEFENSIVE_REPLACEMENT engine wiring; real DEFENSIVE diagnose changed from 100% missing-diagnosis blocker to matched candidate counts and historical replay rows.
+
+### All-Year Expansion Before Promotion
+
+- Symptom: A combo appears promising because recent or 2025/2026 windows have high win rate, but older-year expansion later weakens or reverses the result.
+- Trigger: Any request to judge whether a主选/候选组合策略 is "及格", "稳定", "上线", or "可恢复股票槽".
+- Cause: Paper observation and recent replay rows may be concentrated in a narrow recent period even though local daily bars and historical replay infrastructure cover many years.
+- Workaround: Before promotion language, run or cite an all-year coverage/expansion audit using the local available range by default. If candidate generation only covers a narrow period, first generate older-year historical research samples or mark the candidate as not expansion-complete. 2025/2026-only evidence may be used for discovery, never for launch readiness.
+- Verification: The decision artifact reports data range, candidate sample distribution by year, selected sample metrics, left-tail metrics, and a pass/borderline/fail decision. Final answers explicitly say whether all-year evidence exists.
+
+### Archive Clearly Failed Strategies
+
+- Symptom: A strategy keeps receiving exit-rule, threshold, slot-count, or cursor repairs even though each pass confirms the same structural weakness.
+- Trigger: The same sleeve shows multiple hard blockers at once: thin/non-expanding samples, poor cross-period generalization, bad whole-sleeve expectancy, left-tail failure, and declining marginal benefit from the latest repair attempt.
+- Cause: The workflow treats every rejected sleeve as a repair candidate, even when the evidence says the opportunity cost is now higher than starting from a stronger source.
+- Workaround: Record an `ARCHIVE_NO_FURTHER_REPAIR` decision and remove the sleeve from the active research queue. Keep code/logs only as diagnostics or comparator evidence. Reopen it only when there is a new independent hypothesis plus fresh evidence source, not another minor threshold/exit tweak.
+- Verification: The next strategy artifact lists archived lanes separately from active candidates and names the replacement lane that receives the research budget.
+
 ### Historical Mature Samples Count For Research Gates
 
 - Symptom: Progress stalls because the workflow waits for a future real-forward review date even though historical mature replay evidence already exists.
@@ -35,6 +59,14 @@ This is a compact runtime issue handbook. Keep only recurring or high-impact pit
 - Workaround: Treat the pace sentinel as a mandatory branch, not optional reflection. After Fast Startup, pick one of four landing lanes: due mature/review, existing compact replay/backtest/preview, small Daily Plan usability/API/frontend/workflow fix, or local rule/docs hardening. If a second exploratory branch is tempting, first land the smallest artifact from the current lane.
 - Verification: The final note names the landed artifact and the validation command. If only documentation/rule hardening was possible, it must still modify the skill or local project rule and record why no mature sample/replay was due.
 
+### Paper Observation Candidate Metadata
+
+- Symptom: A trial paper replay creates valid `PAPER_OBSERVATION` rows, but a later DB-only audit cannot isolate the intended candidate because `trial_candidate_filter_keys` were present only in transient replay logs.
+- Trigger: Running cross-date or slot-impact audits for EXPAND_SAMPLE / research-trial candidates after paper rows have already been created.
+- Cause: Candidate match metadata was not persisted consistently into `TradeThesisRecord.features_json`.
+- Workaround: Persist `trial_candidate_filter_keys` both at `features_json.trial_candidate_filter_keys` and inside `features_json.paper_observation.trial_candidate_filter_keys`; for existing paper rows, backfill only the explicitly replayed candidate/date scope and record the repair in the audit artifact.
+- Verification: A DB-only audit can filter paper rows by candidate key without reading JSONL replay logs.
+
 ### Process Friction Turns Must Land Artifact
 
 - Symptom: The user asks why progress is slow, what lessons were missed, whether skill meta-rules broke, or whether recurring friction can be optimized away, and the agent risks spending the turn only explaining process.
@@ -50,6 +82,14 @@ This is a compact runtime issue handbook. Keep only recurring or high-impact pit
 - Cause: The assistant conflates "prove I followed the meta-rule" with "advance the quant system"; repeated reassurance becomes a new form of slowdown.
 - Workaround: Mention prior rule fixes only as a short reference when relevant. The final answer must lead with current artifact, current evidence, and next action. If the repeated wording itself becomes the issue, record the output-style lesson once and stop repeating it.
 - Verification: Subsequent final answers do not paste the old "已按你的要求..." paragraph; they summarize only current deltas and validations.
+
+### Do Not Re-Litigate Highest Goal Wording
+
+- Symptom: The agent repeatedly answers whether the highest goal needs correction, even after `references/current-snapshot.md` already records the corrected goal wording.
+- Trigger: The user asks about current progress, next priority, or why progress repeats after the highest goal was already revised locally.
+- Cause: Provenance and safety boundaries are important, but the assistant overuses them as a preamble and turns every progress question back into goal-definition discussion.
+- Workaround: Treat the recorded highest-goal wording as settled until new evidence changes it. For later progress or priority questions, give one short reminder at most, then report current artifact, current metrics, blocker, and next action. Reopen the goal wording only if a code/config/research decision actually changes the meaning of "online", production eligibility, or replacement/redo priority.
+- Verification: Subsequent answers do not repeat the full goal-correction explanation; they cite the settled target in one sentence or skip it and move directly to the active research increment.
 
 ### Existing Entry Point Discovery
 
