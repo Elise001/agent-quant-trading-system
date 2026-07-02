@@ -6,7 +6,7 @@ import time
 from typing import Any
 
 import pandas as pd
-from sqlalchemy import Integer, case, func, select
+from sqlalchemy import Integer, case, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -61,23 +61,54 @@ class CoreMarketDataService:
 
     def coverage(self) -> dict[str, Any]:
         profile = load_strategy_document().active
+        data_config = load_research_data_config()
+        strategy_markets = set(data_config.universe.strategy_markets)
         metrics = self.daily_bar_metrics()
-        universe_total, active, delisted = self.db.execute(
+        universe_total, active, delisted, strategy_active = self.db.execute(
             select(
                 func.count(SymbolUniverseRecord.id),
                 func.sum(case((SymbolUniverseRecord.listed_status == "ACTIVE", 1), else_=0)),
                 func.sum(case((SymbolUniverseRecord.listed_status == "DELISTED", 1), else_=0)),
+                func.sum(
+                    case(
+                        (
+                            (SymbolUniverseRecord.listed_status == "ACTIVE")
+                            & SymbolUniverseRecord.market.in_(strategy_markets),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
             )
         ).one()
-        bars = metrics["bars"]
+        active_strategy_symbols = set(
+            self.db.scalars(
+                select(SymbolUniverseRecord.symbol).where(
+                    SymbolUniverseRecord.listed_status == "ACTIVE",
+                    SymbolUniverseRecord.market.in_(strategy_markets),
+                )
+            ).all()
+        )
+        bars_by_symbol = metrics["bars_by_symbol"]
+        strategy_bars = [bars_by_symbol.get(symbol, 0) for symbol in active_strategy_symbols]
+        all_bars = metrics["bars"]
         return {
-            "eligible_symbols": active or 0,
+            "eligible_symbols": strategy_active or 0,
+            "strategy_eligible_symbols": strategy_active or 0,
+            "strategy_markets": sorted(strategy_markets),
             "active_symbols": active or 0,
             "universe_symbols": universe_total or 0,
             "delisted_symbols": delisted or 0,
             "symbols_with_history": metrics["symbols_with_history"],
-            "gte_120": sum(v >= profile.data.minimum_bars for v in bars),
-            "gte_320": sum(v >= profile.data.target_bars for v in bars),
+            "gte_120": sum(v >= profile.data.minimum_bars for v in strategy_bars),
+            "gte_320": sum(v >= profile.data.target_bars for v in strategy_bars),
+            "all_active_gte_120": sum(
+                bars_by_symbol.get(symbol, 0) >= profile.data.minimum_bars
+                for symbol in self.db.scalars(
+                    select(SymbolUniverseRecord.symbol).where(SymbolUniverseRecord.listed_status == "ACTIVE")
+                ).all()
+            ),
+            "all_symbols_gte_120": sum(v >= profile.data.minimum_bars for v in all_bars),
             "total_bars": metrics["total_bars"],
             "minimum_required": profile.data.minimum_bars,
             "target_bars": profile.data.target_bars,
@@ -107,6 +138,7 @@ class CoreMarketDataService:
         bars = [int(row[1]) for row in rows]
         metrics = {
             "bars": bars,
+            "bars_by_symbol": {str(row[0]): int(row[1]) for row in rows},
             "symbols_with_history": len(rows),
             "maximum_bars_per_symbol": max(bars) if bars else 0,
             "first_trade_date": min((row[2] for row in rows if row[2] is not None), default=None),
@@ -288,6 +320,10 @@ class CoreMarketDataService:
             "improved": 0,
             "unchanged": 0,
             "skipped_incomplete_new": 0,
+            "range_fallback_attempted": 0,
+            "range_fallback_completed": 0,
+            "range_fallback_errors": [],
+            "range_fallback_source_attempts": [],
             "errors": [],
             "symbols": [],
             "before": self.recent_daily_coverage(days=days, dates=dates),
@@ -324,9 +360,42 @@ class CoreMarketDataService:
                     if str(row.get("trade_date") or row.get("date"))[:10] in wanted_by_symbol[symbol]
                 ]
                 try:
+                    range_fallback_used = False
                     if not rows:
-                        raise RuntimeError(errors.get(symbol) or "BaoStock returned no missing recent daily rows")
-                    upsert_stats = self._upsert_payload(symbol, {"source": "BAOSTOCK", "rows": rows})
+                        stats["range_fallback_attempted"] += 1
+                        range_error = ""
+                        try:
+                            fallback_payload = self._recent_daily_range_fallback_payload(
+                                fetcher,
+                                symbol=symbol,
+                                missing_dates=missing_by_symbol[symbol],
+                                wanted_dates=wanted_by_symbol[symbol],
+                            )
+                            range_rows = list(fallback_payload.get("rows") or [])
+                            stats["range_fallback_source_attempts"].append(
+                                {
+                                    "symbol": symbol,
+                                    "source": fallback_payload.get("source"),
+                                    "attempts": fallback_payload.get("attempts") or [],
+                                }
+                            )
+                            if not range_rows:
+                                range_error = self._range_fallback_error_summary(fallback_payload.get("attempts") or [])
+                        except Exception as exc:
+                            range_rows = []
+                            range_error = str(exc)[:180]
+                        if range_rows:
+                            rows = range_rows
+                            range_fallback_used = True
+                            stats["range_fallback_completed"] += 1
+                        else:
+                            if range_error:
+                                stats["range_fallback_errors"].append({"symbol": symbol, "error": range_error})
+                            raise RuntimeError(
+                                range_error or errors.get(symbol) or "BaoStock returned no missing recent daily rows"
+                            )
+                    source = str((fallback_payload or {}).get("source") or "BAOSTOCK") if range_fallback_used else "BAOSTOCK"
+                    upsert_stats = self._upsert_payload(symbol, {"source": source, "rows": rows})
                     stats["completed"] += 1
                     for key in (
                         "fetched",
@@ -342,6 +411,7 @@ class CoreMarketDataService:
                         {
                             "symbol": symbol,
                             "missing_dates": sorted(wanted_by_symbol[symbol]),
+                            "range_fallback_used": range_fallback_used,
                             **upsert_stats,
                         }
                     )
@@ -360,6 +430,72 @@ class CoreMarketDataService:
             duration_ms=int((time.monotonic() - started_at) * 1000),
         )
         return stats
+
+    def _recent_daily_range_fallback_payload(
+        self,
+        fetcher: BaoStockDailyFetcher,
+        *,
+        symbol: str,
+        missing_dates: list[date],
+        wanted_dates: set[str],
+    ) -> dict[str, Any]:
+        if not missing_dates:
+            return {"source": None, "rows": [], "attempts": []}
+        start_date = min(missing_dates)
+        end_date = max(missing_dates)
+        attempts: list[dict[str, Any]] = []
+        try:
+            rows = fetcher.fetch_history_range(symbol, start_date=start_date, end_date=end_date)
+            filtered = self._filter_wanted_daily_rows(rows, wanted_dates)
+            attempts.append({"source": fetcher.source_name, "returned": len(filtered), "status": "FOUND" if filtered else "EMPTY"})
+            if filtered:
+                return {"source": fetcher.source_name, "rows": filtered, "attempts": attempts}
+        except Exception as exc:
+            attempts.append({"source": fetcher.source_name, "returned": 0, "status": "ERROR", "error": str(exc)[:180]})
+        for fallback_fetcher in (MootdxDailyFetcher(), TickFlowDailyFetcher()):
+            try:
+                rows = fallback_fetcher.fetch_history(symbol, count=max(20, (end_date - start_date).days + 10))
+                filtered = self._filter_wanted_daily_rows(rows, wanted_dates)
+                attempts.append(
+                    {
+                        "source": fallback_fetcher.source_name,
+                        "returned": len(filtered),
+                        "status": "FOUND" if filtered else "EMPTY",
+                    }
+                )
+                if filtered:
+                    return {"source": fallback_fetcher.source_name, "rows": filtered, "attempts": attempts}
+            except Exception as exc:
+                attempts.append(
+                    {
+                        "source": fallback_fetcher.source_name,
+                        "returned": 0,
+                        "status": "ERROR",
+                        "error": str(exc)[:180],
+                    }
+                )
+        return {"source": None, "rows": [], "attempts": attempts}
+
+    @staticmethod
+    def _filter_wanted_daily_rows(rows: list[dict[str, Any]], wanted_dates: set[str]) -> list[dict[str, Any]]:
+        return [
+            row
+            for row in rows
+            if str(row.get("trade_date") or row.get("date"))[:10] in wanted_dates
+        ]
+
+    @staticmethod
+    def _range_fallback_error_summary(attempts: list[dict[str, Any]]) -> str:
+        if not attempts:
+            return ""
+        parts = []
+        for attempt in attempts:
+            source = attempt.get("source") or "UNKNOWN"
+            status = attempt.get("status") or "UNKNOWN"
+            error = attempt.get("error")
+            detail = error if error else status
+            parts.append(f"{source}: {detail}")
+        return "; ".join(parts)[:180]
 
     def backfill(
         self,
@@ -899,6 +1035,8 @@ class CoreMarketDataService:
                 .where(
                     SymbolUniverseRecord.listed_status.in_(config.production.allowed_listed_statuses),
                     SymbolUniverseRecord.market.in_(config.universe.strategy_markets),
+                    SymbolUniverseRecord.delisted_on.is_(None),
+                    or_(SymbolUniverseRecord.name.is_(None), ~SymbolUniverseRecord.name.startswith("退市")),
                 )
                 .order_by(SymbolUniverseRecord.symbol)
             ).all()

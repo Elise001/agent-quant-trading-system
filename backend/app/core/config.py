@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     app_env: str = Field(default="local", alias="APP_ENV")
     app_name: str = Field(default="Agent Quant Trading System", alias="APP_NAME")
     database_url: str = Field(
-        default="postgresql+psycopg2://quant_dev:quant_dev_password@localhost:5432/quant_trading_local",
+        default="postgresql+psycopg2://quant_dev:123123@localhost:5432/quant_trading_local",
         alias="DATABASE_URL",
     )
     config_dir: Path = Field(default=BACKEND_ROOT / "app" / "configs", alias="CONFIG_DIR")
@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     batch_data_source_mode: str = Field(default="free", alias="BATCH_DATA_SOURCE_MODE")
     event_agent_enabled: bool = Field(default=True, alias="EVENT_AGENT_ENABLED")
     agent_run_only: str = Field(default="", alias="AGENT_RUN_ONLY")
+    trading_operating_mode: str = Field(
+        default="production_candidate_gated",
+        alias="TRADING_OPERATING_MODE",
+    )
 
     model_config = SettingsConfigDict(env_file=BACKEND_ROOT / ".env", env_file_encoding="utf-8", extra="ignore")
 

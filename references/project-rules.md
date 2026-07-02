@@ -2,6 +2,16 @@
 
 This is a compact runtime issue handbook. Keep only recurring or high-impact pitfalls here. Put volatile strategy state in `references/current-snapshot.md`; put long history in `docs/archive/*_2026-06-full.md`.
 
+## Local Runtime Startup
+
+### Backend Uvicorn Needs Project Root Imports
+
+- Symptom: frontend Vite proxy logs many `ECONNREFUSED 127.0.0.1:8000` errors, while the backend terminal shows uvicorn crashing during app import with `ModuleNotFoundError: No module named 'scripts.*'`.
+- Trigger: backend is launched from `backend/` but route modules import project-root helpers under `scripts/`.
+- Cause: `backend/` alone on `PYTHONPATH` exposes `app.*` but not root-level `scripts.*`.
+- Workaround: keep project root available before route imports. `backend/app/main.py` inserts the root path into `sys.path`; local stack scripts should set `PYTHONPATH=%ROOT%;%ROOT%backend` before running uvicorn.
+- Verification: `Invoke-RestMethod http://127.0.0.1:8000/health` returns `status=ok`, and Daily Plan first-screen smoke endpoints return without proxy errors.
+
 ## Agent Execution Friction
 
 ### Strategy Backfill Must Return Structured Empty-Window Results
@@ -35,6 +45,14 @@ This is a compact runtime issue handbook. Keep only recurring or high-impact pit
 - Cause: The workflow used "true mature" too narrowly and treated only future-arriving review samples as usable for research gating.
 - Workaround: Count historical mature replay samples as valid research-maturity evidence for strategy iteration, sleeve screening, combo-level promotion review, and downgrade/pivot decisions. Do not relabel them as real forward, real trade, or official production validation. If no review sample is due, immediately use historical mature evidence, compact replay, paper observation, or Daily Plan expression diagnostics instead of waiting.
 - Verification: The final note states the evidence provenance explicitly, for example `historical mature research evidence`, `paper observation`, or `real forward`; no historical row is reported as real forward.
+
+### Direction Questions Need Immediate Replay
+
+- Symptom: The answer to "next direction" stalls on a future bar/date, such as waiting for due mature rows, even though the user is asking for the current research direction.
+- Trigger: The user asks for the current/next direction, says not to wait, or quick check shows pending due rows that cannot mature yet.
+- Cause: Production-readiness blockers are real, but they can crowd out replacement-source discovery and create calendar waiting.
+- Workaround: Separate production-forward blockers from the now-actionable research lane. If due rows are pending, do not lead with waiting; immediately run or create the smallest historical replay/source audit that can test a current independent direction against the active combo gate.
+- Verification: The same turn lands a replay/source artifact, states whether it beats the current gate, and records whether the active direction is keep, pivot, or shadow-only.
 
 ### Two-Lane Goal Filter
 

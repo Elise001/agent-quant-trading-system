@@ -1,7 +1,9 @@
 @echo off
+chcp 65001 >nul
 setlocal
 
 set "ROOT=%~dp0"
+set "PYTHONPATH=%ROOT%;%ROOT%backend"
 
 where node >nul 2>nul
 if errorlevel 1 (
@@ -50,8 +52,11 @@ if not exist "%ROOT%frontend\node_modules\.bin\vite.cmd" (
     popd
 )
 
-where py >nul 2>nul
-if errorlevel 1 (
+if exist "%ROOT%backend\.venv\Scripts\python.exe" (
+    set "PYTHON_RUN="%ROOT%backend\.venv\Scripts\python.exe""
+) else (
+    where py >nul 2>nul
+    if errorlevel 1 (
     if exist "%LOCALAPPDATA%\Programs\Python\Python311\python.exe" (
         set "PYTHON_RUN="%LOCALAPPDATA%\Programs\Python\Python311\python.exe""
     ) else (
@@ -59,19 +64,21 @@ if errorlevel 1 (
         echo Install Python 3.11 or adjust start_local_stack.bat to point at your Python executable.
         exit /b 1
     )
-) else (
-    set "PYTHON_RUN=py -3.11"
+    ) else (
+        set "PYTHON_RUN=py -3.11"
+    )
 )
 
 echo Starting Agent Quant local stack...
 echo Backend: http://127.0.0.1:8000
 echo Frontend: http://127.0.0.1:5173
 echo Python: %PYTHON_RUN%
+echo PYTHONPATH: %PYTHONPATH%
 echo Frontend command: %FRONTEND_RUN%
 
-start "Agent Quant Backend" powershell -NoExit -ExecutionPolicy Bypass -Command "Set-Location -LiteralPath '%ROOT%backend'; if (Test-Path -LiteralPath '.\.venv\Scripts\Activate.ps1') { . '.\.venv\Scripts\Activate.ps1' }; & %PYTHON_RUN% -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000"
+start "Agent Quant Backend" powershell -NoExit -ExecutionPolicy Bypass -Command "[Console]::InputEncoding=[Text.UTF8Encoding]::new(); [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $OutputEncoding=[Text.UTF8Encoding]::new(); Set-Location -LiteralPath '%ROOT%backend'; & %PYTHON_RUN% -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000"
 
-start "Agent Quant Frontend" powershell -NoExit -ExecutionPolicy Bypass -Command "Set-Location -LiteralPath '%ROOT%frontend'; %FRONTEND_RUN%"
+start "Agent Quant Frontend" powershell -NoExit -ExecutionPolicy Bypass -Command "[Console]::InputEncoding=[Text.UTF8Encoding]::new(); [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $OutputEncoding=[Text.UTF8Encoding]::new(); Set-Location -LiteralPath '%ROOT%frontend'; %FRONTEND_RUN%"
 
 echo Started backend and frontend windows.
 endlocal

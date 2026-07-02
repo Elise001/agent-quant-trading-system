@@ -12,7 +12,7 @@ if not exist "%PYTHON%" (
 
 echo Research data backfill is starting.
 echo Usage: backfill_research_data.bat [all^|status^|recent^|history^|strategy^|strategy-diagnose^|strategy-experiment^|strategy-experiment-summary^|repair-research-context^|legacy-history] [options]
-echo Default: all loops until no missing data, recent/history small batches, strategy uses ranked 5-symbol cursor batches.
+echo Default: all stops when no missing data or after 3 stalled batches, recent/history small batches, strategy uses ranked 5-symbol cursor batches.
 echo Strategy research supports --strategy-anchor-start YYYY-MM-DD for 2025+ era-only replay/experiments.
 echo Strategy research supports --strategy-order trend/amount for hot-market candidate recall experiments.
 echo Strategy experiment summary supports --summary-file backend\logs\strategy_experiment_2025*.jsonl.

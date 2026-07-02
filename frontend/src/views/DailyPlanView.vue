@@ -1,18 +1,31 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
 import { ElMessage } from 'element-plus';
-import { backfillTrialMonitoringBars, confirmBuy, getDailyPlan, getEventSummary, getReviewSummary, getStrategyComboAllocationEvidence, getStrategyReworkExperimentEvidence, getStrategyReworkExperimentPlan, matureReviews, refreshDailyPlanQuoteSnapshots, runDailyPlan } from '../api/core';
+import { archiveProductionCleanupPlan, backfillTrialMonitoringBars, confirmBuy, getDailyPlan, getEventSummary, getProductionSwitchPreflight, getReviewSummary, getStrategyComboAllocationEvidence, getStrategyReworkExperimentEvidence, getStrategyReworkExperimentPlan, matureReviews, recordProductionSwitchAcceptance, recordProductionSwitchCompletionAudit, refreshDailyPlanQuoteSnapshots, refreshProductionFormalForwardGap, runDailyPlan, runProductionSwitchDrill, runProductionSwitchFullAudit, writeProductionSwitchHandoffSummary } from '../api/core';
 import { 中文, 中文文本, 数值, 百分比 } from '../utils/chinese';
 
 const loading = ref(false);
 const reviewing = ref(false);
 const dataRefreshing = ref(false);
 const quoteRefreshing = ref(false);
+const preflightRefreshing = ref(false);
+const drillRunning = ref(false);
+const fullAuditRunning = ref(false);
+const handoffSummaryRunning = ref(false);
+const completionAuditRunning = ref(false);
+const acceptanceRecording = ref(false);
+const forwardGapRefreshing = ref(false);
+const cleanupArchiving = ref(false);
 const allocationEvidenceLoading = ref(false);
 const reworkPlanLoading = ref(false);
 const reworkMatureLoading = ref(false);
 const reworkEvidenceLoading = ref(false);
 const plan = ref<any>({});
+const productionPreflight = ref<any>({});
+const productionFullAudit = ref<any>(null);
+const productionHandoffSummary = ref<any>(null);
+const productionCompletionAudit = ref<any>(null);
+const productionPostReadyRetry = ref<any>(null);
 const active = ref<any>(null);
 const detailOpen = ref(false);
 const buyOpen = ref(false);
@@ -25,6 +38,7 @@ const reworkExperimentPlan = ref<any>(null);
 const reworkExperimentEvidence = ref<any>(null);
 const reworkPlanError = ref('');
 const buy = reactive({ price: 0, quantity: 100, position_pct: 10, trade_date: new Date().toISOString().slice(0, 10) });
+type ResearchComboDisplayItem = { role: string; tone: string; data: any };
 
 const recommendations = computed(() => plan.value.recommendations || []);
 const paperObservations = computed(() => (plan.value.inactive_recommendations || []).filter((item: any) => item.origin === 'PAPER_OBSERVATION'));
@@ -44,6 +58,50 @@ const scanExplanation = computed(() => scan.value.explanation || {});
 const strategyCombo = computed(() => scan.value.strategy_combo || {});
 const comboSleeves = computed(() => strategyCombo.value.sleeves || []);
 const researchCombo = computed(() => plan.value.research_combo_summary || {});
+const wyckoffFifthWatch = computed(() => researchCombo.value.research_shadow_watch || {});
+const wyckoffFifthWatchRows = computed(() => wyckoffFifthWatch.value.rows || []);
+const currentResearchComboCandidate = computed(() => (
+  researchCombo.value.current_research_combo_candidate
+  || plan.value.current_research_combo_candidate
+  || plan.value.summary?.current_research_combo_candidate
+  || {}
+));
+const visibleResearchComboCandidates = computed(() => {
+  const current = currentResearchComboCandidate.value || {};
+  const items: ResearchComboDisplayItem[] = [];
+  if (current.candidate_key) items.push({ role: '生产候选', tone: 'primary', data: current });
+  return items;
+});
+const archivedResearchComboCandidates = computed(() => {
+  const current = currentResearchComboCandidate.value || {};
+  return Array.isArray(current.archived_research_candidates) ? current.archived_research_candidates : [];
+});
+const productionPromotionGate = computed(() => currentResearchComboCandidate.value?.production_promotion_gate || {});
+const preflightGate = computed(() => productionPreflight.value?.promotion_gate || {});
+const preflightConfirmationGate = computed(() => (
+  productionPreflight.value?.real_trade_record_gate
+  || productionPreflight.value?.daily_plan_confirmation_gate
+  || {}
+));
+const preflightCleanupPlan = computed(() => productionPreflight.value?.cleanup_plan || {});
+const preflightPromotionRequirements = computed(() => productionPreflight.value?.promotion_requirements || []);
+const preflightAcceptance = computed(() => productionPreflight.value?.production_switch_acceptance || {});
+const preflightAcceptanceChecklist = computed(() => preflightAcceptance.value?.checklist || []);
+const preflightDrill = computed(() => productionPreflight.value?.production_switch_drill || {});
+const preflightForwardGap = computed(() => productionPreflight.value?.formal_forward_gap || {});
+const preflightForwardGapProbe = computed(() => preflightForwardGap.value?.gap_probe || {});
+const preflightForwardGapRows = computed(() => preflightForwardGapProbe.value?.remaining_gap_preview || []);
+const preflightForwardGapActions = computed(() => preflightForwardGapProbe.value?.action_checklist || []);
+const preflightFullAudit = computed(() => productionFullAudit.value || productionPreflight.value?.production_switch_full_audit || {});
+const preflightHandoffSummary = computed(() => productionHandoffSummary.value || productionPreflight.value?.production_switch_handoff_summary || {});
+const preflightCompletionAudit = computed(() => productionCompletionAudit.value || productionPreflight.value?.production_switch_completion_audit || {});
+const preflightPostReadyRetry = computed(() => productionPostReadyRetry.value || productionPreflight.value?.production_switch_post_ready_retry || {});
+const preflightPostReadyRetryPlan = computed(() => preflightPostReadyRetry.value?.retry_plan || {});
+const completionRatio = computed(() => preflightCompletionAudit.value?.completion_ratio || {});
+const preflightGoalMatrix = computed(() => productionPreflight.value?.production_switch_goal_matrix || {});
+const preflightGoalItems = computed(() => preflightGoalMatrix.value?.items || []);
+const preflightOperationActions = computed(() => productionPreflight.value?.operation_actions || {});
+const productionSwitchBlocked = computed(() => productionPreflight.value?.formal_switch_ready === false);
 const todayResearchSleeves = computed(() => researchCombo.value.sleeves || []);
 const monitoringSummary = computed(() => researchCombo.value.monitoring_summary || {});
 const comboProgress = computed(() => researchCombo.value.forward_progress || {});
@@ -142,8 +200,26 @@ function actionabilityText(item: any) {
   return '尚未检查盘中可执行性';
 }
 
+function tradeBlockedReason(item: any) {
+  const gate = item?.real_trade_gate || {};
+  if (gate.can_record_real_trade === false || gate.can_confirm_buy === false) {
+    return gate.record_reason || gate.reason || '未通过真实成交记录门禁';
+  }
+  if (gate.can_confirm_buy === true) return '';
+  return '缺少真实成交记录门禁';
+}
+
+function tradeGateScopeText(item: any) {
+  const gate = item?.real_trade_gate || {};
+  if (gate.gate_scope !== 'REAL_TRADE_CONFIRMATION_ONLY') return '';
+  if (gate.blocks_candidate_selection === false || gate.affects_candidate_selection === false) {
+    return '不拦截荐股；只拦截真实成交/持仓记录';
+  }
+  return '组合决定候选；成交记录门禁只管人工成交记录';
+}
+
 function canConfirmBuy(item: any) {
-  return ['TRIGGERABLE', 'RECOMMENDED'].includes(actionabilityStatus(item));
+  return !tradeBlockedReason(item) && ['TRIGGERABLE', 'RECOMMENDED'].includes(actionabilityStatus(item));
 }
 
 function triggerEvidenceText(row: any) {
@@ -166,6 +242,113 @@ function requestText(request: any) {
     .map(([key, value]) => `${key}=${value}`)
     .join('&');
   return `${request.method || 'POST'} ${request.endpoint}${params ? `?${params}` : ''}`;
+}
+
+function comboMetrics(candidate: any) {
+  return candidate?.metrics || candidate?.slot_review?.metrics || {};
+}
+
+function comboConcentration(candidate: any) {
+  return candidate?.concentration_warning || candidate?.slot_review?.concentration_warning || {};
+}
+
+function comboSampleCount(candidate: any) {
+  const metrics = comboMetrics(candidate);
+  return metrics.selected_sample_count ?? metrics.sample_count ?? candidate?.selected_sample_count ?? candidate?.sample_count ?? 0;
+}
+
+function comboSignalDateCount(candidate: any) {
+  const metrics = comboMetrics(candidate);
+  return metrics.signal_date_count ?? candidate?.signal_date_count ?? 0;
+}
+
+function comboPercent(value: any, digits = 1) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return '--';
+  return `${Number(value).toFixed(digits)}%`;
+}
+
+function comboText(value: any) {
+  const key = String(value || '');
+  const labels: Record<string, string> = {
+    RESEARCH_PAPER_ONLY: '仅纸面研究',
+    RESEARCH_PAPER_ONLY_VISIBLE: '研究面可见',
+    RESEARCH_SHADOW_ONLY: '仅研究观察',
+    WYCKOFF_FIFTH_WATCH_ONLY_CANDIDATE_FOUND: '第五观察位候选',
+    KEEP_AS_FIFTH_WATCH_OR_REJECT_CAPACITY_FILL: '保留观察，拒绝补位',
+    NOT_PRIMARY_COMBO: '非主组合',
+    CAPACITY_FILL_GATE_FAILED: '补位门禁未过',
+    LOCAL_HISTORICAL_REPLAY_CAPACITY_SLOT_AUDIT: '本地历史回放补位审计',
+    PRODUCTION_CANDIDATE_GATED: '生产候选待门禁',
+    BLOCKED_FORMAL_GATE: '正式门禁未通过',
+    USE_AS_PRODUCTION_CANDIDATE_ONLY_AFTER_FORMAL_GATE_AND_MANUAL_CONFIRMATION: '门禁通过且人工确认后使用',
+    RUN_DAILY_PLAN_AND_MANUALLY_CONFIRM_ONLY_AFTER_FORMAL_GATE_PASSES: '运行今日计划，门禁通过后人工确认',
+    ARCHIVED_RESEARCH_EVIDENCE: '已归档研究证据',
+    TRIAL_NOT_FORMAL_FORWARD: '不计正式前向',
+    KEEP_VISIBLE_AND_AUDIT_CONCENTRATION_OR_SWITCH_TO_BACKUP: '保留审计，必要时切备选',
+    CONCENTRATION_REVIEW_REQUIRED: '集中度复核',
+    MAX_YEAR_SHARE_GE_45: '年度集中偏高',
+    PAPER_COMBO_REVIEW_REQUIRED: '纸面组合复核',
+    MANY_DATES_WITH_TWO_TREND: '同日 TREND 偏多',
+    RESEARCH_PAPER_ONLY_BOUNDARY: '纸面边界',
+    PRIMARY_150_90_NUMERIC_PASS_CONCENTRATION_REVIEW: '150/90 数值通过，集中度待审',
+    BACKUP_157_90_CONCENTRATION_MITIGATION_REVIEW: '157/90 风险缓解备选',
+    SHOW_IN_DAILY_PLAN_RESEARCH_PREVIEW_WITH_CONCENTRATION_AUDIT: '在 Daily Plan 研究面展示并审计集中度',
+    KEEP_AS_BACKUP_IF_PRIMARY_CONCENTRATION_OR_LEFT_TAIL_BLOCKS: '主选被阻断时保留为备选',
+    DAILY_PLAN_RESEARCH_PREVIEW_AUDIT: 'Daily Plan 研究预览审计',
+    PRODUCTION_REAL_TRADING: '正式真实交易',
+    BLOCKED_FORMAL_PRODUCTION_SWITCH: '正式切换被阻断',
+    BLOCKED_FORMAL_SWITCH: '正式切换阻断',
+    FORMAL_FORWARD_STILL_MISSING: '正式前向仍缺口',
+    NO_DUE_MATURE_AUDIT: '未生成成熟审计',
+    DUE_MATURE_AUDIT_UNREADABLE: '成熟审计不可读',
+    FORMAL_PRODUCTION_BLOCKED: '正式上线阻断',
+    FORMAL_PRODUCTION_ACCEPTED: '正式上线验收通过',
+    READY_FOR_MANUAL_REAL_TRADE_CONFIRMATION: '可人工确认真实成交',
+    READY_FOR_MANUAL_FORMAL_CONFIRMATION: '可人工确认正式成交',
+    ARCHIVE_ONLY_NO_PHYSICAL_DELETE: '仅归档不删除',
+    ARCHIVED_FROM_PRIMARY_PRODUCTION_FLOW: '已移出主生产流',
+    HIDE_FROM_PRIMARY_AND_KEEP_AUDIT: '隐藏主入口并保留审计',
+    AUDIT_AND_ROLLBACK_REFERENCE: '审计与回滚参考',
+    SUPERSEDED_BY_CURRENT_PRODUCTION_CANDIDATE: '被当前生产候选替代',
+    PRODUCTION_READY_FALSE: '尚未生产就绪',
+    NO_FORMALLY_CONFIRMABLE_DAILY_PLAN_RECOMMENDATION: '没有可正式确认的今日候选',
+    formal_forward_ready: '正式前向未就绪',
+    manual_review_approved: '人工审核未批准',
+    paper_combo_review_cleared: '纸面组合复核未清',
+    left_tail_review_cleared: '左尾复核未清',
+    concentration_review_cleared: '集中度复核未清',
+    historical_combo_evidence_present: '历史组合证据',
+    daily_plan_formally_confirmable_candidate: '正式可确认候选',
+    formal_trade_actions_enabled: '交易动作开放',
+    current_candidate_connected: '候选已接入',
+    research_only_boundary_enforced: '纸面边界执行',
+    old_combos_archived_no_delete: '旧组合已归档',
+    daily_plan_redundant_link_cleaned: '链路已收敛',
+    formal_forward_evidence_ready: '正式前向证据',
+    real_trade_actions_enabled: '真实交易动作',
+    PASSED: '通过',
+    BLOCKED: '阻断',
+    ALLOW_USER_CONFIRMED_REAL_POSITION_ONLY_FOR_FORMALLY_CONFIRMABLE_DAILY_PLAN_ROWS: '只允许正式候选人工确认真实持仓',
+    KEEP_PRODUCTION_CANDIDATE_GATED_AND_COLLECT_FORMAL_FORWARD_EVIDENCE: '保持生产候选门禁并积累正式前向证据',
+  };
+  return labels[key] || key.replace(/_/g, ' ');
+}
+
+function comboFailureText(value: any) {
+  const key = String(value || '');
+  const labels: Record<string, string> = {
+    downgrade_if_max_year_share_stays_ge_45pct_without_new_diversifying_evidence: '年度集中仍>=45%且没有分散证据',
+    downgrade_if_left_tail_breaks_worst_date_minus8_or_worst_mae_minus22_research_floor: '左尾跌破 worst date -8 或 MAE -22',
+    downgrade_if_trade_win_or_average_return_falls_below_primary_combo_baseline: '胜率或均收低于主选基线',
+    switch_to_backup_or_stronger_combo_after_two_non_improving_combo_level_reviews: '两轮组合级无改善则切备选/更强组合',
+  };
+  return labels[key] || comboText(key);
+}
+
+function comboArtifactName(path: any) {
+  if (!path) return '--';
+  const parts = String(path).split(/[\\/]/);
+  return parts[parts.length - 1] || String(path);
 }
 
 const decision = computed(() => {
@@ -210,6 +393,11 @@ async function load() {
   ]);
   if (planResult.status === 'fulfilled') {
     plan.value = planResult.value;
+    productionPreflight.value = planResult.value?.production_switch_preflight || {};
+    productionFullAudit.value = productionPreflight.value?.production_switch_full_audit || null;
+    productionHandoffSummary.value = productionPreflight.value?.production_switch_handoff_summary || null;
+    productionCompletionAudit.value = productionPreflight.value?.production_switch_completion_audit || null;
+    productionPostReadyRetry.value = productionPreflight.value?.production_switch_post_ready_retry || null;
   } else {
     throw planResult.reason;
   }
@@ -220,6 +408,121 @@ async function load() {
     reworkPlanError.value = '';
   } else {
     reworkPlanError.value = reworkResult.reason?.response?.data?.detail || reworkResult.reason?.message || '复核计划读取失败';
+  }
+}
+
+async function refreshProductionPreflight() {
+  preflightRefreshing.value = true;
+  try {
+    productionPreflight.value = await getProductionSwitchPreflight();
+    productionFullAudit.value = productionPreflight.value?.production_switch_full_audit || null;
+    productionHandoffSummary.value = productionPreflight.value?.production_switch_handoff_summary || null;
+    productionCompletionAudit.value = productionPreflight.value?.production_switch_completion_audit || null;
+    productionPostReadyRetry.value = productionPreflight.value?.production_switch_post_ready_retry || null;
+    ElMessage.success('生产切换预检已更新');
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '生产切换预检失败');
+  } finally {
+    preflightRefreshing.value = false;
+  }
+}
+
+async function runProductionDrill() {
+  drillRunning.value = true;
+  try {
+    const result = await runProductionSwitchDrill();
+    productionPreflight.value = result.raw_preflight || productionPreflight.value;
+    ElMessage.success('生产切换演练已留档');
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '生产切换演练失败');
+  } finally {
+    drillRunning.value = false;
+  }
+}
+
+async function runFullAuditBundle() {
+  fullAuditRunning.value = true;
+  try {
+    const result = await runProductionSwitchFullAudit();
+    productionPreflight.value = result.raw_preflight || productionPreflight.value;
+    productionFullAudit.value = result.audit || productionPreflight.value?.production_switch_full_audit || null;
+    ElMessage.success('生产切换总审计包已生成');
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '生产切换总审计包生成失败');
+  } finally {
+    fullAuditRunning.value = false;
+  }
+}
+
+async function writeHandoffSummary() {
+  handoffSummaryRunning.value = true;
+  try {
+    const result = await writeProductionSwitchHandoffSummary();
+    productionPreflight.value = result.raw_preflight || productionPreflight.value;
+    productionFullAudit.value = result.audit || productionPreflight.value?.production_switch_full_audit || null;
+    productionHandoffSummary.value = result;
+    ElMessage.success('生产切换交接摘要已生成');
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '生产切换交接摘要生成失败');
+  } finally {
+    handoffSummaryRunning.value = false;
+  }
+}
+
+async function recordCompletionAudit() {
+  completionAuditRunning.value = true;
+  try {
+    const result = await recordProductionSwitchCompletionAudit();
+    productionPreflight.value = result.raw_preflight || productionPreflight.value;
+    productionCompletionAudit.value = result.completion_audit || null;
+    productionFullAudit.value = productionFullAudit.value || productionPreflight.value?.production_switch_full_audit || null;
+    ElMessage.success('生产切换完成度审计已留档');
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '生产切换完成度审计失败');
+  } finally {
+    completionAuditRunning.value = false;
+  }
+}
+
+async function recordAcceptanceReport() {
+  acceptanceRecording.value = true;
+  try {
+    const result = await recordProductionSwitchAcceptance();
+    productionPreflight.value = result.raw_preflight || productionPreflight.value;
+    ElMessage.success('生产切换验收报告已留档');
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '生产切换验收留档失败');
+  } finally {
+    acceptanceRecording.value = false;
+  }
+}
+
+async function refreshForwardGap() {
+  forwardGapRefreshing.value = true;
+  try {
+    const result = await refreshProductionFormalForwardGap();
+    productionPreflight.value = result.raw_preflight || productionPreflight.value;
+    productionPostReadyRetry.value = result.retry || productionPreflight.value?.production_switch_post_ready_retry || null;
+    productionFullAudit.value = result.full_audit || productionPreflight.value?.production_switch_full_audit || productionFullAudit.value;
+    productionCompletionAudit.value = result.completion_audit || productionPreflight.value?.production_switch_completion_audit || productionCompletionAudit.value;
+    ElMessage.success('正式前向后置重试已留档');
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '正式前向后置重试失败');
+  } finally {
+    forwardGapRefreshing.value = false;
+  }
+}
+
+async function archiveCleanupPlan() {
+  cleanupArchiving.value = true;
+  try {
+    const result = await archiveProductionCleanupPlan();
+    productionPreflight.value = result.raw_preflight || productionPreflight.value;
+    ElMessage.success('旧组合归档留档已生成');
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '旧组合归档留档失败');
+  } finally {
+    cleanupArchiving.value = false;
   }
 }
 
@@ -351,16 +654,25 @@ function show(item: any) {
 }
 
 function openBuy(item: any) {
+  const blocked = tradeBlockedReason(item);
+  if (blocked) {
+    ElMessage.warning(blocked);
+    return;
+  }
   active.value = item;
   buy.price = actionability(item).latest_price || item.reference_price;
   buyOpen.value = true;
 }
 
 async function submitBuy() {
-  await confirmBuy(active.value.thesis_id, buy);
-  buyOpen.value = false;
-  await load();
-  ElMessage.success('实际成交已进入持仓管理');
+  try {
+    await confirmBuy(active.value.thesis_id, buy);
+    buyOpen.value = false;
+    await load();
+    ElMessage.success('实际成交已进入持仓管理');
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '真实成交记录失败');
+  }
 }
 
 onMounted(load);
@@ -431,6 +743,166 @@ onMounted(load);
       <span v-if="productionEmpty">路径门禁已拦截生产</span>
     </section>
 
+    <section v-if="productionPreflight.status" class="production-preflight glass-panel section-space" :class="{ blocked: productionSwitchBlocked }">
+      <div class="preflight-head">
+        <div>
+          <span>生产切换预检</span>
+          <h2>{{ productionSwitchBlocked ? '正式实盘仍被门禁阻断' : '允许人工真实成交确认' }}</h2>
+          <p>{{ productionPreflight.beginner_safe_note || '系统只做预检，不会自动下单。' }}</p>
+        </div>
+        <div class="preflight-actions">
+          <el-button size="small" type="primary" :loading="fullAuditRunning" @click="runFullAuditBundle">生成总审计包</el-button>
+          <small>{{ preflightOperationActions.recommended?.purpose || '推荐先生成总审计包。' }}</small>
+          <div class="preflight-secondary-actions">
+            <el-button size="small" plain :loading="preflightRefreshing" @click="refreshProductionPreflight">刷新预检</el-button>
+            <el-button size="small" plain :loading="acceptanceRecording" @click="recordAcceptanceReport">验收留档</el-button>
+            <el-button size="small" plain :loading="handoffSummaryRunning" @click="writeHandoffSummary">交接摘要</el-button>
+            <el-button size="small" plain :loading="completionAuditRunning" @click="recordCompletionAudit">完成度审计</el-button>
+            <el-button size="small" plain :loading="drillRunning" @click="runProductionDrill">演练留档</el-button>
+          </div>
+        </div>
+      </div>
+      <div class="preflight-grid">
+        <span>请求模式<b>{{ comboText(productionPreflight.requested_mode) }}</b></span>
+        <span>实际模式<b>{{ comboText(productionPreflight.effective_mode) }}</b></span>
+        <span>正式切换<b>{{ productionPreflight.formal_switch_ready ? '通过' : '阻断' }}</b></span>
+        <span>候选状态<b>{{ productionPreflight.production_candidate_ready ? '已接入' : '未接入' }}</b></span>
+        <span>交易<b>{{ preflightGate.can_trade ? '允许' : '禁止' }}</b></span>
+        <span>建仓<b>{{ preflightGate.can_create_position ? '允许' : '禁止' }}</b></span>
+        <span>下单<b>{{ preflightGate.can_place_order ? '允许' : '禁止' }}</b></span>
+        <span>成交记录门禁<b>{{ preflightConfirmationGate.blocks_candidate_selection === false ? '不拦截荐股' : '待核验' }}</b></span>
+        <span>可记录真实成交<b>{{ preflightConfirmationGate.formally_confirmable_count || 0 }} / {{ preflightConfirmationGate.recommendation_count || 0 }}</b></span>
+      </div>
+      <div v-if="preflightFullAudit.status" class="preflight-full-audit">
+        <b>{{ comboText(preflightFullAudit.status) }}</b>
+        <span>总包 {{ comboArtifactName(preflightFullAudit.artifacts?.full_audit) }} · 可确认 {{ preflightFullAudit.summary?.formally_confirmable_count || 0 }} · 清理删除 {{ preflightFullAudit.summary?.cleanup_delete_allowed_count || 0 }}</span>
+        <small>{{ preflightFullAudit.beginner_summary || comboText(preflightFullAudit.next_action) }}</small>
+        <em v-for="item in (preflightFullAudit.blocked_keys || []).slice(0, 3)" :key="item">{{ comboText(item) }}</em>
+      </div>
+      <div v-if="preflightHandoffSummary?.artifact_path" class="preflight-full-audit">
+        <b>交接摘要</b>
+        <span>{{ comboArtifactName(preflightHandoffSummary.artifact_path) }} · {{ preflightHandoffSummary.line_count || 0 }} 行</span>
+        <small>{{ (preflightHandoffSummary.summary_preview || []).slice(0, 2).join(' · ') }}</small>
+      </div>
+      <div v-if="preflightCompletionAudit?.status" class="preflight-full-audit">
+        <b>{{ comboText(preflightCompletionAudit.status) }}</b>
+        <span>通过 {{ completionRatio.passed || 0 }} · 部分 {{ completionRatio.partial || 0 }} · 阻断 {{ completionRatio.blocked || 0 }} / {{ completionRatio.total || 0 }}</span>
+        <small>{{ (preflightCompletionAudit.blocked_keys || []).slice(0, 4).map(comboText).join(' · ') }}</small>
+      </div>
+      <div v-if="preflightGoalMatrix.status" class="preflight-goal-matrix">
+        <div>
+          <b>{{ comboText(preflightGoalMatrix.status) }}</b>
+          <span>已完成 {{ preflightGoalMatrix.passed_count || 0 }} · 阻断 {{ preflightGoalMatrix.blocked_count || 0 }} / {{ preflightGoalMatrix.total || 0 }}</span>
+          <small>{{ preflightGoalMatrix.next_action }}</small>
+        </div>
+        <span
+          v-for="item in preflightGoalItems.slice(0, 6)"
+          :key="item.key"
+          :class="{ passed: item.status === 'PASSED' }"
+        >
+          <b>{{ item.label || comboText(item.key) }}</b>
+          <em>{{ comboText(item.status) }}</em>
+          <small>{{ item.next_action }}</small>
+        </span>
+      </div>
+      <div v-if="preflightAcceptance.status" class="preflight-acceptance">
+        <div>
+          <b>{{ comboText(preflightAcceptance.status) }}</b>
+          <span>{{ preflightAcceptance.accepted_count || 0 }} 通过 · {{ preflightAcceptance.blocked_count || 0 }} 阻断</span>
+          <small>{{ preflightAcceptance.summary }}</small>
+        </div>
+        <span
+          v-for="item in preflightAcceptanceChecklist.slice(0, 6)"
+          :key="item.key"
+          :class="{ passed: item.passed }"
+        >
+          <b>{{ item.label || comboText(item.key) }}</b>
+          <em>{{ comboText(item.status) }}</em>
+          <small>{{ item.next_action }}</small>
+        </span>
+      </div>
+      <div v-if="preflightDrill.status" class="preflight-drill">
+        <b>{{ comboText(preflightDrill.status) }}</b>
+        <span>演练日 {{ preflightDrill.trade_date || productionPreflight.trade_date }} · 可确认 {{ preflightDrill.formally_confirmable_count || 0 }} / {{ preflightDrill.recommendation_count || 0 }} · 交易动作 {{ preflightDrill.all_trade_actions_blocked ? '全阻断' : '有开放' }}</span>
+        <small>{{ preflightDrill.note || '演练只读，不会自动下单。' }}</small>
+      </div>
+      <div v-if="preflightForwardGap.status" class="preflight-forward-gap">
+        <b>{{ comboText(preflightForwardGap.status) }}</b>
+        <span>到期 {{ preflightForwardGap.before_due_count || 0 }} · 成熟 {{ preflightForwardGap.matured_due_count || 0 }} · 待成熟 {{ preflightForwardGap.pending_due_count || 0 }}</span>
+        <small>
+          目标 {{ (preflightForwardGapProbe.target_symbols || []).join('、') || '—' }}
+          · 缺口日 {{ (preflightForwardGapProbe.target_dates || []).join('、') || '—' }}
+          · 日线状态 {{ comboText(preflightForwardGapProbe.daily_bar_availability?.status || 'UNKNOWN') }}
+          <template v-if="preflightForwardGapProbe.daily_bar_availability?.next_retry_after">
+            · 重试 {{ preflightForwardGapProbe.daily_bar_availability.next_retry_after }}
+          </template>
+          · 有效bar缺 {{ preflightForwardGapProbe.trade_observation_gap?.minimum_missing_observations || 0 }}-{{ preflightForwardGapProbe.trade_observation_gap?.maximum_missing_observations || 0 }}
+          · 区间兜底 {{ preflightForwardGapProbe.backfill_attempt?.range_fallback_completed || 0 }}/{{ preflightForwardGapProbe.backfill_attempt?.range_fallback_attempted || 0 }}
+          · 已查源 {{ (preflightForwardGapProbe.backfill_attempt?.attempted_sources || []).join('、') || '—' }}
+        </small>
+        <el-button size="small" plain :loading="forwardGapRefreshing" @click="refreshForwardGap">后置重试留档</el-button>
+      </div>
+      <div v-if="preflightPostReadyRetry.status" class="preflight-forward-gap">
+        <b>{{ comboText(preflightPostReadyRetry.status) }}</b>
+        <span>
+          probe {{ comboText(preflightPostReadyRetry.gap_probe_status) }}
+          · 成熟 {{ preflightPostReadyRetry.matured_due_count || 0 }}
+          · 待成熟 {{ preflightPostReadyRetry.pending_due_count || 0 }}
+          · 完成度 {{ comboText(preflightPostReadyRetry.completion_status) }}
+        </span>
+        <small>
+          {{ preflightPostReadyRetry.next_action || '等待后置重试结果。' }}
+          <template v-if="preflightPostReadyRetryPlan.scheduled_after">
+            · 下次 {{ preflightPostReadyRetryPlan.scheduled_after }}
+          </template>
+          <template v-if="preflightPostReadyRetryPlan.command">
+            · {{ preflightPostReadyRetryPlan.command }}
+          </template>
+        </small>
+      </div>
+      <div v-if="preflightForwardGapRows.length" class="preflight-forward-gap-detail">
+        <span v-for="row in preflightForwardGapRows" :key="`${row.symbol}-${row.signal_date}`">
+          <b>{{ row.symbol }} {{ row.name || '' }}</b>
+          <em>信号 {{ row.signal_date }} · 本地 {{ row.latest_symbol_date_after || '无' }}</em>
+          <small>已观察 {{ row.observation_count || 0 }} · 缺 {{ row.missing_observation_count || 0 }} 根有效bar · 已知剩余交易日 {{ row.known_remaining_trade_date_count || 0 }}</small>
+        </span>
+      </div>
+      <div v-if="preflightForwardGapActions.length" class="preflight-forward-gap-actions">
+        <span v-for="item in preflightForwardGapActions" :key="item.key" :class="{ ready: item.status === 'READY' }">
+          <b>{{ item.label || comboText(item.key) }}</b>
+          <em>{{ comboText(item.status) }}</em>
+          <small>{{ item.detail }}</small>
+        </span>
+      </div>
+      <div v-if="preflightForwardGapProbe.error_preview?.length" class="preflight-forward-gap-errors">
+        <span v-for="item in preflightForwardGapProbe.error_preview" :key="`${item.symbol}-${item.error}`">
+          {{ item.symbol }}：{{ item.error }}
+        </span>
+      </div>
+      <div class="preflight-reasons">
+        <span v-for="reason in (productionPreflight.reason_codes || []).slice(0, 6)" :key="reason">{{ comboText(reason) }}</span>
+      </div>
+      <div v-if="preflightPromotionRequirements.length" class="preflight-requirements">
+        <span v-for="item in preflightPromotionRequirements.slice(0, 6)" :key="item.key" :class="{ passed: item.passed }">
+          <b>{{ item.label || comboText(item.key) }}</b>
+          <em>{{ comboText(item.status) }}</em>
+          <small>{{ item.next_action }}</small>
+        </span>
+      </div>
+      <div class="preflight-cleanup">
+        <b>{{ comboText(preflightCleanupPlan.status) }}</b>
+        <span>旧组合 {{ preflightCleanupPlan.archived_research_candidate_count || 0 }} 个，仅归档隐藏，不物理删除审计证据。</span>
+        <small>{{ comboText(productionPreflight.next_action) }}</small>
+        <el-button size="small" plain :loading="cleanupArchiving" @click="archiveCleanupPlan">归档留档</el-button>
+      </div>
+      <div v-if="preflightCleanupPlan.items?.length" class="preflight-cleanup-items">
+        <span v-for="item in preflightCleanupPlan.items.slice(0, 3)" :key="item.candidate_key">
+          <b>{{ item.candidate_key }}</b>
+          <em>{{ comboText(item.cleanup_action) }} · {{ item.delete_allowed ? '可删除' : '禁止删除' }}</em>
+        </span>
+      </div>
+    </section>
+
     <section v-if="comboSleeves.length" class="combo-board glass-panel section-space">
       <div class="combo-head">
         <div><span>策略组合</span><h2>市场路由 {{ 中文(strategyCombo.current_route) }}</h2></div>
@@ -455,6 +927,98 @@ onMounted(load);
       <div class="today-combo-head">
         <div><span>今日研究组合</span><h2>{{ researchCombo.stock_sleeve_count ?? researchCombo.sleeve_count }} 条股票腿 · {{ researchCombo.cash_reserve_slots || 0 }} 个观望位</h2></div>
         <b>{{ researchCombo.stock_slots ?? researchCombo.total }} 股票槽 / {{ researchCombo.target_slots || 4 }} · {{ researchCombo.actionable }} 可等待 · {{ researchCombo.missed }} 已错过</b>
+      </div>
+      <div v-if="currentResearchComboCandidate.candidate_key" class="research-combo-candidate">
+        <header>
+          <div>
+            <span>PRODUCTION_CANDIDATE</span>
+            <b>{{ comboText(currentResearchComboCandidate.status) }}</b>
+          </div>
+          <p>{{ currentResearchComboCandidate.note || '仅用于 Daily Plan 研究展示、纸面跟踪和审计；不创建 thesis、position 或订单。' }}</p>
+        </header>
+        <div class="production-gate-strip">
+          <span>交易<b>{{ productionPromotionGate.can_trade ? '允许' : '禁止' }}</b></span>
+          <span>建仓<b>{{ productionPromotionGate.can_create_position ? '允许' : '禁止' }}</b></span>
+          <span>下单<b>{{ productionPromotionGate.can_place_order ? '允许' : '禁止' }}</b></span>
+          <span>门禁<b>{{ comboText(productionPromotionGate.status) }}</b></span>
+          <span>下一步<b>{{ comboText(productionPromotionGate.required_next_action) }}</b></span>
+        </div>
+        <div class="research-combo-candidate-grid">
+          <article v-for="item in visibleResearchComboCandidates" :key="item.data.candidate_key" :data-tone="item.tone">
+            <header>
+              <span>{{ item.role }} · {{ comboText(item.data.launch_scope) }}</span>
+              <b>{{ item.data.label || item.data.candidate_key }}</b>
+            </header>
+            <div class="research-combo-metrics">
+              <span>样本<b>{{ comboSampleCount(item.data) }} / {{ comboSignalDateCount(item.data) }}</b></span>
+              <span>胜率<b>{{ comboPercent(comboMetrics(item.data).managed_win_rate) }}</b></span>
+              <span>均收<b>{{ comboPercent(comboMetrics(item.data).managed_average_return) }}</b></span>
+              <span>日均<b>{{ comboPercent(comboMetrics(item.data).average_date_return) }}</b></span>
+              <span>最差日<b>{{ comboPercent(comboMetrics(item.data).worst_date_return) }}</b></span>
+              <span>最差MAE<b>{{ comboPercent(comboMetrics(item.data).worst_mae) }}</b></span>
+              <span>年度集中<b>{{ comboPercent(comboConcentration(item.data).max_year_share_pct) }}</b></span>
+              <span>同日TREND<b>{{ comboConcentration(item.data).dates_with_two_trend_count ?? '--' }}</b></span>
+            </div>
+            <div class="research-combo-flags">
+              <span v-for="flag in (item.data.blockers || item.data.review_flags || []).slice(0, 4)" :key="`${item.data.candidate_key}-${flag}`">{{ comboText(flag) }}</span>
+            </div>
+            <p>{{ comboText(item.data.next_action || item.data.decision?.primary_action || item.data.gate_tier) }}</p>
+          </article>
+        </div>
+        <div class="research-combo-audit">
+          <span>边界<b>{{ currentResearchComboCandidate.safe_to_trade ? '可交易' : '不可交易' }}</b><em>{{ currentResearchComboCandidate.forward_validation_eligible ? '可计正式前向' : '不计正式前向' }}</em></span>
+          <span>正式槽位<b>{{ currentResearchComboCandidate.formal_daily_plan_slots?.selected_stock_slots || 0 }} / {{ currentResearchComboCandidate.formal_daily_plan_slots?.target_slots || 0 }}</b><em>现金 {{ currentResearchComboCandidate.formal_daily_plan_slots?.cash_reserve_slots || 0 }}</em></span>
+          <span>审计文件<b>{{ comboArtifactName(currentResearchComboCandidate.audit_artifact) }}</b><em>{{ comboText(currentResearchComboCandidate.source) }}</em></span>
+          <span>复盘日<b>{{ currentResearchComboCandidate.paper_review_plan?.expected_review_date || '--' }}</b><em>{{ comboText(currentResearchComboCandidate.paper_review_plan?.source) }}</em></span>
+        </div>
+        <div v-if="currentResearchComboCandidate.failure_conditions?.length" class="research-combo-failures">
+          <span v-for="condition in currentResearchComboCandidate.failure_conditions.slice(0, 4)" :key="condition">
+            {{ comboFailureText(condition) }}
+          </span>
+        </div>
+        <div v-if="archivedResearchComboCandidates.length" class="archived-combo-strip">
+          <span>已归档旧组合</span>
+          <b v-for="candidate in archivedResearchComboCandidates.slice(0, 4)" :key="candidate.candidate_key">
+            {{ candidate.candidate_key }}
+          </b>
+        </div>
+      </div>
+      <div v-if="wyckoffFifthWatch.candidate_key" class="research-combo-candidate shadow-watch-panel">
+        <header>
+          <div>
+            <span>第五观察位</span>
+            <b>{{ comboText(wyckoffFifthWatch.status) }}</b>
+          </div>
+          <p>{{ wyckoffFifthWatch.note }}</p>
+        </header>
+        <div class="research-combo-metrics shadow-watch-metrics">
+          <span>观察样本<b>{{ wyckoffFifthWatch.metrics?.rows || 0 }} / {{ wyckoffFifthWatch.metrics?.signal_dates || 0 }}</b></span>
+          <span>胜率<b>{{ comboPercent(wyckoffFifthWatch.metrics?.win_rate_20d_pct) }}</b></span>
+          <span>均收<b>{{ comboPercent(wyckoffFifthWatch.metrics?.average_return_20d_pct) }}</b></span>
+          <span>最差收益<b>{{ comboPercent(wyckoffFifthWatch.metrics?.worst_return_20d_pct) }}</b></span>
+          <span>最差MAE<b>{{ comboPercent(wyckoffFifthWatch.metrics?.worst_mae_pct) }}</b></span>
+          <span>年度集中<b>{{ comboPercent(wyckoffFifthWatch.metrics?.top_year_share_pct) }}</b></span>
+        </div>
+        <div class="research-combo-audit">
+          <span>主组合<b>{{ wyckoffFifthWatch.base_combo_key || '--' }}</b><em>不替代</em></span>
+          <span>补位<b>{{ wyckoffFifthWatch.fills_capacity_slot ? '允许' : '禁止' }}</b><em>{{ comboText(wyckoffFifthWatch.decision?.primary_action) }}</em></span>
+          <span>交易<b>{{ wyckoffFifthWatch.safe_to_trade ? '允许' : '禁止' }}</b><em>{{ wyckoffFifthWatch.can_confirm_buy ? '可确认' : '不可确认' }}</em></span>
+          <span>审计文件<b>{{ comboArtifactName(wyckoffFifthWatch.source_artifact) }}</b><em>{{ comboText(wyckoffFifthWatch.source) }}</em></span>
+        </div>
+        <div class="research-combo-flags">
+          <span v-for="flag in (wyckoffFifthWatch.blockers || []).slice(0, 4)" :key="flag">{{ comboText(flag) }}</span>
+        </div>
+        <div class="table-wrap shadow-watch-table">
+          <el-table :data="wyckoffFifthWatchRows" size="small">
+            <el-table-column prop="signal_date" label="信号日" width="112" />
+            <el-table-column prop="symbol" label="股票" width="90" />
+            <el-table-column label="策略" min-width="150"><template #default="scope">{{ 中文(scope.row.strategy_key) }}</template></el-table-column>
+            <el-table-column prop="sector_group" label="行业组" min-width="100" />
+            <el-table-column label="分数" width="80" align="right"><template #default="scope">{{ 数值(scope.row.score, 1) }}</template></el-table-column>
+            <el-table-column label="20日" width="88" align="right"><template #default="scope">{{ comboPercent(scope.row.return_20d) }}</template></el-table-column>
+            <el-table-column label="MAE" width="88" align="right"><template #default="scope">{{ comboPercent(scope.row.mae_pct) }}</template></el-table-column>
+          </el-table>
+        </div>
       </div>
       <div v-if="comboStatus.status" class="portfolio-status" :class="{ action: comboStatus.readiness === 'ACTION_REQUIRED' }">
         <span>{{ 中文(comboStatus.status) }}</span>
@@ -678,7 +1242,14 @@ onMounted(load);
           </span>
         </div>
         <p>{{ 中文文本(item.reasons_json?.slice(0, 2).join(' · ') || '等待策略证据完善') }}</p>
-        <footer><el-button @click="show(item)">查看证据</el-button><el-button type="primary" :disabled="!canConfirmBuy(item)" @click="openBuy(item)">确认已买入</el-button></footer>
+        <footer>
+          <el-button @click="show(item)">查看证据</el-button>
+          <el-tooltip :content="tradeGateScopeText(item) || tradeBlockedReason(item) || '仅记录人工真实成交，不自动下单'" placement="top">
+            <el-button type="primary" :disabled="!canConfirmBuy(item)" @click="openBuy(item)">
+              {{ tradeBlockedReason(item) || '记录真实成交' }}
+            </el-button>
+          </el-tooltip>
+        </footer>
       </article>
     </div>
     <section v-else class="compact-empty glass-panel">
@@ -723,7 +1294,7 @@ onMounted(load);
             <el-table-column prop="name" label="名称" min-width="120" />
             <el-table-column label="策略" min-width="180"><template #default="scope">{{ 中文(scope.row.strategy_key) }}</template></el-table-column>
             <el-table-column label="分数" width="90" align="right"><template #default="scope">{{ 数值(scope.row.score, 1) }}</template></el-table-column>
-            <el-table-column label="说明" min-width="300"><template #default="scope">{{ 中文文本((scope.row.counter_evidence_json || []).slice(-1)[0] || '纸面观察样本不能确认买入') }}</template></el-table-column>
+            <el-table-column label="说明" min-width="300"><template #default="scope">{{ 中文文本((scope.row.counter_evidence_json || []).slice(-1)[0] || '测试系统观察样本；仅在已真实成交后记录') }}</template></el-table-column>
           </el-table>
         </div>
       </el-collapse-transition>
@@ -786,6 +1357,73 @@ onMounted(load);
 .window-chip.actionability span:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .window-chip.actionability.no_snapshot,.window-chip.actionability.missed{color:#92400e;background:rgba(245,158,11,.12)}
 .window-chip.actionability.triggerable,.window-chip.actionability.recommended{color:#047857;background:rgba(16,185,129,.11)}
+.production-preflight{display:grid;gap:10px;padding:14px;border:1px solid rgba(14,165,233,.22)}
+.production-preflight.blocked{border-color:rgba(245,158,11,.32);background:linear-gradient(135deg,var(--aq-surface),rgba(245,158,11,.08))}
+.preflight-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.preflight-head span{color:var(--aq-primary);font-size:10px;font-weight:800;letter-spacing:.12em}
+.preflight-head h2{margin:3px 0;font-size:18px}
+.preflight-head p{margin:0;color:var(--aq-text-muted);font-size:12px}
+.preflight-actions{display:grid;grid-template-columns:auto minmax(180px,260px);gap:6px;align-items:center;justify-content:end}
+.preflight-actions>small{min-width:0;overflow:hidden;color:var(--aq-text-muted);font-size:10px;text-align:right;text-overflow:ellipsis;white-space:nowrap}
+.preflight-secondary-actions{grid-column:1/-1;display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap}
+.preflight-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.preflight-grid span{min-width:0;padding:8px;border-radius:8px;background:var(--aq-surface-subtle);color:var(--aq-text-muted);font-size:10px}
+.preflight-grid b{display:block;overflow:hidden;margin-top:2px;color:var(--aq-text);font-size:12px;text-overflow:ellipsis;white-space:nowrap}
+.preflight-full-audit{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(180px,1.4fr) auto auto auto;gap:8px;align-items:center;padding:8px;border:1px solid rgba(14,165,233,.22);border-radius:8px;background:rgba(14,165,233,.08);font-size:11px}
+.preflight-full-audit b{color:#0369a1}
+.preflight-full-audit span,.preflight-full-audit small{min-width:0;overflow:hidden;color:var(--aq-text-muted);text-overflow:ellipsis;white-space:nowrap}
+.preflight-full-audit em{padding:4px 6px;border-radius:8px;background:rgba(245,158,11,.13);color:#92400e;font-size:10px;font-style:normal;font-weight:850;white-space:nowrap}
+.preflight-goal-matrix{display:grid;grid-template-columns:1.2fr repeat(3,minmax(0,1fr));gap:6px}
+.preflight-goal-matrix>div,.preflight-goal-matrix>span{min-width:0;padding:8px;border-radius:8px;background:rgba(245,158,11,.09);color:#92400e;font-size:10px}
+.preflight-goal-matrix>div{border:1px solid rgba(245,158,11,.24)}
+.preflight-goal-matrix>span.passed{color:#047857;background:rgba(16,185,129,.1)}
+.preflight-goal-matrix b,.preflight-goal-matrix em,.preflight-goal-matrix small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.preflight-goal-matrix b{color:var(--aq-text-secondary);font-size:11px}
+.preflight-goal-matrix em{margin-top:2px;font-style:normal;font-weight:850}
+.preflight-goal-matrix small{margin-top:2px;color:var(--aq-text-muted)}
+.preflight-acceptance{display:grid;grid-template-columns:1.2fr repeat(3,minmax(0,1fr));gap:6px}
+.preflight-acceptance>div,.preflight-acceptance>span{min-width:0;padding:8px;border-radius:8px;background:rgba(245,158,11,.09);color:#92400e;font-size:10px}
+.preflight-acceptance>div{border:1px solid rgba(245,158,11,.24)}
+.preflight-acceptance>span.passed{color:#047857;background:rgba(16,185,129,.1)}
+.preflight-acceptance b,.preflight-acceptance em,.preflight-acceptance small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.preflight-acceptance b{color:var(--aq-text-secondary);font-size:11px}
+.preflight-acceptance em{margin-top:2px;font-style:normal;font-weight:850}
+.preflight-acceptance small{margin-top:2px;color:var(--aq-text-muted)}
+.preflight-drill{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px;align-items:center;padding:8px;border-radius:8px;border:1px solid rgba(245,158,11,.22);background:rgba(245,158,11,.08);font-size:11px}
+.preflight-drill b{color:#92400e}
+.preflight-drill span,.preflight-drill small{min-width:0;overflow:hidden;color:var(--aq-text-muted);text-overflow:ellipsis;white-space:nowrap}
+.preflight-forward-gap{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto;gap:8px;align-items:center;padding:8px;border-radius:8px;border:1px solid rgba(239,68,68,.2);background:rgba(239,68,68,.07);font-size:11px}
+.preflight-forward-gap b{color:#991b1b}
+.preflight-forward-gap span,.preflight-forward-gap small{min-width:0;overflow:hidden;color:var(--aq-text-muted);text-overflow:ellipsis;white-space:nowrap}
+.preflight-forward-gap .el-button{justify-self:end}
+.preflight-forward-gap-detail,.preflight-forward-gap-actions{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.preflight-forward-gap-detail span,.preflight-forward-gap-actions span{min-width:0;padding:7px;border-radius:8px;border:1px solid rgba(239,68,68,.16);background:rgba(239,68,68,.06);font-size:10px}
+.preflight-forward-gap-actions span{border-color:rgba(245,158,11,.22);background:rgba(245,158,11,.08)}
+.preflight-forward-gap-actions span.ready{border-color:rgba(16,185,129,.22);background:rgba(16,185,129,.08)}
+.preflight-forward-gap-detail b,.preflight-forward-gap-detail em,.preflight-forward-gap-detail small,.preflight-forward-gap-actions b,.preflight-forward-gap-actions em,.preflight-forward-gap-actions small{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.preflight-forward-gap-detail b,.preflight-forward-gap-actions b{color:var(--aq-text);font-size:11px}
+.preflight-forward-gap-detail em,.preflight-forward-gap-actions em{margin-top:2px;color:var(--aq-text-muted);font-style:normal}
+.preflight-forward-gap-detail small,.preflight-forward-gap-actions small{margin-top:2px;color:var(--aq-text-muted)}
+.preflight-forward-gap-errors{display:flex;flex-wrap:wrap;gap:6px}
+.preflight-forward-gap-errors span{padding:5px 7px;border-radius:8px;background:rgba(239,68,68,.1);color:#991b1b;font-size:10px;font-weight:800}
+.preflight-reasons{display:flex;flex-wrap:wrap;gap:6px}
+.preflight-reasons span{padding:5px 7px;border-radius:8px;color:#92400e;background:rgba(245,158,11,.12);font-size:10px;font-weight:800}
+.preflight-requirements{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.preflight-requirements span{min-width:0;padding:8px;border-radius:8px;color:#92400e;background:rgba(245,158,11,.1);font-size:10px}
+.preflight-requirements span.passed{color:#047857;background:rgba(16,185,129,.1)}
+.preflight-requirements b,.preflight-requirements em,.preflight-requirements small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.preflight-requirements b{color:var(--aq-text-secondary);font-size:11px}
+.preflight-requirements em{margin-top:2px;font-style:normal;font-weight:850}
+.preflight-requirements small{margin-top:2px;color:var(--aq-text-muted)}
+.preflight-cleanup{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;gap:8px;align-items:center;padding:8px;border-radius:8px;background:rgba(15,23,42,.04);font-size:11px}
+.preflight-cleanup b{color:#0369a1}
+.preflight-cleanup span,.preflight-cleanup small{min-width:0;overflow:hidden;color:var(--aq-text-muted);text-overflow:ellipsis;white-space:nowrap}
+.preflight-cleanup .el-button{justify-self:end}
+.preflight-cleanup-items{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.preflight-cleanup-items span{min-width:0;padding:7px;border-radius:8px;background:rgba(100,116,139,.08);font-size:10px}
+.preflight-cleanup-items b,.preflight-cleanup-items em{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.preflight-cleanup-items b{color:var(--aq-text-secondary)}
+.preflight-cleanup-items em{margin-top:2px;color:var(--aq-text-muted);font-style:normal}
 .manual-trade-audit{display:grid;gap:4px;margin-bottom:14px;padding:10px;border-radius:10px;color:#92400e;background:rgba(245,158,11,.1)}
 .manual-trade-audit b,.manual-trade-audit span{font-size:12px;font-weight:800}
 .manual-trade-audit small{color:var(--aq-text-muted);font-size:11px;line-height:1.45}
@@ -798,5 +1436,33 @@ onMounted(load);
 @media(max-width:760px){.combo-head{align-items:flex-start;flex-direction:column}.combo-grid,.combo-progress,.allocation-sleeves,.allocation-evidence{grid-template-columns:1fr}.allocation-head{grid-template-columns:1fr}.allocation-head em{white-space:normal}.sleeve-watch{grid-template-columns:1fr}.sleeve-watch em,.portfolio-status em,.iteration-queue em,.mature-plan em{white-space:normal}.portfolio-status,.iteration-queue,.mature-plan{align-items:flex-start;flex-direction:column}}
 @media(max-width:760px){.section-actions{align-items:flex-start;flex-direction:column;text-align:left}}
 @media(max-width:760px){.execution-audit-strip{align-items:flex-start;flex-direction:column}.execution-audit-strip em{white-space:normal}}
+@media(max-width:760px){.preflight-head{flex-direction:column}.preflight-actions{justify-content:flex-start;grid-template-columns:1fr}.preflight-actions>small{text-align:left;white-space:normal}.preflight-secondary-actions{justify-content:flex-start}.preflight-grid{grid-template-columns:1fr 1fr}.preflight-acceptance,.preflight-goal-matrix,.preflight-requirements,.preflight-forward-gap-detail,.preflight-forward-gap-actions{grid-template-columns:1fr}.preflight-drill,.preflight-forward-gap,.preflight-cleanup,.preflight-full-audit{grid-template-columns:1fr}.preflight-forward-gap .el-button,.preflight-cleanup .el-button{justify-self:start}.preflight-drill span,.preflight-drill small,.preflight-forward-gap span,.preflight-forward-gap small,.preflight-cleanup span,.preflight-cleanup small,.preflight-acceptance small,.preflight-goal-matrix small,.preflight-full-audit span,.preflight-full-audit small,.preflight-forward-gap-detail b,.preflight-forward-gap-detail em,.preflight-forward-gap-detail small,.preflight-forward-gap-actions b,.preflight-forward-gap-actions em,.preflight-forward-gap-actions small{white-space:normal}.preflight-cleanup-items{grid-template-columns:1fr}}
 .today-sleeve .cash-boundary{margin-top:6px;color:var(--aq-text-muted);font-size:11px;font-weight:700}
+.research-combo-candidate{display:grid;gap:10px;margin-bottom:12px;padding:12px;border:1px solid rgba(14,165,233,.24);border-radius:10px;background:rgba(14,165,233,.06)}
+.research-combo-candidate>header{display:grid;grid-template-columns:minmax(220px,.6fr) 1fr;gap:12px;align-items:start}
+.research-combo-candidate>header span{display:block;color:#0369a1;font-size:10px;font-weight:900;letter-spacing:.08em}
+.research-combo-candidate>header b{display:block;margin-top:3px;color:var(--aq-text);font-size:15px}
+.research-combo-candidate>header p{margin:0;color:var(--aq-text-muted);font-size:12px;line-height:1.45;text-align:right}
+.research-combo-candidate-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.research-combo-candidate-grid article{min-width:0;padding:11px;border:1px solid rgba(14,165,233,.2);border-radius:8px;background:var(--aq-surface)}
+.research-combo-candidate-grid article[data-tone="backup"]{border-color:rgba(245,158,11,.24);background:rgba(245,158,11,.06)}
+.research-combo-candidate-grid article[data-tone="rollback"]{border-color:rgba(100,116,139,.24);background:rgba(100,116,139,.06)}
+.research-combo-candidate-grid header{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:8px}
+.research-combo-candidate-grid header span{color:var(--aq-text-muted);font-size:10px;font-weight:850;white-space:nowrap}
+.research-combo-candidate-grid header b{min-width:0;overflow:hidden;color:var(--aq-text);font-size:13px;text-align:right;text-overflow:ellipsis;white-space:nowrap}
+.research-combo-metrics,.research-combo-audit,.production-gate-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.production-gate-strip{grid-template-columns:repeat(5,minmax(0,1fr))}
+.research-combo-metrics span,.research-combo-audit span,.production-gate-strip span{min-width:0;overflow:hidden;padding:7px;border-radius:8px;background:var(--aq-surface-subtle);color:var(--aq-text-muted);font-size:10px;text-overflow:ellipsis;white-space:nowrap}
+.production-gate-strip span{border:1px solid rgba(245,158,11,.24);background:rgba(245,158,11,.08);color:#92400e}
+.research-combo-metrics b,.research-combo-audit b,.production-gate-strip b{display:block;margin-top:2px;color:var(--aq-text);font-size:12px}
+.research-combo-audit em{display:block;overflow:hidden;margin-top:2px;color:var(--aq-text-muted);font-style:normal;text-overflow:ellipsis;white-space:nowrap}
+.research-combo-flags,.research-combo-failures{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
+.research-combo-flags span,.research-combo-failures span{padding:5px 7px;border-radius:8px;background:rgba(245,158,11,.12);color:#92400e;font-size:10px;font-weight:850}
+.research-combo-candidate-grid p{margin:8px 0 0;color:var(--aq-text-secondary);font-size:11px;line-height:1.45}
+.research-combo-failures{margin-top:0}
+.research-combo-failures span{background:rgba(15,23,42,.05);color:var(--aq-text-secondary)}
+.archived-combo-strip{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px;border-radius:8px;background:rgba(100,116,139,.08)}
+.archived-combo-strip span{color:var(--aq-text-muted);font-size:10px;font-weight:850}
+.archived-combo-strip b{max-width:260px;overflow:hidden;padding:5px 7px;border-radius:7px;background:rgba(100,116,139,.12);color:var(--aq-text-secondary);font-size:10px;text-overflow:ellipsis;white-space:nowrap}
+@media(max-width:900px){.research-combo-candidate>header,.research-combo-candidate-grid,.research-combo-metrics,.research-combo-audit,.production-gate-strip{grid-template-columns:1fr}.research-combo-candidate>header p{text-align:left}.research-combo-candidate-grid header{display:block}.research-combo-candidate-grid header b{display:block;margin-top:4px;text-align:left;white-space:normal}.research-combo-metrics span,.research-combo-audit span,.production-gate-strip span{white-space:normal}}
 </style>

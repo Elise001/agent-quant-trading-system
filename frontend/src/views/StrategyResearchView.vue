@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
-import { backfillStrategyResearch, getResearchReadiness, getStrategyComboAllocationEvidence, getStrategyComplementarity, getStrategyResearch, getStrategyResearchDailyPlanBridge, getStrategyRouteResearch } from '../api/core';
+import { backfillStrategyResearch, getStrategyComboAllocationEvidence, getStrategyResearchWorkbench } from '../api/core';
 import { 中文, 百分比 } from '../utils/chinese';
 
 const strategies = ref<any[]>([]);
 const routes = ref<any[]>([]);
 const complementarity = ref<any>(null);
 const dailyPlanCombo = ref<any>(null);
+const currentResearchComboCandidate = ref<any>(null);
 const actionPlan = ref<any>(null);
 const sampleAcquisitionPlan = ref<any>(null);
 const maturePreview = ref<any>(null);
@@ -17,11 +18,10 @@ const trialRecommendations = ref<any[]>([]);
 const backfilling = ref(false);
 const allocationLoading = ref(false);
 const readiness = ref<any>(null);
-const strategiesLoading = ref(false);
-const routeLoading = ref(false);
-const complementLoading = ref(false);
-const readinessLoading = ref(false);
+const initialLoading = ref(false);
 const refreshing = ref(false);
+const activeWorkbenchTab = ref('trials');
+const activeEvidenceTab = ref('samples');
 const loadErrors = ref<Record<string, string>>({});
 
 const overview = computed(() => ({
@@ -32,55 +32,47 @@ const overview = computed(() => ({
   publishReady: strategies.value.filter(item => item.publish_gate === 'PASSED').length
 }));
 
-async function load(refresh = false) {
-  strategiesLoading.value = true;
-  routeLoading.value = true;
-  complementLoading.value = true;
-  readinessLoading.value = true;
-  const errors: Record<string, string> = {};
-  if (refresh) {
-    try {
-      await getStrategyResearch({ summary: true, refresh: true });
-    } catch (error: any) {
-      errors.strategies = error?.response?.data?.detail || error?.message || '策略种子刷新失败';
-    }
-  }
-  const [strategyResult, routeResult, complementResult, readinessResult, bridgeResult] = await Promise.allSettled([
-    getStrategyResearch({ summary: true }),
-    getStrategyRouteResearch(),
-    getStrategyComplementarity(),
-    getResearchReadiness(),
-    getStrategyResearchDailyPlanBridge()
-  ]);
-  if (strategyResult.status === 'fulfilled') strategies.value = strategyResult.value || [];
-  else errors.strategies = strategyResult.reason?.response?.data?.detail || strategyResult.reason?.message || '策略研究摘要接口超时';
-  if (routeResult.status === 'fulfilled') routes.value = routeResult.value || [];
-  else errors.routes = routeResult.reason?.response?.data?.detail || routeResult.reason?.message || '市场路由接口超时';
-  if (complementResult.status === 'fulfilled') complementarity.value = complementResult.value || null;
-  else errors.complementarity = complementResult.reason?.response?.data?.detail || complementResult.reason?.message || '互补性接口超时';
-  if (readinessResult.status === 'fulfilled') readiness.value = readinessResult.value || null;
-  else errors.readiness = readinessResult.reason?.response?.data?.detail || readinessResult.reason?.message || '研究门禁接口超时';
-  if (bridgeResult.status === 'fulfilled') {
-    dailyPlanCombo.value = bridgeResult.value.daily_plan_combo || null;
-    actionPlan.value = bridgeResult.value.action_plan || null;
-    sampleAcquisitionPlan.value = bridgeResult.value.sample_acquisition_plan || null;
-    maturePreview.value = bridgeResult.value.mature_preview || null;
-    iterationBacklog.value = bridgeResult.value.iteration_backlog || [];
-    trialRecommendations.value = bridgeResult.value.trial_recommendations || [];
-  } else {
-    errors.daily_plan_combo = bridgeResult.reason?.response?.data?.detail || bridgeResult.reason?.message || '今日计划组合桥接口超时';
-  }
-  loadErrors.value = errors;
-  strategiesLoading.value = false;
-  routeLoading.value = false;
-  complementLoading.value = false;
-  readinessLoading.value = false;
+const showInitialLoading = computed(() => initialLoading.value && !strategies.value.length);
+const contentLoading = computed(() => initialLoading.value || refreshing.value);
+
+function applyWorkbenchPayload(payload: any) {
+  strategies.value = payload?.strategies || [];
+  routes.value = payload?.routes || [];
+  complementarity.value = payload?.complementarity || null;
+  readiness.value = payload?.readiness || null;
+  dailyPlanCombo.value = payload?.daily_plan_combo || null;
+  currentResearchComboCandidate.value = payload?.current_research_combo_candidate || payload?.daily_plan_combo?.current_research_combo_candidate || null;
+  actionPlan.value = payload?.action_plan || null;
+  sampleAcquisitionPlan.value = payload?.sample_acquisition_plan || null;
+  maturePreview.value = payload?.mature_preview || null;
+  iterationBacklog.value = payload?.iteration_backlog || [];
+  trialRecommendations.value = payload?.trial_recommendations || [];
+  loadErrors.value = payload?.errors || {};
 }
+
+async function load(refresh = false, showInitial = !refresh) {
+  if (showInitial) initialLoading.value = true;
+  try {
+    applyWorkbenchPayload(await getStrategyResearchWorkbench(refresh));
+  } catch (error: any) {
+    loadErrors.value = {
+      workbench: error?.response?.data?.detail || error?.message || '策略研究室读取失败',
+    };
+  } finally {
+    if (showInitial) initialLoading.value = false;
+  }
+}
+
+const productionPromotionGate = computed(() => currentResearchComboCandidate.value?.production_promotion_gate || {});
+const comboReviewFlags = computed(() => {
+  const current = currentResearchComboCandidate.value || {};
+  return (current.blockers || current.review_flags || []).slice(0, 4);
+});
 
 async function refreshResearchReads() {
   refreshing.value = true;
   try {
-    await load(true);
+    await load(false, false);
     if (Object.keys(loadErrors.value).length) ElMessage.warning('研究摘要已刷新，部分慢接口稍后再试');
     else ElMessage.success('研究摘要已刷新');
   } finally {
@@ -188,6 +180,105 @@ function 核心指标(item: any) {
   return item?.metrics || {};
 }
 
+function comboMetrics(candidate: any) {
+  return candidate?.metrics || candidate?.slot_review?.metrics || {};
+}
+
+function comboConcentration(candidate: any) {
+  return candidate?.concentration_warning || candidate?.slot_review?.concentration_warning || {};
+}
+
+function comboSampleCount(candidate: any) {
+  const metrics = comboMetrics(candidate);
+  return metrics.selected_sample_count ?? metrics.sample_count ?? candidate?.selected_sample_count ?? candidate?.sample_count ?? 0;
+}
+
+function comboSignalDateCount(candidate: any) {
+  const metrics = comboMetrics(candidate);
+  return metrics.signal_date_count ?? candidate?.signal_date_count ?? 0;
+}
+
+function comboPercent(value: any, digits = 1) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return '--';
+  return `${Number(value).toFixed(digits)}%`;
+}
+
+function comboText(value: any) {
+  const key = String(value || '');
+  const labels: Record<string, string> = {
+    PRODUCTION_CANDIDATE: '生产候选',
+    RESEARCH_PAPER_ONLY: '仅纸面研究',
+    RESEARCH_PAPER_ONLY_VISIBLE: '研究面可见',
+    PRODUCTION_CANDIDATE_GATED: '生产候选待门禁',
+    BLOCKED_FORMAL_GATE: '正式门禁未通过',
+    USE_AS_PRODUCTION_CANDIDATE_ONLY_AFTER_FORMAL_GATE_AND_MANUAL_CONFIRMATION: '门禁通过且人工确认后使用',
+    RUN_DAILY_PLAN_AND_MANUALLY_CONFIRM_ONLY_AFTER_FORMAL_GATE_PASSES: '运行今日计划，门禁通过后人工确认',
+    ARCHIVED_RESEARCH_EVIDENCE: '已归档研究证据',
+    TRIAL_NOT_FORMAL_FORWARD: '不计正式前向',
+    KEEP_VISIBLE_AND_AUDIT_CONCENTRATION_OR_SWITCH_TO_BACKUP: '保留审计，必要时切备选',
+    CONCENTRATION_REVIEW_REQUIRED: '集中度复核',
+    MAX_YEAR_SHARE_GE_45: '年度集中偏高',
+    PAPER_COMBO_REVIEW_REQUIRED: '纸面组合复核',
+    LEFT_TAIL_REVIEW_REQUIRED: '左尾复核',
+    CONTEXT_SOURCE_PIVOT_REVIEW_REQUIRED: '语境源切换复核',
+    CONTEXT_SOURCE_NON_DILUTIVE: '语境源未稀释主线',
+    CONTEXT_SOURCE_LEAVE_ONE_PASS_5_OF_7: '留一复核 5/7 通过',
+    MANY_DATES_WITH_TWO_TREND: '同日 TREND 偏多',
+    RESEARCH_PAPER_ONLY_BOUNDARY: '纸面边界',
+    PRIMARY_150_90_NUMERIC_PASS_CONCENTRATION_REVIEW: '150/90 数值通过，集中度待审',
+    BACKUP_157_90_CONCENTRATION_MITIGATION_REVIEW: '157/90 风险缓解备选',
+    SHOW_IN_DAILY_PLAN_RESEARCH_PREVIEW_WITH_CONCENTRATION_AUDIT: '在 Daily Plan 研究面展示并审计集中度',
+    KEEP_AS_BACKUP_IF_PRIMARY_CONCENTRATION_OR_LEFT_TAIL_BLOCKS: '主选被阻断时保留为备选',
+    DAILY_PLAN_RESEARCH_PREVIEW_AUDIT: 'Daily Plan 研究预览审计',
+    DAILY_PLAN_RESEARCH_PIVOT_AUDIT: 'Daily Plan 研究切换审计',
+  };
+  return labels[key] || key.replace(/_/g, ' ');
+}
+
+function comboDisplayName(candidate: any) {
+  if (candidate?.label) return candidate.label;
+  const key = String(candidate?.candidate_key || '');
+  const labels: Record<string, string> = {
+    trend_ex_cyclical_combo_context_source_163_93_v1: '趋势轮动 163/93 生产候选',
+    trend_ex_cyclical_combo_mitigation_157_90_v1: '趋势轮动 157/90 风险缓解备选',
+    trend_ex_cyclical_combo_remove_one_156_89_v1: '趋势轮动 156/89 分散化旧证据',
+    trend_ex_cyclical_combo_primary_150_90_v1: '趋势轮动 150/90 旧主线证据',
+  };
+  if (labels[key]) return labels[key];
+  return key ? comboText(key) : '当前生产候选';
+}
+
+function comboFailureText(value: any) {
+  const key = String(value || '');
+  const labels: Record<string, string> = {
+    downgrade_if_max_year_share_stays_ge_45pct_without_new_diversifying_evidence: '年度集中仍>=45%且没有分散证据',
+    downgrade_if_left_tail_breaks_worst_date_minus8_or_worst_mae_minus22_research_floor: '左尾跌破 worst date -8 或 MAE -22',
+    downgrade_if_trade_win_or_average_return_falls_below_primary_combo_baseline: '胜率或均收低于主选基线',
+    switch_to_backup_or_stronger_combo_after_two_non_improving_combo_level_reviews: '两轮组合级无改善则切备选/更强组合',
+    downgrade_if_context_left_tail_breaks_worst_date_minus8_or_worst_mae_minus22_research_floor: '语境源左尾跌破 -8 日度或 -22 MAE 研究底线',
+    downgrade_if_context_trade_win_trade_avg_or_date_avg_falls_below_156_89_baseline: '胜率、交易均收或日期均收低于 156/89 基线',
+    downgrade_if_context_max_year_share_returns_to_ge_45pct: '年度集中度回到 45% 以上',
+    switch_to_156_89_or_rollback_if_context_source_identity_robustness_breaks: '语境源稳健性失效则回切 156/89 或回滚候选',
+  };
+  return labels[key] || comboText(key);
+}
+
+function comboArtifactName(path: any) {
+  if (!path) return '--';
+  const parts = String(path).split(/[\\/]/);
+  return parts[parts.length - 1] || String(path);
+}
+
+function comboArtifactShortName(path: any) {
+  const name = comboArtifactName(path);
+  const labels: Record<string, string> = {
+    'daily_plan_research_surface_trend_ex_cyclical_combo_20260630.json': '研究面审计 0630',
+    'trend_ex_cyclical_156_89_context_pivot_audit_20260630.json': '语境切换审计 0630',
+    'trend_ex_cyclical_combo_pivot_audit_20260630.json': '组合切换审计 0630',
+  };
+  return labels[name] || name;
+}
+
 onMounted(load);
 </script>
 
@@ -205,9 +296,11 @@ onMounted(load);
       </div>
     </section>
 
-    <section v-if="Object.keys(loadErrors).length" class="load-errors section-space"><span v-for="(message,key) in loadErrors" :key="key">{{ message }}</span></section>
+    <div class="research-content section-space">
+    <div v-if="contentLoading" class="content-loading-mask"><span>研究摘要刷新中</span></div>
+    <section v-if="Object.keys(loadErrors).length" class="load-errors"><span v-for="(message,key) in loadErrors" :key="key">{{ message }}</span></section>
 
-    <section class="evidence-band glass-panel section-space" v-loading="strategiesLoading">
+    <section class="evidence-band glass-panel">
       <div><span>成熟历史回放</span><strong>{{ overview.replay }}</strong><small>多周期结果已知</small></div>
       <div><span>路径退出样本</span><strong>{{ overview.managed }}</strong><small>按止盈止损与时间退出</small></div>
       <div><span>影子运行就绪</span><strong>{{ overview.shadowReady }} / {{ strategies.length }}</strong><small>样本、股票、时间均达标</small></div>
@@ -231,88 +324,86 @@ onMounted(load);
         <span>边界<b>{{ 中文(dailyPlanCombo.observation_status) }}</b></span>
       </div>
     </section>
+    <section v-if="currentResearchComboCandidate?.candidate_key" class="research-combo-candidate glass-panel section-space">
+      <header>
+        <div>
+          <span>生产候选</span>
+          <b>{{ comboDisplayName(currentResearchComboCandidate) }}</b>
+        </div>
+        <p>正式门禁未通过；仅研究展示，不交易、不建仓、不下单。</p>
+      </header>
+      <div class="production-gate-strip">
+        <span>交易<b>{{ productionPromotionGate.can_trade ? '允许' : '禁止' }}</b></span>
+        <span>建仓<b>{{ productionPromotionGate.can_create_position ? '允许' : '禁止' }}</b></span>
+        <span>下单<b>{{ productionPromotionGate.can_place_order ? '允许' : '禁止' }}</b></span>
+        <span>门禁<b>{{ comboText(productionPromotionGate.status) }}</b></span>
+        <span>下一步<b>{{ productionPromotionGate.can_trade ? '人工确认' : '等待门禁' }}</b></span>
+      </div>
+      <div class="research-combo-metrics compact">
+        <span>样本<b>{{ comboSampleCount(currentResearchComboCandidate) }} / {{ comboSignalDateCount(currentResearchComboCandidate) }}</b></span>
+        <span>胜率<b>{{ comboPercent(comboMetrics(currentResearchComboCandidate).managed_win_rate) }}</b></span>
+        <span>均收<b>{{ comboPercent(comboMetrics(currentResearchComboCandidate).managed_average_return) }}</b></span>
+        <span>日均<b>{{ comboPercent(comboMetrics(currentResearchComboCandidate).average_date_return) }}</b></span>
+        <span>最差日<b>{{ comboPercent(comboMetrics(currentResearchComboCandidate).worst_date_return) }}</b></span>
+        <span>最差MAE<b>{{ comboPercent(comboMetrics(currentResearchComboCandidate).worst_mae) }}</b></span>
+        <span>年度集中<b>{{ comboPercent(comboConcentration(currentResearchComboCandidate).max_year_share_pct) }}</b></span>
+        <span>同日TREND<b>{{ comboConcentration(currentResearchComboCandidate).dates_with_two_trend_count ?? '--' }}</b></span>
+      </div>
+      <div v-if="comboReviewFlags.length" class="research-combo-flags compact">
+        <span v-for="flag in comboReviewFlags" :key="flag">{{ comboText(flag) }}</span>
+      </div>
+      <div class="research-combo-audit">
+        <span>边界<b>{{ currentResearchComboCandidate.safe_to_trade ? '可交易' : '不可交易' }}</b><em>{{ currentResearchComboCandidate.forward_validation_eligible ? '可计正式前向' : '不计正式前向' }}</em></span>
+        <span>正式槽位<b>{{ currentResearchComboCandidate.formal_daily_plan_slots?.selected_stock_slots || 0 }} / {{ currentResearchComboCandidate.formal_daily_plan_slots?.target_slots || 0 }}</b><em>现金 {{ currentResearchComboCandidate.formal_daily_plan_slots?.cash_reserve_slots || 0 }}</em></span>
+        <span>审计文件<b>{{ comboArtifactShortName(currentResearchComboCandidate.audit_artifact) }}</b><em>{{ comboText(currentResearchComboCandidate.source) }}</em></span>
+        <span>复盘日<b>{{ currentResearchComboCandidate.paper_review_plan?.expected_review_date || '--' }}</b><em>{{ comboText(currentResearchComboCandidate.paper_review_plan?.source) }}</em></span>
+      </div>
+    </section>
+    <section class="workbench-tabs section-space">
+      <div class="research-tabs" role="tablist" aria-label="策略研究室明细">
+        <button type="button" :class="{ active: activeWorkbenchTab === 'trials' }" @click="activeWorkbenchTab = 'trials'">试样</button>
+        <button type="button" :class="{ active: activeWorkbenchTab === 'evidence' }" @click="activeWorkbenchTab = 'evidence'">证据</button>
+        <button type="button" :class="{ active: activeWorkbenchTab === 'routes' }" @click="activeWorkbenchTab = 'routes'">路径</button>
+        <button type="button" :class="{ active: activeWorkbenchTab === 'strategies' }" @click="activeWorkbenchTab = 'strategies'">策略明细</button>
+      </div>
+      <div class="research-tab-body">
+        <section v-show="activeWorkbenchTab === 'trials'" class="tab-panel">
     <section v-if="trialRecommendations.length" class="trial-recommendations glass-panel section-space">
       <header>
         <div>
           <span>今日计划荐股</span>
-          <b>{{ trialRecommendations.length }} 个 research trial</b>
+          <b>{{ trialRecommendations.length }} 个研究试样</b>
         </div>
-        <p>来自 fast bridge 的已保存今日计划试样，展示入场与轻量监控，不计正式 forward。</p>
+        <p>来自今日计划快速摘要的已保存试样，展示入场与轻量监控，不计正式前向。</p>
       </header>
-      <div class="trial-recommendation-grid">
-        <article v-for="item in trialRecommendations" :key="item.thesis_id">
-          <header>
-            <div>
-              <span>{{ 中文(item.research_sleeve) }} · {{ 中文(item.strategy_key) }}</span>
-              <b>{{ item.symbol }} {{ item.name || '' }}</b>
-            </div>
-            <strong>{{ item.score?.toFixed ? item.score.toFixed(1) : item.score }}</strong>
-          </header>
-          <div>
-            <span>入场<b>{{ item.entry_low }} - {{ item.entry_high }}</b></span>
-            <span>参考<b>{{ item.reference_price }}</b></span>
-            <span>止损<b>{{ item.stop_loss }}</b></span>
-            <span>目标<b>{{ item.take_profit_1 }}</b></span>
-            <span>浮动<b>{{ 百分比(item.floating_return_pct) }}</b></span>
-            <span>收回<b>{{ 中文(item.reference_reclaim_status) }}</b></span>
-          </div>
-          <p>{{ 中文(item.monitoring_status) }} · {{ 中文(item.observation_status) }} · 复盘 {{ dailyPlanCombo.next_review_date || '待定' }}</p>
-        </article>
+      <div class="trial-recommendation-list" role="table" aria-label="今日计划研究试样">
+        <div class="trial-recommendation-row head" role="row">
+          <span role="columnheader">标的</span>
+          <span role="columnheader">分数</span>
+          <span role="columnheader">入场</span>
+          <span role="columnheader">风控</span>
+          <span role="columnheader">状态</span>
+          <span role="columnheader">复盘</span>
+        </div>
+        <div v-for="item in trialRecommendations" :key="item.thesis_id" class="trial-recommendation-row" role="row">
+          <span role="cell"><b>{{ item.symbol }} {{ item.name || '' }}</b><em>{{ 中文(item.research_sleeve) }} · {{ 中文(item.strategy_key) }}</em></span>
+          <span role="cell"><b>{{ item.score?.toFixed ? item.score.toFixed(1) : item.score }}</b><em>参考 {{ item.reference_price }}</em></span>
+          <span role="cell"><b>{{ item.entry_low }} - {{ item.entry_high }}</b><em>目标 {{ item.take_profit_1 }}</em></span>
+          <span role="cell"><b>{{ item.stop_loss }}</b><em>止损</em></span>
+          <span role="cell"><b>{{ 百分比(item.floating_return_pct) }}</b><em>{{ 中文(item.reference_reclaim_status) }} · {{ 中文(item.monitoring_status) }}</em></span>
+          <span role="cell"><b>{{ dailyPlanCombo.next_review_date || '待定' }}</b><em>{{ 中文(item.observation_status) }}</em></span>
+        </div>
       </div>
     </section>
-    <section v-if="actionPlan" class="combo-status action-plan glass-panel section-space">
-      <header>
-        <div>
-          <span>下一步动作</span>
-          <b>{{ 中文(actionPlan.primary_action) }}</b>
-        </div>
-        <p>{{ actionPlan.message }}</p>
-      </header>
-      <div>
-        <span>执行<b>{{ actionPlan.can_run_now ? '可执行' : 中文(actionPlan.blocked_reason) }}</b></span>
-        <span>目标<b>{{ 中文(actionPlan.priority_sleeve) }}</b></span>
-        <span>复盘<b>{{ actionPlan.next_review_date || '待定' }}</b></span>
-        <span>边界<b>{{ actionPlan.forward_validation_eligible ? '正式前向' : '研究试样' }}</b></span>
-      </div>
-    </section>
-    <section class="sample-plan glass-panel section-space" v-loading="allocationLoading">
-      <header>
-        <div>
-          <span>组合配额证据</span>
-          <b>{{ comboAllocationEvidence ? 中文(comboAllocationEvidence.decision?.status) : '按需运行' }}</b>
-        </div>
-        <p>{{ comboAllocationEvidence?.decision?.message || '运行 historical Daily Plan research replay，比较现有配额、防守替代腿和组合候选。' }}</p>
-        <el-button size="small" :loading="allocationLoading" @click="loadComboAllocationEvidence">刷新证据</el-button>
-      </header>
-      <div v-if="comboAllocationEvidence" class="route-stats">
-        <span>窗口<b>{{ comboAllocationEvidence.start }} → {{ comboAllocationEvidence.end }}</b></span>
-        <span>配额动作<b>{{ 中文(comboAllocationEvidence.allocation?.recommended_action) }}</b></span>
-        <span>防守动作<b>{{ 中文(comboAllocationEvidence.defensive?.recommended_action) }}</b></span>
-        <span>主动作<b>{{ 中文(comboAllocationEvidence.decision?.primary_action) }}</b></span>
-        <span>边界<b>{{ comboAllocationEvidence.decision?.forward_validation_eligible ? '正式前向' : '研究证据' }}</b></span>
-      </div>
-      <div v-if="comboAllocationEvidence" class="sample-sleeves">
-        <article v-if="comboAllocationEvidence.defensive?.top_combo_candidate?.name">
-          <header><span>{{ comboAllocationEvidence.defensive.top_combo_candidate.name }}</span><b>{{ 中文(comboAllocationEvidence.defensive.top_combo_candidate.gate) }}</b></header>
-          <div>
-            <span>样本<b>{{ 核心指标(comboAllocationEvidence.defensive.top_combo_candidate).managed_sample_count || 0 }}</b></span>
-            <span>胜率<b>{{ 百分比(核心指标(comboAllocationEvidence.defensive.top_combo_candidate).managed_win_rate) }}</b></span>
-            <span>均收<b>{{ 百分比(核心指标(comboAllocationEvidence.defensive.top_combo_candidate).managed_average_return) }}</b></span>
-            <span>最差<b>{{ 百分比(核心指标(comboAllocationEvidence.defensive.top_combo_candidate).managed_worst_return) }}</b></span>
-          </div>
-        </article>
-        <article v-if="comboAllocationEvidence.allocation?.top_candidate?.name">
-          <header><span>{{ comboAllocationEvidence.allocation.top_candidate.name }}</span><b>{{ 中文(comboAllocationEvidence.allocation.top_candidate.gate) }}</b></header>
-          <div>
-            <span>样本<b>{{ 核心指标(comboAllocationEvidence.allocation.top_candidate).managed_sample_count || 0 }}</b></span>
-            <span>胜率<b>{{ 百分比(核心指标(comboAllocationEvidence.allocation.top_candidate).managed_win_rate) }}</b></span>
-            <span>均收<b>{{ 百分比(核心指标(comboAllocationEvidence.allocation.top_candidate).managed_average_return) }}</b></span>
-            <span>缺口<b>{{ comboAllocationEvidence.allocation.top_candidate.replacement_slot_count ?? '—' }}</b></span>
-          </div>
-        </article>
-      </div>
-    </section>
-    <section v-if="sampleAcquisitionPlan" class="sample-plan glass-panel section-space">
+        </section>
+        <section v-show="activeWorkbenchTab === 'evidence'" class="tab-panel">
+    <div class="evidence-subtabs" role="tablist" aria-label="证据明细">
+      <button type="button" :class="{ active: activeEvidenceTab === 'samples' }" @click="activeEvidenceTab = 'samples'">样本</button>
+      <button type="button" :class="{ active: activeEvidenceTab === 'mature' }" @click="activeEvidenceTab = 'mature'">复盘</button>
+      <button type="button" :class="{ active: activeEvidenceTab === 'allocation' }" @click="activeEvidenceTab = 'allocation'">配额</button>
+      <button type="button" :class="{ active: activeEvidenceTab === 'queue' }" @click="activeEvidenceTab = 'queue'">队列</button>
+    </div>
+    <section v-show="activeEvidenceTab === 'samples'" v-if="sampleAcquisitionPlan" class="sample-plan glass-panel section-space">
       <header>
         <div>
           <span>样本获取计划</span>
@@ -340,7 +431,7 @@ onMounted(load);
         </article>
       </div>
     </section>
-    <section v-if="maturePreview" class="sample-plan glass-panel section-space">
+    <section v-show="activeEvidenceTab === 'mature'" v-if="maturePreview" class="sample-plan glass-panel section-space">
       <header>
         <div>
           <span>到期复盘预案</span>
@@ -381,7 +472,44 @@ onMounted(load);
         </article>
       </div>
     </section>
-    <section v-if="iterationBacklog.length" class="route-board glass-panel section-space">
+    <section v-show="activeEvidenceTab === 'allocation'" class="sample-plan glass-panel section-space" v-loading="allocationLoading">
+      <header>
+        <div>
+          <span>组合配额证据</span>
+          <b>{{ comboAllocationEvidence ? 中文(comboAllocationEvidence.decision?.status) : '按需运行' }}</b>
+        </div>
+        <p>{{ comboAllocationEvidence?.decision?.message || '运行 historical Daily Plan research replay，比较现有配额、防守替代腿和组合候选。' }}</p>
+        <el-button size="small" :loading="allocationLoading" @click="loadComboAllocationEvidence">刷新证据</el-button>
+      </header>
+      <div v-if="comboAllocationEvidence" class="route-stats">
+        <span>窗口<b>{{ comboAllocationEvidence.start }} → {{ comboAllocationEvidence.end }}</b></span>
+        <span>配额动作<b>{{ 中文(comboAllocationEvidence.allocation?.recommended_action) }}</b></span>
+        <span>防守动作<b>{{ 中文(comboAllocationEvidence.defensive?.recommended_action) }}</b></span>
+        <span>主动作<b>{{ 中文(comboAllocationEvidence.decision?.primary_action) }}</b></span>
+        <span>边界<b>{{ comboAllocationEvidence.decision?.forward_validation_eligible ? '正式前向' : '研究证据' }}</b></span>
+      </div>
+      <div v-if="comboAllocationEvidence" class="sample-sleeves">
+        <article v-if="comboAllocationEvidence.defensive?.top_combo_candidate?.name">
+          <header><span>{{ comboAllocationEvidence.defensive.top_combo_candidate.name }}</span><b>{{ 中文(comboAllocationEvidence.defensive.top_combo_candidate.gate) }}</b></header>
+          <div>
+            <span>样本<b>{{ 核心指标(comboAllocationEvidence.defensive.top_combo_candidate).managed_sample_count || 0 }}</b></span>
+            <span>胜率<b>{{ 百分比(核心指标(comboAllocationEvidence.defensive.top_combo_candidate).managed_win_rate) }}</b></span>
+            <span>均收<b>{{ 百分比(核心指标(comboAllocationEvidence.defensive.top_combo_candidate).managed_average_return) }}</b></span>
+            <span>最差<b>{{ 百分比(核心指标(comboAllocationEvidence.defensive.top_combo_candidate).managed_worst_return) }}</b></span>
+          </div>
+        </article>
+        <article v-if="comboAllocationEvidence.allocation?.top_candidate?.name">
+          <header><span>{{ comboAllocationEvidence.allocation.top_candidate.name }}</span><b>{{ 中文(comboAllocationEvidence.allocation.top_candidate.gate) }}</b></header>
+          <div>
+            <span>样本<b>{{ 核心指标(comboAllocationEvidence.allocation.top_candidate).managed_sample_count || 0 }}</b></span>
+            <span>胜率<b>{{ 百分比(核心指标(comboAllocationEvidence.allocation.top_candidate).managed_win_rate) }}</b></span>
+            <span>均收<b>{{ 百分比(核心指标(comboAllocationEvidence.allocation.top_candidate).managed_average_return) }}</b></span>
+            <span>缺口<b>{{ comboAllocationEvidence.allocation.top_candidate.replacement_slot_count ?? '—' }}</b></span>
+          </div>
+        </article>
+      </div>
+    </section>
+    <section v-show="activeEvidenceTab === 'queue'" v-if="iterationBacklog.length" class="route-board glass-panel section-space">
       <article v-for="task in iterationBacklog" :key="task.task_id">
         <header><span>{{ 中文(task.research_sleeve) }}</span><b>{{ 中文(task.priority) }}</b></header>
         <div class="route-stats">
@@ -397,9 +525,16 @@ onMounted(load);
         <p>{{ task.target_metric }}</p>
       </article>
     </section>
-    <section v-if="readinessLoading || readiness?.status!=='READY'" class="gate-alert section-space"><b>{{ readinessLoading ? '研究数据门禁读取中' : '研究数据门禁未通过' }}</b><span>{{ readinessLoading ? '先展示已有策略摘要' : readiness?.blockers?.slice(0,3).join(' · ') }}</span></section>
+    <section v-show="activeEvidenceTab === 'queue'" v-if="!iterationBacklog.length" class="tab-empty-state glass-panel section-space">
+      <span>迭代队列</span>
+      <b>暂无待处理队列</b>
+      <p>当前 fast workbench 未返回额外迭代 backlog。</p>
+    </section>
+    <section v-if="readiness && readiness.status!=='READY'" class="gate-alert section-space"><b>研究数据门禁未通过</b><span>{{ readiness?.blockers?.slice(0,3).join(' · ') }}</span></section>
 
-    <section v-if="complementarity || complementLoading" class="complement-board glass-panel section-space" v-loading="complementLoading">
+        </section>
+        <section v-show="activeWorkbenchTab === 'routes'" class="tab-panel">
+    <section v-if="complementarity || showInitialLoading" class="complement-board glass-panel section-space">
       <header>
         <div>
           <span>多策略互补</span>
@@ -415,7 +550,7 @@ onMounted(load);
       </div>
     </section>
 
-    <section class="route-board glass-panel section-space" v-loading="routeLoading">
+    <section class="route-board glass-panel section-space">
       <article v-for="route in routes" :key="route.route_regime">
         <header><span>{{ 中文(route.route_regime) }}</span><b>{{ route.replay_sample_count }}</b></header>
         <div class="route-stats">
@@ -426,9 +561,33 @@ onMounted(load);
         <p>{{ route.strategy_families?.map((item: string) => 中文(item)).join(' · ') || '暂无策略族' }}</p>
       </article>
     </section>
+    <section v-if="!routes.length && !complementarity" class="tab-empty-state glass-panel section-space">
+      <span>路径明细</span>
+      <b>快速摘要未加载长路径报表</b>
+      <p>当前首屏只读取 Daily Plan 研究试样与生产候选摘要，避免阻塞刷新。</p>
+    </section>
 
-    <section class="research-grid section-space" v-loading="strategiesLoading">
+        </section>
+        <section v-show="activeWorkbenchTab === 'strategies'" class="tab-panel">
+    <section class="research-grid section-space">
       <article v-for="item in strategies" :key="`${item.strategy_key}:${item.version}`" class="strategy-card glass-panel">
+        <template v-if="item.fast_mode">
+          <header>
+            <div>
+              <span>快速摘要</span>
+              <h2>{{ comboDisplayName(item.current_research_combo_candidate) }}</h2>
+            </div>
+            <el-tag type="warning" effect="light">{{ 中文(item.publish_gate) }}</el-tag>
+          </header>
+          <div class="fast-strategy-summary">
+            <span>历史样本<b>{{ item.replay_sample_count || 0 }}</b></span>
+            <span>路径胜率<b>{{ 百分比(item.replay_metrics?.managed_win_rate) }}</b></span>
+            <span>路径收益<b>{{ 百分比(item.replay_metrics?.managed_average_return) }}</b></span>
+            <span>真实前向<b>{{ item.forward_sample_count || 0 }}</b></span>
+          </div>
+          <p class="lane-note">{{ 中文(item.next_action) }} · {{ item.forward_validation_eligible ? '正式前向' : '研究摘要' }}</p>
+        </template>
+        <template v-else>
         <header>
           <div><span>当前版本 {{ item.version }}<template v-if="item.historical_version_count"> · {{ item.historical_version_count }} 个历史版本</template></span><h2>{{ 中文(item.strategy_key) }}</h2></div>
           <el-tag :type="gateType(item)" effect="light">{{ gateText(item) }}</el-tag>
@@ -467,7 +626,7 @@ onMounted(load);
 
         <div class="evidence-lane">
           <div class="lane-head"><span>历史时点回放</span><b>{{ item.replay_sample_count }} / {{ item.requirements?.replay_samples }}</b></div>
-          <el-progress :percentage="Math.min(item.replay_sample_count / item.requirements.replay_samples * 100, 100)" :show-text="false" />
+          <el-progress :percentage="Math.min((item.replay_sample_count || 0) / (item.requirements?.replay_samples || 1) * 100, 100)" :show-text="false" />
           <div class="quality-chips">
             <span>{{ item.replay_symbol_count }} 只股票</span>
             <span>{{ item.replay_anchor_count }} 个时间锚点</span>
@@ -477,7 +636,7 @@ onMounted(load);
 
         <div class="evidence-lane forward">
           <div class="lane-head"><span>真实前向验证</span><b>{{ item.official_forward_sample_count || 0 }} / {{ item.requirements?.forward_samples }}</b></div>
-          <el-progress :percentage="Math.min((item.official_forward_sample_count || 0) / item.requirements.forward_samples * 100, 100)" :show-text="false" status="success" />
+          <el-progress :percentage="Math.min((item.official_forward_sample_count || 0) / (item.requirements?.forward_samples || 1) * 100, 100)" :show-text="false" status="success" />
           <div class="quality-chips">
             <span>{{ 中文(item.forward_gate?.status || item.publish_gate) }}</span>
             <span>正式 {{ item.official_forward_sample_count || 0 }}</span>
@@ -624,22 +783,21 @@ onMounted(load);
           <span v-else-if="item.publish_gate === 'MANUAL_REVIEW_REQUIRED'">双层证据已完成，等待人工审核策略稳定性、成本和风险。</span>
           <span v-else>历史与真实前向证据均已达到发布门槛。</span>
         </footer>
+        </template>
       </article>
     </section>
-
-    <section class="glass-panel process section-space">
-      <div><b>历史时点回放</b><span>快速建立基础证据</span></div>
-      <i>→</i><div><b>分散度门槛</b><span>至少 60 只股票、6 个锚点</span></div>
-      <i>→</i><div><b>影子运行</b><span>继续积累真实候选</span></div>
-      <i>→</i><div><b>人工发布</b><span>前向样本达到 20 条后审核</span></div>
+        </section>
+      </div>
     </section>
+
+    </div>
   </main>
 </template>
 
 <style scoped>
-.page-head{align-items:flex-end}.head-actions{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end}.evidence-band{display:grid;grid-template-columns:repeat(4,1fr);padding:16px 20px}.evidence-band>div{display:flex;flex-direction:column;gap:3px;padding:2px 18px;border-right:1px solid var(--aq-border-subtle)}.evidence-band>div:last-child{border-right:0}.evidence-band span,.evidence-band small{color:var(--aq-text-muted);font-size:11px}.evidence-band strong{font-size:25px}.gate-alert{display:flex;gap:12px;padding:12px 16px;border:1px solid rgba(235,158,54,.32);border-radius:12px;color:#b87513;background:rgba(235,158,54,.08);font-size:12px}.complement-board{display:grid;grid-template-columns:minmax(220px,.8fr) 1.2fr;gap:12px;padding:14px}.complement-board header{display:flex;flex-direction:column;gap:6px}.complement-board header span{color:var(--aq-text-muted);font-size:11px;font-weight:800}.complement-board header b{font-size:18px}.complement-board header p{margin:0;color:var(--aq-text-muted);font-size:11px;line-height:1.45}.complement-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.complement-stats span{padding:9px;border-radius:8px;background:var(--aq-surface-subtle);color:var(--aq-text-muted);font-size:10px}.complement-stats b{display:block;margin-top:3px;color:var(--aq-text);font-size:13px}.route-board{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;padding:14px}.route-board article{padding:12px;border-radius:8px;background:var(--aq-surface-subtle)}.route-board header{display:flex;align-items:center;justify-content:space-between}.route-board header span{font-weight:800}.route-board header b{font-size:22px}.route-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:10px}.route-stats span{color:var(--aq-text-muted);font-size:10px}.route-stats b{display:block;margin-top:2px;color:var(--aq-text);font-size:13px}.route-board p{margin:10px 0 0;color:var(--aq-text-muted);font-size:11px;line-height:1.45}.research-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}.strategy-card{padding:19px}.strategy-card header{display:flex;justify-content:space-between;gap:12px}.strategy-card header span{color:var(--aq-text-muted);font-size:11px}.strategy-card h2{margin:5px 0 0}.production-state{display:flex;align-items:center;gap:8px;margin-top:12px;padding:9px 10px;border-radius:8px;background:var(--aq-surface-subtle);font-size:11px}.production-state b{white-space:nowrap}.production-state span{color:var(--aq-text-muted);line-height:1.4}.production-state.active{background:rgba(20,184,166,.1)}.production-state.shadow{background:rgba(235,158,54,.1)}.evidence-lane{margin-top:18px;padding:12px;border-radius:12px;background:var(--aq-surface-subtle)}.evidence-lane.forward{margin-top:8px}.lane-head{display:flex;justify-content:space-between;margin-bottom:8px;font-size:12px}.lane-head span{color:var(--aq-text-muted)}.quality-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}.quality-chips span{padding:4px 7px;border-radius:999px;background:var(--aq-primary-soft);color:var(--aq-primary);font-size:10px;font-weight:700}.metric-title{margin:16px 0 8px;color:var(--aq-text-muted);font-size:11px;font-weight:700}.stats{display:grid;grid-template-columns:1fr 1fr;gap:8px}.stats span{padding:10px;border-radius:10px;color:var(--aq-text-muted);background:var(--aq-surface-subtle);font-size:11px}.stats b{display:block;margin-top:4px;color:var(--aq-text);font-size:16px}.window-thesis,.holding-audit,.window-decision{margin-top:9px;padding:11px;border:1px solid var(--aq-border-subtle);border-radius:10px;background:linear-gradient(135deg,var(--aq-surface),var(--aq-surface-subtle))}.window-thesis{border-color:rgba(235,158,54,.32);background:rgba(235,158,54,.08)}.window-thesis.ready{border-color:rgba(20,184,166,.32);background:rgba(20,184,166,.08)}.window-decision{background:rgba(20,184,166,.08)}.window-thesis header,.holding-audit header,.window-decision header{display:flex;align-items:center;justify-content:space-between;gap:8px}.window-thesis header b,.holding-audit header b,.window-decision header b{color:var(--aq-primary);font-size:12px}.window-thesis div,.holding-audit div,.window-decision div{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:8px}.window-thesis div span,.holding-audit div span,.window-decision div span{padding:7px;border-radius:8px;background:var(--aq-surface-subtle);color:var(--aq-text-muted);font-size:10px}.window-thesis div b,.holding-audit div b,.window-decision div b{display:block;margin-top:2px;color:var(--aq-text);font-size:13px}.window-thesis p{margin:8px 0 0;color:var(--aq-text-muted);font-size:11px;line-height:1.45}.route-strip{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}.route-strip span{padding:6px 8px;border-radius:8px;background:rgba(20,184,166,.09);color:var(--aq-text-muted);font-size:10px}.route-strip b{margin-right:4px;color:var(--aq-primary)}.strategy-card footer{display:flex;flex-direction:column;gap:5px;margin-top:15px;padding-top:13px;border-top:1px solid var(--aq-border-subtle)}.strategy-card footer b{font-size:13px}.strategy-card footer span{color:var(--aq-text-muted);font-size:11px;line-height:1.5}.process{display:flex;align-items:center;justify-content:center;gap:14px;padding:18px 24px}.process div{display:flex;flex-direction:column;gap:3px}.process b{font-size:12px}.process span,.process i{color:var(--aq-text-muted);font-size:11px;font-style:normal}@media(max-width:1050px){.research-grid{grid-template-columns:1fr 1fr}.evidence-band,.route-board,.complement-board{grid-template-columns:1fr 1fr;row-gap:16px}.evidence-band>div:nth-child(2){border-right:0}.complement-stats{grid-template-columns:1fr 1fr}}@media(max-width:680px){.page-head{align-items:flex-start}.head-actions{justify-content:flex-start}.research-grid,.evidence-band,.route-board,.complement-board{grid-template-columns:1fr}.evidence-band>div{border-right:0}.window-thesis div,.holding-audit div,.window-decision div,.complement-stats{grid-template-columns:1fr}.process{align-items:stretch;flex-direction:column}.process i{display:none}}
+.page-head{align-items:flex-end}.head-actions{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end}.research-content{position:relative;min-height:420px}.research-content :deep(.el-loading-mask){position:absolute;z-index:20;border-radius:18px;background:rgba(15,23,42,.28);backdrop-filter:blur(2px)}.research-content :deep(.el-loading-spinner){position:sticky;top:46vh;display:flex;flex-direction:column;align-items:center;gap:8px;margin-top:0}.research-content :deep(.el-loading-spinner .path){stroke:var(--aq-primary)}.research-content :deep(.el-loading-text){padding:6px 10px;border-radius:999px;color:#fff;background:rgba(15,23,42,.72);font-size:12px;font-weight:800}.evidence-band{display:grid;grid-template-columns:repeat(4,1fr);padding:16px 20px}.evidence-band>div{display:flex;flex-direction:column;gap:3px;padding:2px 18px;border-right:1px solid var(--aq-border-subtle)}.evidence-band>div:last-child{border-right:0}.evidence-band span,.evidence-band small{color:var(--aq-text-muted);font-size:11px}.evidence-band strong{font-size:25px}.gate-alert{display:flex;gap:12px;padding:12px 16px;border:1px solid rgba(235,158,54,.32);border-radius:12px;color:#b87513;background:rgba(235,158,54,.08);font-size:12px}.complement-board{display:grid;grid-template-columns:minmax(220px,.8fr) 1.2fr;gap:12px;padding:14px}.complement-board header{display:flex;flex-direction:column;gap:6px}.complement-board header span{color:var(--aq-text-muted);font-size:11px;font-weight:800}.complement-board header b{font-size:18px}.complement-board header p{margin:0;color:var(--aq-text-muted);font-size:11px;line-height:1.45}.complement-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.complement-stats span{padding:9px;border-radius:8px;background:var(--aq-surface-subtle);color:var(--aq-text-muted);font-size:10px}.complement-stats b{display:block;margin-top:3px;color:var(--aq-text);font-size:13px}.route-board{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;padding:14px}.route-board article{padding:12px;border-radius:8px;background:var(--aq-surface-subtle)}.route-board header{display:flex;align-items:center;justify-content:space-between}.route-board header span{font-weight:800}.route-board header b{font-size:22px}.route-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:10px}.route-stats span{color:var(--aq-text-muted);font-size:10px}.route-stats b{display:block;margin-top:2px;color:var(--aq-text);font-size:13px}.route-board p{margin:10px 0 0;color:var(--aq-text-muted);font-size:11px;line-height:1.45}.research-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}.strategy-card{padding:19px}.strategy-card header{display:flex;justify-content:space-between;gap:12px}.strategy-card header span{color:var(--aq-text-muted);font-size:11px}.strategy-card h2{margin:5px 0 0}.production-state{display:flex;align-items:center;gap:8px;margin-top:12px;padding:9px 10px;border-radius:8px;background:var(--aq-surface-subtle);font-size:11px}.production-state b{white-space:nowrap}.production-state span{color:var(--aq-text-muted);line-height:1.4}.production-state.active{background:rgba(20,184,166,.1)}.production-state.shadow{background:rgba(235,158,54,.1)}.evidence-lane{margin-top:18px;padding:12px;border-radius:12px;background:var(--aq-surface-subtle)}.evidence-lane.forward{margin-top:8px}.lane-head{display:flex;justify-content:space-between;margin-bottom:8px;font-size:12px}.lane-head span{color:var(--aq-text-muted)}.quality-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}.quality-chips span{padding:4px 7px;border-radius:999px;background:var(--aq-primary-soft);color:var(--aq-primary);font-size:10px;font-weight:700}.metric-title{margin:16px 0 8px;color:var(--aq-text-muted);font-size:11px;font-weight:700}.stats{display:grid;grid-template-columns:1fr 1fr;gap:8px}.stats span{padding:10px;border-radius:10px;color:var(--aq-text-muted);background:var(--aq-surface-subtle);font-size:11px}.stats b{display:block;margin-top:4px;color:var(--aq-text);font-size:16px}.window-thesis,.holding-audit,.window-decision{margin-top:9px;padding:11px;border:1px solid var(--aq-border-subtle);border-radius:10px;background:linear-gradient(135deg,var(--aq-surface),var(--aq-surface-subtle))}.window-thesis{border-color:rgba(235,158,54,.32);background:rgba(235,158,54,.08)}.window-thesis.ready{border-color:rgba(20,184,166,.32);background:rgba(20,184,166,.08)}.window-decision{background:rgba(20,184,166,.08)}.window-thesis header,.holding-audit header,.window-decision header{display:flex;align-items:center;justify-content:space-between;gap:8px}.window-thesis header b,.holding-audit header b,.window-decision header b{color:var(--aq-primary);font-size:12px}.window-thesis div,.holding-audit div,.window-decision div{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:8px}.window-thesis div span,.holding-audit div span,.window-decision div span{padding:7px;border-radius:8px;background:var(--aq-surface-subtle);color:var(--aq-text-muted);font-size:10px}.window-thesis div b,.holding-audit div b,.window-decision div b{display:block;margin-top:2px;color:var(--aq-text);font-size:13px}.window-thesis p{margin:8px 0 0;color:var(--aq-text-muted);font-size:11px;line-height:1.45}.route-strip{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}.route-strip span{padding:6px 8px;border-radius:8px;background:rgba(20,184,166,.09);color:var(--aq-text-muted);font-size:10px}.route-strip b{margin-right:4px;color:var(--aq-primary)}.strategy-card footer{display:flex;flex-direction:column;gap:5px;margin-top:15px;padding-top:13px;border-top:1px solid var(--aq-border-subtle)}.strategy-card footer b{font-size:13px}.strategy-card footer span{color:var(--aq-text-muted);font-size:11px;line-height:1.5}@media(max-width:1050px){.research-grid{grid-template-columns:1fr 1fr}.evidence-band,.route-board,.complement-board{grid-template-columns:1fr 1fr;row-gap:16px}.evidence-band>div:nth-child(2){border-right:0}.complement-stats{grid-template-columns:1fr 1fr}}@media(max-width:680px){.page-head{align-items:flex-start}.head-actions{justify-content:flex-start}.research-grid,.evidence-band,.route-board,.complement-board{grid-template-columns:1fr}.evidence-band>div{border-right:0}.window-thesis div,.holding-audit div,.window-decision div,.complement-stats{grid-template-columns:1fr}}
 .combo-status{display:grid;grid-template-columns:minmax(240px,.9fr) 1.4fr;gap:14px;align-items:center;padding:14px 16px}.combo-status header{display:flex;flex-direction:column;gap:5px}.combo-status header span{color:var(--aq-primary);font-size:11px;font-weight:850}.combo-status header b{font-size:18px}.combo-status header p{margin:0;color:var(--aq-text-muted);font-size:11px;line-height:1.45}.combo-status>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(106px,1fr));gap:8px}.combo-status>div span{overflow:hidden;padding:9px;border-radius:8px;background:var(--aq-surface-subtle);color:var(--aq-text-muted);font-size:10px;text-overflow:ellipsis;white-space:nowrap}.combo-status>div b{display:block;margin-top:3px;color:var(--aq-text);font-size:13px}@media(max-width:1050px){.combo-status{grid-template-columns:1fr 1fr}.combo-status>div{grid-template-columns:1fr 1fr}}@media(max-width:680px){.combo-status,.combo-status>div{grid-template-columns:1fr}.combo-status>div span{white-space:normal}}
-.trial-recommendations{padding:14px 16px}.trial-recommendations>header{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:12px}.trial-recommendations>header span{display:block;color:var(--aq-primary);font-size:11px;font-weight:850}.trial-recommendations>header b{display:block;margin-top:3px;font-size:18px}.trial-recommendations>header p{max-width:560px;margin:0;color:var(--aq-text-muted);font-size:11px;line-height:1.45;text-align:right}.trial-recommendation-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.trial-recommendation-grid article{padding:11px;border:1px solid var(--aq-border-subtle);border-radius:8px;background:var(--aq-surface-subtle)}.trial-recommendation-grid article>header{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}.trial-recommendation-grid article>header span{color:var(--aq-text-muted);font-size:10px;font-weight:800}.trial-recommendation-grid article>header b{display:block;margin-top:3px;font-size:14px}.trial-recommendation-grid strong{padding:4px 7px;border-radius:999px;background:var(--aq-primary-soft);color:var(--aq-primary);font-size:11px}.trial-recommendation-grid article>div{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:9px}.trial-recommendation-grid article>div span{overflow:hidden;padding:7px;border-radius:8px;background:var(--aq-surface);color:var(--aq-text-muted);font-size:10px;text-overflow:ellipsis;white-space:nowrap}.trial-recommendation-grid article>div b{display:block;margin-top:2px;color:var(--aq-text);font-size:12px}.trial-recommendation-grid p{margin:8px 0 0;color:var(--aq-text-muted);font-size:11px;line-height:1.45}@media(max-width:820px){.trial-recommendation-grid{grid-template-columns:1fr}.trial-recommendations>header{display:block}.trial-recommendations>header p{margin-top:6px;text-align:left}}@media(max-width:520px){.trial-recommendation-grid article>div{grid-template-columns:1fr 1fr}.trial-recommendation-grid article>div span{white-space:normal}}
+.trial-recommendations{padding:14px 16px}.trial-recommendations>header{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:12px}.trial-recommendations>header span{display:block;color:var(--aq-primary);font-size:11px;font-weight:850}.trial-recommendations>header b{display:block;margin-top:3px;font-size:18px}.trial-recommendations>header p{max-width:560px;margin:0;color:var(--aq-text-muted);font-size:11px;line-height:1.45;text-align:right}.trial-recommendation-list{display:grid;border:1px solid #d9dee8;border-radius:8px;overflow:hidden;background:#fff}.trial-recommendation-row{display:grid;grid-template-columns:minmax(150px,1.25fr) 82px minmax(116px,1fr) 82px minmax(132px,1fr) 96px;gap:0;min-height:52px;border-top:1px solid #e4e8ef}.trial-recommendation-row:first-child{border-top:0}.trial-recommendation-row.head{min-height:30px;background:#f7f7f8}.trial-recommendation-row>span{min-width:0;padding:8px 10px;border-left:1px solid #e4e8ef;color:var(--aq-text-muted);font-size:11px;line-height:1.35}.trial-recommendation-row>span:first-child{border-left:0}.trial-recommendation-row.head>span{padding-top:7px;padding-bottom:7px;color:#5d6678;font-size:10px;font-weight:850}.trial-recommendation-row b{display:block;overflow:hidden;color:var(--aq-text);font-size:12px;text-overflow:ellipsis;white-space:nowrap}.trial-recommendation-row em{display:block;overflow:hidden;margin-top:3px;color:var(--aq-text-muted);font-size:10px;font-style:normal;text-overflow:ellipsis;white-space:nowrap}.trial-recommendation-row:not(.head)>span:nth-child(2) b,.trial-recommendation-row:not(.head)>span:nth-child(5) b{color:#002fa7}@media(max-width:980px){.trial-recommendation-row{grid-template-columns:minmax(150px,1.4fr) 78px minmax(108px,1fr) minmax(120px,1fr)}.trial-recommendation-row>span:nth-child(4){display:none}.trial-recommendation-row>span:nth-child(6){display:none}}@media(max-width:680px){.trial-recommendations>header{display:block}.trial-recommendations>header p{margin-top:6px;text-align:left}.trial-recommendation-list{border:0;border-radius:0;background:transparent}.trial-recommendation-row.head{display:none}.trial-recommendation-row{grid-template-columns:1fr 1fr;gap:7px;margin-top:8px;padding:9px;border:1px solid #e4e8ef;border-radius:8px;background:#fff}.trial-recommendation-row>span{padding:0;border-left:0}.trial-recommendation-row>span:nth-child(4),.trial-recommendation-row>span:nth-child(6){display:block}}
 .window-thesis div{grid-template-columns:repeat(4,1fr)}
 .lane-note{margin:8px 0 0;color:var(--aq-text-muted);font-size:11px;line-height:1.45}
 .lane-note.early-warning{padding:7px 8px;border-radius:8px;background:rgba(14,165,233,.08);color:#0369a1}.lane-note.early-warning.warn{background:rgba(245,158,11,.12);color:#92400e}
@@ -686,4 +844,433 @@ onMounted(load);
 .post-checks span{padding:8px;border-radius:8px;background:rgba(20,184,166,.08)}
 .post-checks b{display:block;margin-bottom:2px;color:var(--aq-primary);font-size:11px}
 @media(max-width:760px){.sample-plan header{display:block}.sample-plan header p{margin-top:6px;text-align:left}.sample-sleeves{grid-template-columns:1fr}.sample-sleeves article>div,.execution-plan,.post-checks{grid-template-columns:1fr}}
+.research-combo-candidate{display:grid;gap:8px;padding:12px 14px;border:1px solid rgba(14,165,233,.24);background:rgba(14,165,233,.06)}
+.research-combo-candidate>header{display:grid;grid-template-columns:minmax(220px,.55fr) 1fr;gap:12px;align-items:start}
+.research-combo-candidate>header span{display:block;color:#0369a1;font-size:10px;font-weight:900;letter-spacing:.08em}
+.research-combo-candidate>header b{display:block;margin-top:3px;color:var(--aq-text);font-size:16px}
+.research-combo-candidate>header p{margin:0;color:var(--aq-text-muted);font-size:12px;line-height:1.45;text-align:right}
+.research-combo-metrics,.research-combo-audit,.production-gate-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.research-combo-metrics.compact{grid-template-columns:repeat(8,minmax(0,1fr))}
+.production-gate-strip{grid-template-columns:repeat(5,minmax(0,1fr))}
+.research-combo-metrics span,.research-combo-audit span,.production-gate-strip span{min-width:0;overflow:hidden;padding:7px;border-radius:8px;background:var(--aq-surface-subtle);color:var(--aq-text-muted);font-size:10px;text-overflow:ellipsis;white-space:nowrap}
+.production-gate-strip span{border:1px solid rgba(245,158,11,.24);background:rgba(245,158,11,.08);color:#92400e}
+.research-combo-metrics b,.research-combo-audit b,.production-gate-strip b{display:block;margin-top:2px;color:var(--aq-text);font-size:12px}
+.research-combo-audit em{display:block;overflow:hidden;margin-top:2px;color:var(--aq-text-muted);font-style:normal;text-overflow:ellipsis;white-space:nowrap}
+.research-combo-flags,.research-combo-failures{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
+.research-combo-flags.compact{margin-top:0}
+.research-combo-flags span,.research-combo-failures span{padding:5px 7px;border-radius:8px;background:rgba(245,158,11,.12);color:#92400e;font-size:10px;font-weight:850}
+.research-combo-failures{margin-top:0}
+.research-combo-failures span{background:rgba(15,23,42,.05);color:var(--aq-text-secondary)}
+@media(max-width:1120px){.research-combo-metrics.compact{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:900px){.research-combo-candidate>header,.research-combo-metrics,.research-combo-audit,.production-gate-strip{grid-template-columns:1fr}.research-combo-candidate>header p{text-align:left}.research-combo-metrics span,.research-combo-audit span,.production-gate-strip span{white-space:normal}.research-combo-metrics.compact{grid-template-columns:1fr 1fr}}
+.page-head{
+  align-items:flex-end;
+  padding-bottom:14px;
+  border-bottom:1px solid #d9dee8;
+}
+.page-head h1{
+  margin-top:4px;
+  letter-spacing:0;
+}
+.page-head p{
+  max-width:760px;
+}
+.research-content{
+  min-height:calc(100vh - 190px);
+}
+.content-loading-mask{
+  position:absolute;
+  inset:0;
+  z-index:20;
+  display:grid;
+  align-items:start;
+  justify-items:stretch;
+  padding-top:0;
+  background:rgba(255,255,255,.78);
+  backdrop-filter:blur(1px);
+}
+.content-loading-mask span{
+  padding:9px 16px;
+  color:#002fa7;
+  background:rgba(255,255,255,.92);
+  border-bottom:1px solid #002fa7;
+  border-radius:0;
+  font-size:12px;
+  font-weight:750;
+}
+.research-content :deep(.el-loading-mask){
+  display:none;
+  inset:0;
+  min-height:100%;
+  border-radius:0;
+  background:rgba(255,255,255,.78);
+  backdrop-filter:blur(1px);
+}
+.research-content :deep(.el-loading-text){
+  color:#002fa7;
+  background:#fff;
+  border:1px solid #002fa7;
+  border-radius:4px;
+  font-weight:750;
+}
+.glass-panel{
+  border:1px solid #d9dee8;
+  border-radius:8px;
+  background:#fff;
+  box-shadow:none;
+}
+.evidence-band{
+  grid-template-columns:1.15fr 1fr 1fr 1fr;
+  border-color:#c8d0dd;
+}
+.evidence-band strong{
+  color:#002fa7;
+  font-variant-numeric:tabular-nums;
+}
+.combo-status,
+.research-combo-candidate,
+.trial-recommendations,
+.sample-plan,
+.complement-board,
+.route-board,
+.strategy-card{
+  border-radius:8px;
+}
+.combo-status{
+  align-items:stretch;
+  border-left:4px solid #002fa7;
+}
+.combo-status header span,
+.trial-recommendations>header span,
+.sample-plan>header span,
+.research-combo-candidate>header span{
+  color:#002fa7;
+  letter-spacing:0;
+}
+.combo-status>div span,
+.research-combo-metrics span,
+.research-combo-audit span,
+.route-stats span,
+.complement-stats span,
+.stats span{
+  border:1px solid #e4e8ef;
+  border-radius:6px;
+  background:#f7f7f8;
+}
+.research-combo-candidate{
+  padding:16px;
+}
+.production-gate-strip span{
+  border-radius:6px;
+  background:#f7f7f8;
+}
+.production-gate-strip b{
+  color:#002fa7;
+}
+.sample-sleeves article,
+.route-board article,
+.trial-candidates,
+.evidence-lane,
+.switch-quality,
+.window-thesis,
+.holding-audit,
+.window-decision{
+  border:1px solid #e4e8ef;
+  border-radius:6px;
+  background:#f7f7f8;
+}
+.workbench-tabs{
+  border-top:1px solid #d9dee8;
+  padding-top:10px;
+}
+.research-tabs{
+  display:flex;
+  gap:0;
+  border-bottom:1px solid #d9dee8;
+  overflow-x:auto;
+}
+.research-tabs button{
+  height:34px;
+  padding:0 18px;
+  color:#5d6678;
+  background:transparent;
+  border:0;
+  border-bottom:2px solid transparent;
+  cursor:pointer;
+  font-size:13px;
+  font-weight:750;
+  white-space:nowrap;
+}
+.research-tabs button.active{
+  color:#002fa7;
+  border-bottom-color:#002fa7;
+}
+.evidence-subtabs{
+  display:flex;
+  gap:6px;
+  margin-bottom:10px;
+  padding:4px;
+  border:1px solid #d9dee8;
+  border-radius:8px;
+  background:#f7f7f8;
+  overflow-x:auto;
+}
+.evidence-subtabs button{
+  min-width:56px;
+  height:28px;
+  padding:0 12px;
+  color:#5d6678;
+  background:transparent;
+  border:1px solid transparent;
+  border-radius:4px;
+  cursor:pointer;
+  font-size:12px;
+  font-weight:750;
+  white-space:nowrap;
+}
+.evidence-subtabs button.active{
+  color:#002fa7;
+  background:#fff;
+  border-color:#002fa7;
+}
+.research-tabs .section-space:first-child{
+  margin-top:0;
+}
+.research-tab-body{
+  padding-top:12px;
+}
+.tab-panel>.section-space:first-child{
+  margin-top:0;
+}
+.route-board:empty,
+.research-grid:empty{
+  display:none;
+}
+.tab-empty-state{
+  padding:18px 20px;
+  border-style:dashed;
+}
+.tab-empty-state span{
+  display:block;
+  color:#002fa7;
+  font-size:11px;
+  font-weight:850;
+}
+.tab-empty-state b{
+  display:block;
+  margin-top:4px;
+  font-size:16px;
+}
+.tab-empty-state p{
+  margin:6px 0 0;
+  color:var(--aq-text-muted);
+  font-size:12px;
+  line-height:1.45;
+}
+.fast-strategy-summary{
+  display:grid;
+  grid-template-columns:repeat(4,minmax(0,1fr));
+  gap:7px;
+  margin-top:12px;
+}
+.fast-strategy-summary span{
+  min-width:0;
+  padding:9px;
+  border:1px solid #e4e8ef;
+  border-radius:6px;
+  background:#f7f7f8;
+  color:var(--aq-text-muted);
+  font-size:10px;
+}
+.fast-strategy-summary b{
+  display:block;
+  margin-top:3px;
+  color:#002fa7;
+  font-size:14px;
+}
+.quality-chips span,
+.route-strip span,
+.pending-forward span,
+.research-combo-flags span,
+.research-combo-failures span{
+  border-radius:4px;
+}
+.research-content{
+  min-height:360px;
+}
+.research-content.section-space{
+  margin-top:12px;
+}
+.research-content .combo-status.section-space,
+.research-content .research-combo-candidate.section-space,
+.research-content .workbench-tabs.section-space{
+  margin-top:10px;
+}
+.evidence-band{
+  padding:10px 14px;
+}
+.evidence-band>div{
+  gap:1px;
+  padding:0 12px;
+}
+.evidence-band span,
+.evidence-band small{
+  font-size:10px;
+}
+.evidence-band strong{
+  font-size:21px;
+  line-height:1.12;
+}
+.combo-status{
+  grid-template-columns:minmax(210px,.75fr) 1.5fr;
+  gap:10px;
+  padding:10px 12px;
+}
+.combo-status header{
+  gap:3px;
+}
+.combo-status header b{
+  font-size:16px;
+}
+.combo-status header p{
+  font-size:10px;
+  line-height:1.35;
+}
+.combo-status>div{
+  gap:6px;
+}
+.combo-status>div span{
+  padding:7px 8px;
+}
+.research-combo-candidate{
+  gap:6px;
+  padding:10px 12px;
+}
+.research-combo-candidate>header{
+  grid-template-columns:minmax(220px,.5fr) 1fr;
+  gap:10px;
+}
+.research-combo-candidate>header b{
+  font-size:15px;
+}
+.research-combo-candidate>header p{
+  font-size:11px;
+  line-height:1.35;
+}
+.research-combo-metrics span,
+.research-combo-audit span,
+.production-gate-strip span{
+  padding:6px 7px;
+}
+.research-combo-metrics b,
+.research-combo-audit b,
+.production-gate-strip b{
+  font-size:11px;
+}
+.research-combo-flags,
+.research-combo-failures{
+  gap:4px;
+}
+.research-combo-flags span,
+.research-combo-failures span{
+  padding:4px 6px;
+}
+.workbench-tabs{
+  padding-top:7px;
+}
+.research-tabs button{
+  height:30px;
+  padding:0 15px;
+  font-size:12px;
+}
+.research-tab-body{
+  padding-top:8px;
+}
+.trial-recommendations{
+  padding:10px 12px;
+}
+.trial-recommendations>header{
+  margin-bottom:8px;
+}
+.trial-recommendations>header b{
+  font-size:16px;
+}
+.trial-recommendation-row{
+  min-height:46px;
+}
+.trial-recommendation-row.head{
+  min-height:28px;
+}
+.trial-recommendation-row>span{
+  padding:7px 8px;
+}
+@media(max-width:680px){
+  .page-head{
+    align-items:flex-start;
+  }
+  .evidence-band{
+    grid-template-columns:1fr 1fr;
+    gap:0;
+  }
+  .evidence-band>div{
+    padding:8px 10px;
+    border-right:0;
+    border-bottom:1px solid #e4e8ef;
+  }
+  .evidence-band>div:nth-child(3),
+  .evidence-band>div:nth-child(4){
+    border-bottom:0;
+  }
+  .combo-status>div,
+  .production-gate-strip,
+  .research-combo-audit{
+    grid-template-columns:repeat(3,minmax(0,1fr));
+  }
+  .research-combo-metrics.compact{
+    grid-template-columns:repeat(4,minmax(0,1fr));
+  }
+  .combo-status>div span,
+  .research-combo-metrics span,
+  .research-combo-audit span,
+  .production-gate-strip span{
+    overflow:visible;
+    white-space:normal;
+    word-break:break-word;
+  }
+  .combo-status>div b,
+  .research-combo-metrics b,
+  .research-combo-audit b,
+  .production-gate-strip b{
+    font-size:10px;
+    line-height:1.2;
+  }
+  .research-combo-audit em{
+    display:none;
+  }
+  .research-combo-audit span:nth-child(n+3),
+  .research-combo-flags span:nth-child(n+3){
+    display:none;
+  }
+  .research-combo-flags{
+    display:grid;
+    grid-template-columns:1fr 1fr;
+  }
+  .research-combo-flags span{
+    min-width:0;
+  }
+  .trial-recommendation-row{
+    grid-template-columns:1fr 1fr;
+    min-height:92px;
+  }
+  .trial-recommendation-row>span:nth-child(4),
+  .trial-recommendation-row>span:nth-child(6){
+    display:none;
+  }
+  .research-tabs button{
+    padding:0 12px;
+  }
+  .fast-strategy-summary{
+    grid-template-columns:1fr 1fr;
+  }
+}
 </style>

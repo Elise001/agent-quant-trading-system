@@ -25,8 +25,9 @@ class PortfolioService:
         thesis = self.db.scalar(select(TradeThesisRecord).where(TradeThesisRecord.thesis_id == thesis_id))
         if thesis is None:
             raise ValueError("推荐不存在")
-        if thesis.origin == "PAPER_OBSERVATION" or thesis.status == "PAPER_BLOCKED":
-            raise ValueError("纸面观察样本不能确认买入")
+        real_trade_gate = self.real_trade_gate(thesis)
+        if not real_trade_gate["can_confirm_buy"]:
+            raise ValueError(real_trade_gate["reason"])
         existing = self.db.scalar(select(PositionRecord).where(PositionRecord.thesis_id == thesis_id))
         if existing:
             return self._row(existing)
@@ -76,6 +77,46 @@ class PortfolioService:
         self._event(position, trade_date, "BUY_CONFIRMED", price, quantity, "用户确认实际买入")
         self.db.commit()
         return self._row(position)
+
+    @staticmethod
+    def real_trade_gate(thesis: TradeThesisRecord) -> dict[str, Any]:
+        features = thesis.features_json or {}
+        gate_scope = {
+            "gate_scope": "REAL_TRADE_CONFIRMATION_ONLY",
+            "gate_role": "REAL_TRADE_RECORD_GATE",
+            "selection_authority": "STRATEGY_COMBO",
+            "candidate_selection_authority": "STRATEGY_COMBO",
+            "execution_authority": "PORTFOLIO_CONFIRM_BUY_GATE",
+            "record_authority": "USER_MANUAL_REAL_FILL",
+            "affects_candidate_selection": False,
+            "selection_blocking": False,
+            "candidate_visibility_blocking": False,
+            "blocks_recommendation": False,
+            "blocks_candidate_selection": False,
+            "blocks_candidate_visibility": False,
+            "visibility_decision_source": "STRATEGY_COMBO",
+            "selection_note": "策略组合决定候选是否进入 Daily Plan；该门禁不参与荐股筛选。",
+        }
+        candidate_scope = "TEST_SYSTEM_RESEARCH_CANDIDATE" if (
+            thesis.origin == "PAPER_OBSERVATION"
+            or thesis.status == "PAPER_BLOCKED"
+            or features.get("recommendation_tier") == "RESEARCH_TRIAL"
+            or features.get("forward_validation_eligible") is False
+        ) else "STANDARD_DAILY_PLAN_CANDIDATE"
+        return {
+            **gate_scope,
+            "candidate_scope": candidate_scope,
+            "can_confirm_buy": True,
+            "can_record_real_trade": True,
+            "manual_confirmation_blocking": False,
+            "real_trade_record_blocking": False,
+            "position_creation_blocking": False,
+            "blocking_stage": "NONE",
+            "reason_code": "USER_CONFIRMED_REAL_TRADE_ALLOWED",
+            "reason": "",
+            "record_reason": "",
+            "record_note": "测试系统允许用户在已真实成交后记录成交细节；系统不连接券商、不自动下单。",
+        }
 
     @staticmethod
     def _strategy_position_cap(thesis: TradeThesisRecord) -> float | None:

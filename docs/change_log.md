@@ -6,6 +6,898 @@
 
 新增代码、配置、文档、验证结果仍追加到本文件顶部，并在需要时同步写入 `docs/research_decision_archive.md`。
 
+## 2026-07-02 market heatmap click-state and role-table columns
+
+- Target: fix the latest Market Workspace review where clicking a sector made heatmap colors fade/disappear and the left constituent-role table still looked uneven.
+- Frontend: hardened `SectorHeatmap.vue` against ECharts treemap interaction fading by disabling node emphasis/blur/select states at series and leaf-node level, preserving original item colors during click, and explicitly downplaying the series after a click. Sector click now updates the Vue-selected sector only; it no longer changes the heatmap color scale.
+- Frontend: tightened `MarketWorkspaceView.vue` constituent-role table columns with fixed table layout, no auto-fit redistribution, a narrow rank column, and equal-width factual columns for name/code, role, change, and turnover.
+- Boundary: interaction and table layout only. No sector-state formula, strength/breadth color thresholds, constituent ranking, strategy evidence, Daily Plan selection, broker connection, order, position, or formal-forward semantics changed.
+- Validation: frontend `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings; `git diff --check` passed for the touched files. Headless Chrome validation on `http://127.0.0.1:5173/market` clicked a colored sector and confirmed the heatmap retained red/orange/blue-grey buckets while adding only the selected blue sector state, the role table loaded rows with aligned header/body widths, no page-level horizontal overflow appeared, and no runtime exceptions were reported.
+
+## 2026-07-02 market heatmap readability and evidence provenance
+
+- Target: respond to the second Market Workspace visual review: the heatmap still looked too one-note and noisy, the constituent-role table felt sparse, and the `结构证据` panel did not explain whether it came from a strategy combo.
+- Frontend: adjusted `SectorHeatmap.vue` so only selected, large-sample, or extreme-strength sectors render labels; other sectors keep hover details but do not add text noise. Sample-insufficient sectors are visually de-emphasized, selected sectors render as blue blocks, and the color scale now separates strong red, positive orange, neutral blue-grey, weak green, and insufficient neutral.
+- Frontend: densified `MarketWorkspaceView.vue` constituent roles with role counts, total turnover, leader/core/follower/risk distribution, rank numbers, combined name/code cells, role pills, and a turnover column. This uses fields already returned by the fast sector-stocks path.
+- Provenance: the `结构证据` header now states that the chart is a shared daily-line structural diagnostic, not a strategy combo. It also shows diagnostic status and matched strategy names when the symbol detail diagnostics report a match.
+- Boundary: frontend readability and provenance wording only. No chart-diagnostic formula, strategy matching, sector-state calculation, Daily Plan selection, broker connection, order, position, or formal-forward semantics changed.
+- Validation: frontend `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings. Browser validation on `http://127.0.0.1:5173/market` confirmed `雷赛智能` loads `专用机械`, the right rail shows 39 stocks, 466.0 亿 total turnover, role distribution, turnover column, structure-evidence provenance text, diagnostic status, strategy-hit field, K-line canvas, and no horizontal overflow or console errors.
+
+## 2026-07-02 market workspace visual cockpit
+
+- Target: respond to the `板块热力图` / Market Workspace visual review that the page looked too muddy and card-heavy. The old screen used rounded glass panels, a low-contrast grey heatmap, a generic table card, and a large empty/loading K-line area that made the page read as a long report instead of a market map.
+- Frontend: rebuilt `frontend/src/views/MarketWorkspaceView.vue` as a Swiss-style market cockpit: white/neutral surfaces, one blue selection accent, 1px rules, a compact metric strip, a dominant heatmap canvas, a right-side constituent role rail, and a structure-evidence panel that only appears after a stock is selected.
+- Frontend: rebuilt `frontend/src/components/SectorHeatmap.vue` with clearer treemap semantics: red strength, green weakness, neutral insufficient data, blue selected-sector border, crisp group headers, a flat toolbar, a visible weak-to-strong scale, and white tooltips with hairline borders.
+- Loading UX: removed the default giant bottom K-line empty/loading block from the first screen. Sector and symbol requests now use small inline status strips, so a completed request cannot leave the page looking like a grey masked panel.
+- Boundary: visual hierarchy and loading presentation only. No sector-state formula, coverage denominator, strategy evidence, Daily Plan selection, broker connection, order, position, or formal-forward semantics changed.
+- Validation: frontend `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings. Browser validation on `http://127.0.0.1:5173/market` via local Edge CDP confirmed the first screen renders a heatmap canvas, the cockpit stays two-column in the real desktop content area, no evidence/K-line panel is shown before stock selection, no page-level horizontal overflow exists, first real API requests are only `/api/market-overview` and `/api/sectors`, selecting `电气设备` loads fast constituents, clicking the first row loads `天际股份` structure evidence with a K-line canvas, and no console errors were recorded.
+
+## 2026-07-02 market heatmap speed optimization
+
+- Target: speed up the `板块热力图` first screen. Baseline runtime showed `/api/sectors` already reads the existing `sector_states` pre-aggregation table and is fast, but Market Workspace auto-loaded the first sector and first symbol: `/api/sectors/{sector}/stocks` took about 4.8-5.1s and `/api/symbols/{symbol}` took about 7.9s, making the heatmap feel blocked.
+- Backend: kept `sector_states` as the aggregation table instead of adding a duplicate table. Added a default fast mode for `/api/sectors/{sector}/stocks` that returns only role-list fields and skips per-symbol strategy-engine analysis; `detail=true` keeps the old heavy diagnostics path. Added a 60s in-process cache for sector stock lists.
+- Backend: `ResearchWorkspaceService.market_overview()` now reuses an already calculated `market_regimes` row plus existing `sector_states` when versions match, instead of forcing `MarketStateService.calculate()` on every first-screen request. `MarketStateService.calculate()` also skips recalculating sector states when the cached market regime and sector states already exist.
+- Frontend: Market Workspace no longer auto-selects the first sector or first stock on mount. The heatmap and overview render first; sector constituents load after an explicit sector click/search, and symbol structure/K-line loads only after a stock click/search.
+- Boundary: performance and loading behavior only. No sector-state calculation formula, strategy evidence, Daily Plan selection, broker connection, order, position, or formal-forward semantics changed.
+- Validation: focused backend pytest passed (`6 passed, 528 deselected`); frontend `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings. After restarting the local backend, `GET /api/sectors/{sector}/stocks?detail=false` measured about 61ms on first request and 5-6ms on cache hits versus the old 3-5s path; `detail=true` still preserves the heavy diagnostic path. Browser validation on `http://127.0.0.1:5173/market` confirmed the heatmap canvas renders and first-screen network requests are only `/api/market-overview` and `/api/sectors`, with no automatic stock/detail/bar requests.
+
+## 2026-07-01 review page compact cockpit
+
+- Target: make `盘后复盘` stop behaving like a long stacked report. Baseline browser audit showed the default `/reviews` page rendered the gate, research-trial cards, 20 quality-group cards, and a 100-row table in one flow: desktop document height about 3411 px and mobile about 6874 px.
+- Frontend: refactored `frontend/src/views/ReviewView.vue` into a Swiss-style compact cockpit: a factual gate/metric strip followed by tabs `研究腿 / 质量分组 / 推荐路径`. The default `研究腿` view shows compact row summaries; quality groups are condensed into a capped internal scroll list; the full recommendation-path table is only shown in the explicit `推荐路径` tab.
+- Visual/UX: replaced tall cards with hairline row grids, one blue accent, compact labels, and stable panel heights. The recommendation table no longer creates page-level horizontal overflow; long table content is contained inside the table area.
+- Boundary: presentation and information architecture only. No review maturity calculation, strategy evidence, Daily Plan selection, data coverage denominator, broker connection, order, position, or formal-forward semantics changed.
+- Validation: frontend `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings. Edge CDP validation on `http://127.0.0.1:5173/reviews` confirmed desktop default document height is about 900 px, mobile default height about 878 px, `质量分组` is capped at 620 px internal scroll, `推荐路径` has no page-level horizontal overflow, tab switching works, and no rendered `undefined`, `NaN`, `PRODUCTION_CANDIDATE`, `research trial`, or raw `forward` token leaks were found.
+
+## 2026-07-01 strategy research mobile viewport audit
+
+- Target: audit unknown responsive issues after the desktop Strategy Research workbench became short enough. The prior mobile-ish validation was weak because the app HTML had no viewport meta tag, so mobile emulation still used a 980 px layout viewport instead of a true phone width.
+- Frontend: added the standard `frontend/index.html` document shell with `lang="zh-CN"`, UTF-8 charset, viewport meta tag, and title. Added narrow-screen Strategy Research overrides so KPI cells use two columns, candidate gate/audit grids stay compact, secondary mobile-only audit chips are hidden, and trial rows omit less critical columns at phone width.
+- Boundary: responsive layout and HTML shell only. No strategy evidence, Daily Plan selection, API payload semantics, data coverage denominator, mature/review execution, broker connection, order, position, or formal-forward gate semantics changed.
+- Validation: frontend `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings; focused backend pytest passed (`2 passed, 529 deselected`); `GET /api/strategy-research/workbench?refresh=false&fast=true` measured about 165 ms and 20,451 bytes. Edge CDP validation confirmed desktop `1280x900` still has document height about 1058 px and first trial row visible, true mobile `390x844` now has no Strategy Research horizontal overflow, mobile document height dropped from about 2767 px to 1902 px, mobile production candidate height dropped from about 822 px to 335 px, and refresh still requests `refresh=false&fast=true` with the content mask clearing afterward.
+
+## 2026-07-01 strategy research first-viewport compression
+
+- Target: finish the Strategy Research page-length cleanup after trial-row compression. Runtime audit showed tabs were visible, but the first trial row was still below a 1280x900 first viewport.
+- Frontend: removed the static process strip below the Strategy Research tabs because it duplicated workflow explanation without showing current runtime data. Tightened the KPI band, Daily Plan combo, production candidate card, workbench tabs, and compact trial rows so the default workbench becomes a single decision-first screen.
+- Boundary: presentation density only. No strategy evidence, Daily Plan selection, data coverage denominator, mature/review execution, broker connection, order, position, or formal-forward gate semantics changed.
+- Validation: frontend `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings. `GET /api/strategy-research/workbench?refresh=false&fast=true` measured about 183 ms and 20,451 bytes and still contains no bulky candidate fields or old mixed-language UI terms. Edge CDP validation on `http://127.0.0.1:5173/research` confirmed at 1280x900 the first trial row is visible (`top=822`, `bottom=869`), the document height is about 1058 px, the static process strip is absent, refresh still requests `refresh=false&fast=true`, and the content mask appears then clears.
+
+## 2026-07-01 strategy research trial-row compression and settings verification
+
+- Target: continue the Strategy Research density cleanup after evidence subtabs, and recheck the System Settings coverage/version questions raised during UI review.
+- Frontend: replaced the default `试样` tab's two-column trial cards with a compact table-like row list. The row keeps symbol, sleeve/strategy, score, reference, entry, target, stop, floating return, reclaim/monitoring status, observation status, and review date visible while shortening the default panel.
+- Frontend/API wording: refined the Strategy Research content-area overlay into a full content mask with a slim top status strip instead of a blocky floating label, and removed visible English `research trial` / `forward` / `mature outcome` wording from the default trial/action/evidence messages.
+- Settings verification: `/api/data-coverage` reports `gte_120=3182`, `eligible_symbols=3198`, and `active_symbols=5207`; the page displays the formal strategy denominator as `3182 / 3198` and keeps `5207` only as full-market active-symbol context. All recent rows are full coverage, so the page correctly shows `最新覆盖日 2026-06-30` instead of the old tie-row `最低覆盖日 2026-06-18`.
+- Strategy-version verification: `/api/strategy-versions?refresh=false` returns 6 compact rows with 0 duplicate `(strategy_key, version)` groups; the browser table renders 6 rows with no duplicate strategy names.
+- Boundary: presentation, wording, and runtime verification only. No strategy evidence, Daily Plan selection, mature/review execution, broker connection, order, position, formal-forward gate, or denominator semantics changed.
+- Validation: frontend `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings. Edge CDP validation on `http://127.0.0.1:5173/research` confirmed 4 compact trial rows, no old trial grid, default trial panel about 324 px, no stale overlay, and no `未定义状态`; validation on `/settings` confirmed `3182 / 3198`, `全库活跃 5207`, `最新覆盖日 2026-06-30`, 6 strategy rows, and no duplicate strategy names.
+
+## 2026-07-01 strategy research evidence subtabs
+
+- Target: continue reducing Strategy Research page length and information density after the main fast workbench refactor. Browser audit showed the `证据` tab still rendered allocation evidence, sample acquisition, mature preview, and iteration queue as one stacked report; at the tested viewport its default panel height was about 2037 px.
+- Frontend: split `证据` into internal `样本 / 复盘 / 配额 / 队列` subtabs. `样本` is the default short evidence view; the longer mature-review preview, allocation evidence refresh, and iteration queue are now explicit choices instead of always being expanded.
+- Boundary: information architecture only. No strategy evidence, Daily Plan selection, mature/review execution, broker connection, order, position, or formal-forward semantics changed.
+- Validation: frontend `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings; focused backend pytest passed (`1 passed, 530 deselected`); Edge CDP validation on `http://127.0.0.1:5173/research` confirmed default `证据` height dropped to about 676 px, `复盘 / 配额 / 队列 / 样本` switch correctly, refresh still requests `refresh=false&fast=true`, and the content mask clears after refresh.
+
+## 2026-07-01 strategy research fast-tab polish
+
+- Target: remove remaining fast-mode visual dead ends after the main Strategy Research workbench refactor. Browser tab-height audit found `路径` rendered as a blank panel because route/complement reports are skipped in fast mode, and `策略明细` rendered the lightweight fast strategy row through the full strategy-detail card, producing empty fields and `未定义状态`.
+- Frontend: added a compact `路径` empty state explaining that the fast summary intentionally skips long path reports. Fast-mode strategy rows now render as a short summary card with historical samples, path win rate, path return, forward count, and formal-gate status instead of the full detail lane stack.
+- Wording: added Chinese labels for fast-summary/formal-gate enum values so the rendered Strategy Research page no longer shows `未定义状态` for `FORMAL_GATE_REQUIRED`, `FAST_SUMMARY_*`, `WAIT_UNTIL_NEXT_REVIEW_DATE`, or `WEEKDAY_FAST_SUMMARY`.
+- Boundary: presentation and label cleanup only. No strategy evidence, route calculation, Daily Plan selection, broker connection, order, position, or formal-forward semantics changed.
+- Validation: frontend `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings; focused backend pytest still passed (`1 passed, 530 deselected`); Edge CDP validation on `http://127.0.0.1:5173/research` confirmed `路径` has a 101 px explanatory empty state, `策略明细` uses a 245 px fast summary card instead of the previous 1776 px detail panel, and no tab contains `未定义状态`.
+
+## 2026-07-01 strategy research fast payload slimming
+
+- Target: finish the Strategy Research workbench optimization after the endpoint became fast but still returned a large first-screen payload. The live `workbench?refresh=false&fast=true` response was about 270 KB because the production-candidate object still included deep audit fields such as slot review, historical evidence, legacy candidate, backup/rollback/archive candidates, and pivot audit.
+- Backend/API: added a compact fast-workbench candidate helper and applied it to the top-level candidate, the nested `daily_plan_combo.current_research_combo_candidate`, and the fast strategy row. The full audit candidate remains available to non-fast/internal paths; the fast Strategy Research page only receives fields it renders: label/key, metrics, concentration snapshot, gate flags, review flags, paper review date, formal slot counts, and hard safety boundaries.
+- Frontend: Strategy Research now presents the current candidate as `趋势轮动 163/93 生产候选`, removes the `已归档旧组合` strip, avoids showing the raw current candidate key or `PRODUCTION_CANDIDATE`, and translates the visible review/failure labels that remained in raw enum form.
+- Boundary: first-screen payload and UI wording only. No strategy evidence, audit artifact, formal-forward provenance, broker connection, order, position, or production gate semantics changed.
+- Validation: focused backend pytest passed (`1 passed, 530 deselected`) with `PYTHONPATH=.;..`; frontend `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings; after restarting the stale local backend process, `GET /api/strategy-research/workbench?refresh=false&fast=true` measured about 204 ms and 20,470 bytes and no longer contained the bulky candidate keys. Edge CDP validation on `http://127.0.0.1:5173/research` confirmed the Chinese label appears, raw candidate/status/archived-old-combo text is absent, refresh requests `refresh=false&fast=true`, and the content mask clears after refresh.
+
+## 2026-07-01 strategy research fast workbench and tabbed layout
+
+- Target: make Strategy Research load as a human workbench instead of a slow long report. The previous `workbench?fast=true` path still called full strategy summary, routes, complementarity, and readiness, so local first-screen latency measured about 72.5 seconds.
+- Backend/API: `/api/strategy-research/workbench?fast=true` now builds a compact fast payload from `_strategy_workbench_daily_plan_bridge_fast()` plus a lightweight production-candidate strategy row. The fast path skips `strategy_research_summary()`, route research, complementarity, and readiness; measured local `refresh=false&fast=true` response is about 0.27-0.47 seconds. Focused regression asserts fast workbench does not call those slow sections.
+- Frontend: Strategy Research now keeps first-screen content to the decision workbench: KPI band, Daily Plan combo, current production candidate, and next action. Trial rows, sample/evidence plans, route/complement detail, and strategy cards move behind factual tabs (`试样 / 证据 / 路径 / 策略明细`). The refresh button performs a lightweight reread instead of triggering heavy seed/rebuild work; heavy rebuild remains under `重建历史样本`.
+- Visual/UX: applied a Swiss workbench treatment with white surface, blue accent, hairline separators, lower card radius, and compact tab controls. Replaced the Element Plus content loading directive with a manual content-area overlay so a completed request cannot leave a stale mask.
+- Boundary: UI/API performance and layout only. No strategy evidence, sample provenance, broker connection, order, position, formal-forward gate, or trading safety semantics changed.
+- Validation: `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings; focused backend pytest passed; browser validation on `http://127.0.0.1:5173/research` confirmed first-screen render, tab switching, `refresh=false&fast=true` refresh requests, and content mask clearing after refresh.
+
+## 2026-07-01 strategy research content-wide loading mask
+
+- Target: replace the fragmented Strategy Research loading state shown in the user screenshot, where multiple cards/sections each showed their own gray mask and spinner.
+- Frontend: wrapped the page content below the header in a single `research-content` container and moved research-summary loading to one content-wide Element Plus mask. Removed the refresh strip and removed per-section masks from the summary, complementarity, route, and strategy-grid panels; kept the independent combo-allocation evidence button mask.
+- Boundary: visual loading-state change only. No API payload, strategy evidence, gates, broker/order, position, or formal-forward semantics changed.
+- Validation: `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings; browser validation on `http://127.0.0.1:5173/research` confirmed refresh shows exactly one `.research-content` mask, zero nested section masks, no old refresh strip, and the mask disappears after the request completes.
+
+## 2026-07-01 Wyckoff fifth-watch Daily Plan connection
+
+- Target: after the capacity-slot audit found only an observation-quality Wyckoff result, connect it to the system without turning it into a primary combo, capacity-fill path, recommendation, position, order, or formal-forward sample.
+- Backend: `DailyPlanService` now reads `logs/wyckoff_structural_capacity_slot_audit_20260701.json` through a tolerant artifact helper and exposes `research_combo_summary.research_shadow_watch`. The payload carries `candidate_key=WYCKOFF_STRUCTURAL_FIFTH_WATCH`, the best watch filter, 7-row metrics, observation rows, source artifacts, and hard boundaries: `safe_to_trade=false`, `forward_validation_eligible=false`, `creates_trade_thesis=false`, `creates_position=false`, `places_order=false`, `counts_as_formal_forward=false`, `switch_daily_plan_current=false`, `fills_capacity_slot=false`, and `can_confirm_buy=false`.
+- Frontend: Daily Plan now renders a `第五观察位` panel inside the research-combo area with metrics, source artifact, boundary chips, and the 7 historical observation rows. It does not add any buy/confirm action and does not change `recommendations`, `inactive_recommendations`, candidate ranking, or scan counts.
+- Test: added a focused backend regression with a temporary Wyckoff audit artifact to assert the shadow watch appears only under `research_combo_summary`, while recommendations and inactive recommendations remain empty and all trading/position/order/formal-forward flags are false.
+- Boundary: research-only / shadow-only UI and API connection. Current strongest combo remains `trend_ex_cyclical_combo_context_source_163_93_v1`; Wyckoff structural remains rejected for primary combo and same-day capacity fill.
+- Validation: `py_compile` passed for touched backend service/test; focused pytest passed (`1 passed, 529 deselected`) with `PYTHONPATH` set to repo root plus `backend`; frontend `npm run build` passed with existing Rollup PURE-comment and large chunk warnings.
+
+## 2026-07-01 strategy research refresh UX and hydration fix
+
+- Target: fix Strategy Research refresh feeling noisy and stale: manual refresh showed multiple large section loading masks, and completed requests did not reliably hydrate all frontend panels.
+- Backend/API: `/api/strategy-research/workbench` now returns `trial_recommendations` and top-level `current_research_combo_candidate` in the aggregate payload, matching the daily-plan bridge fields the page already displays.
+- Frontend: added `getStrategyResearchWorkbench()` and changed `StrategyResearchView.vue` to load/refresh from one aggregate request. Refresh now keeps current results visible, shows a compact status strip (`正在刷新研究摘要`), and applies the returned payload to all related panels in one pass.
+- Boundary: UI/API hydration only. No strategy evidence, gates, universe, broker connection, order, position, or formal-forward semantics changed.
+- Validation: frontend `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings; focused backend pytest passed (`4 passed, 526 deselected`) after setting `PYTHONPATH` to repo root plus `backend`; browser validation opened `http://127.0.0.1:5173/` and verified the Strategy Research page renders, refresh status appears while the request is in flight, disappears after completion, and `/api/strategy-research/workbench?refresh=true` is the refresh request.
+
+## 2026-07-01 recent daily all-ready display fix
+
+- Target: fix the confusing `最低覆盖日 2026-06-18` display when all recent daily dates have full coverage.
+- Root cause: `recent_daily.dates` currently returns eight fully covered dates from `2026-06-18` through `2026-06-30`, each with `missing=0` and `coverage=1.0`. The frontend `weakestRecent` reducer kept the first row on ties, so the all-ready state displayed the oldest date as the "lowest" coverage day.
+- Frontend: added `recentDisplay`; when all recent rows have `missing=0`, the card now labels the row as `最新覆盖日` and shows the latest returned date. It falls back to `最低覆盖日` only when an actual gap exists.
+- Boundary: display logic only. No backend coverage calculation, data backfill, strategy gate, position, order, or evidence semantics changed.
+- Validation: `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings; Edge headless opened `http://127.0.0.1:5173/settings` and verified `最新覆盖日 2026-06-30` renders and the old misleading `最低覆盖日 2026-06-18` combination is absent.
+
+## 2026-07-01 Wyckoff structural capacity-slot audit
+
+- Target: continue the Wyckoff structural evaluation after the user asked not to be mechanically limited by date-average gates. Tested whether the source should join as capacity fill or only as a fifth observation slot.
+- Script/artifact: added `scripts/wyckoff_structural_capacity_slot_audit.py` and generated `logs/wyckoff_structural_capacity_slot_audit_20260701.json`. The audit uses existing historical replay samples only and separates `same-day capacity fill` from `fifth watch` semantics.
+- Capacity-fill result: 201 candidate specs, 168 capacity packages, passing capacity packages = 0. Best capacity package adds 25 same-day fill rows and raises date average from +3.2978% to +3.4536%, but trade win falls to 62.7660%, trade average falls to +6.8338%, worst date worsens to -6.0731%, and max-year share worsens by +3.8637 pct. Do not add as capacity fill.
+- Fifth-watch result: 44 watch candidates. Best watch filter `structural_wyckoff_only_all_sectors_all_routes_weak_base_structural` selects 7 observation rows / 7 dates / 7 symbols with 20d win 100.0%, average +8.2122%, worst return +2.8318%, worst MAE -5.2614%, and top-year share 42.8571%. This does not alter core combo metrics.
+- Decision: do not merge Wyckoff structural into the primary combo or capacity-fill path. It may be worth exposing only as a research shadow fifth-watch candidate, behind explicit `creates_position=false` and no Daily Plan current switch.
+- Boundary: historical replay / simulated shadow audit only. No production switch, no formal-forward evidence, no thesis/position/order, and no broker connection.
+
+## 2026-07-01 system settings hard-boundary wording refresh
+
+- Target: update the System Settings boundary card after the local hard constraints were narrowed, so the frontend no longer presents adjustable capacity/product rules as "不可突破".
+- Frontend: `SystemSettingsView.vue` now labels the panel as `当前硬约束` and lists the current hard boundaries: local documentation, UTF-8 without BOM, no broker connection or automatic order, real positions only from user-confirmed trade details, formal recommendations defaulting to Daily Plan, and no trading conclusions from Settings.
+- Boundary: wording-only frontend update. It does not change recommendation selection, broker/order behavior, position creation logic, or strategy parameters.
+- Validation: `pnpm build` passed with existing Rollup PURE-comment and large chunk-size warnings; touched files are UTF-8 without BOM; `rg` confirms the live `SystemSettingsView.vue` boundary card now renders `当前硬约束` and no longer contains the old capacity-limit boundary text.
+
+## 2026-07-01 backfill stalled-batch auto-stop
+
+- Target: make `backfill_research_data.bat` stop automatically when there is no missing data or when repeated requests cannot reduce the remaining gaps.
+- CLI: `backend/app/scripts/backfill_research_data.py` now tracks remaining recent/history work after each batch. The default `--max-stalled-batches=3` stops `recent`, `history`, and `all` after 3 consecutive batches with no reduction in remaining work; `--max-stalled-batches 0` disables the guard for deliberate long retries.
+- Batch file: startup text now states the default behavior: stop when complete or after 3 stalled batches.
+- Boundary: no new data source, strategy change, broker connection, order, position, or evidence relabeling. This only prevents unproductive backfill loops.
+- Validation: focused pytest passed for completion, max-batch, and stalled-batch loop behavior (`3 passed, 526 deselected`). `backfill_research_data.bat status` reports recent daily `ready=true`; `backfill_research_data.bat all --max-batches 1` exits immediately with `[DONE] 没有缺失数据，补齐任务完成。`
+
+## 2026-07-01 remove settings history backfill governance panel
+
+- Target: remove the System Settings panel highlighted by the user: `历史K线后台治理`.
+- Frontend: deleted the entire history-backfill governance section from `SystemSettingsView.vue`, including its template block, `loadFullCoverage`, `fullCoverageLoading`, `historyBackfill`, `historyEvent`, `lastRepair`, the `getCoverageFull` import, and the dedicated `history-*` CSS selectors. Removed the now-unused `getCoverageFull` API helper from `frontend/src/api/core.ts`.
+- Boundary: this is a UI/code removal for the settings page only. Backend coverage/backfill APIs and background workers remain available for other workflows; no strategy universe, data, trading gate, position, broker, or evidence semantics changed.
+- Validation: `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings; `rg` confirmed no remaining `历史K线后台治理` / `loadFullCoverage` / `historyBackfill` / `history-card` references in the touched frontend files; Edge headless opened `http://127.0.0.1:5173/settings` and verified the removed texts are absent while `主板策略日线覆盖`, `策略版本`, `近日日线运行质量`, `外部数据调用额度`, and `不可突破的运行边界` still render.
+
+## 2026-07-01 Wyckoff structural shadow source audit
+
+- Target: answer the current direction without waiting for future due-review dates by testing the newly identified Wyckoff structural shadow-source idea on existing local mature historical replay evidence.
+- Script/artifact: added `scripts/wyckoff_structural_shadow_source_audit.py` and generated `logs/wyckoff_structural_shadow_source_audit_20260701.json`. The audit compares structural `WYCKOFF_ACCUMULATION` / `TREND_PULLBACK` families against a right-side `BREAKOUT_IGNITION` comparator, using signal-date-visible fields only.
+- Result: 216 specs considered, 145 candidate specs, 580 simulated packages, and 0 passing packages. Structural passing packages = 0; right-side passing packages = 0. Decision=`WYCKOFF_STRUCTURAL_SHADOW_SOURCE_NOT_READY_KEEP_163_93_CURRENT`.
+- Best structural package: `structural_wyckoff_only_all_sectors_weak_repair_weak_base_structural_ex2025`, 12-source-sample pool / 8 signal dates / 12 symbols, selected 8 shadow rows. It improves scale to 171 trades / 97 dates, trade win to 66.0819%, trade average to +7.5644%, worst date to -3.5221%, and max-year share to 40.9357%, but fails the 163/93 gate because average date return drops to +2.6671% versus required +3.2978%.
+- Decision: do not absorb or switch. Keep `trend_ex_cyclical_combo_context_source_163_93_v1` current; classify Wyckoff structural as shadow/negative evidence with some diagnostic value. The now-actionable direction is not waiting for `000429`, but pivoting to another independent source family that can preserve date-average quality while adding samples.
+- Project rule: added `Direction Questions Need Immediate Replay` to `references/project-rules.md` so future direction questions do not lead with future-date waiting when a historical replay/source audit can move now.
+- Boundary: historical replay / simulated source audit only. No Daily Plan switch, no strategy config change, no thesis/position/order/formal-forward sample, and no broker connection.
+
+## 2026-07-01 strategy-market coverage denominator fix
+
+- Target: explain and fix the misleading System Settings coverage card that showed `3182 / 5207`.
+- Root cause: the card mixed a strategy-market numerator with an all-active-market denominator. The current research/production universe is configured as `strategy_markets=["主板"]`, but `eligible_symbols` previously counted all ACTIVE securities, including 创业板, 科创板, and 其他. Local DB facts: ACTIVE=5207; strategy-market active main-board symbols=3198; >=120 valid daily bars within that strategy market=3182. The 2025 active symbols below 120 bars are mostly non-strategy markets: 创业板 937, 科创板 609, 其他 463, 主板 16.
+- Backend/API: `CoreMarketDataService.coverage()` now uses the configured strategy markets for `eligible_symbols`, `gte_120`, and `gte_320`, while retaining `active_symbols`, `all_active_gte_120`, `universe_symbols`, and `strategy_markets` for audit context.
+- Frontend: System Settings now labels the card as `主板策略日线覆盖` and explains that 创业板/科创板 are not part of the formal recommendation denominator. The rendered ratio is now `3182 / 3198`; full active universe remains visible as `全库活跃 5207 只`.
+- Boundary: this is a reporting/denominator correction only. It does not expand the strategy universe, connect brokers, place orders, create positions, or relabel evidence.
+- Validation: focused pytest passed (`3 passed, 525 deselected`, one existing FastAPI `TestClient` deprecation warning); `py_compile` passed; `pnpm build` passed with existing Rollup PURE-comment and large chunk warnings; API summary returned `eligible_symbols=3198`, `gte_120=3182`, `active_symbols=5207`; Edge headless opened `http://127.0.0.1:5173/settings` and verified `主板策略日线覆盖`, `3182 / 3198`, and no old `3182 / 5207` text.
+
+## 2026-07-01 WyckoffTradingAgent open-source review
+
+- Target: read `YoungCan-Wang/WyckoffTradingAgent` as a possible external Wyckoff source, without blindly absorbing code or strategy thresholds into this system.
+- Source state: fetched `origin/main` from `https://github.com/YoungCan-Wang/WyckoffTradingAgent`; latest remote commit reviewed was `32e78b1` (`2026-07-01 10:36:45 +0800`, `feat: expose recommendation eval tool`). Core strategy reading used the stable files around `core/wyckoff_engine.py`, `core/candidate_policy.py`, `core/candidate_selection_score.py`, `core/mainline_engine.py`, `core/layer2_strength.py`, `workflows/backtest.py`, `core/backtest_metrics.py`, and `docs/SIGNAL_FEEDBACK_LOOP.md`; the latest commit only exposes recommendation evaluation as a tool and does not change the main L4/candidate-policy judgment.
+- Finding: the project is a full AGPL-3.0 product stack, not a drop-in strategy module. It mixes TickFlow/AkShare/BaoStock/Tushare/Supabase/LLM/web/CLI/GitHub Actions concerns, so direct code absorption is unsuitable for this system.
+- Useful transferable ideas: keep candidate shadow score observational until outcomes prove lift; split structural Wyckoff triggers (`spring`, `lps`, `compression`, `trend_pullback`) from naked right-side triggers (`sos`, `evr`); block or observe-only pure LPS/TrendPB/EVR and weak ABC confirmations; persist signal outcomes by horizon before promoting any ranking rule.
+- Local gate comparison: no external evidence was found that beats or preserves the current `trend_ex_cyclical_combo_context_source_163_93_v1` gate. Existing local facts still show retired `WYCKOFF_ACCUMULATION` must not be revived by threshold tweaks, and the 163/93 fresh-source scan found 0 passing packages across 134,412 tested packages.
+- Decision: do not absorb this repo as a production strategy or Daily Plan switch. Treat it as a design reference for a future `WYCKOFF_STRUCTURAL_SHADOW_SOURCE` replay: structural-only Spring/LPS/Compression versus naked SOS/EVR, visible fields only, outcome-backed comparison against the 163/93 gate.
+- Boundary: documentation/research-source review only. No code import, no strategy config change, no thesis/position/order/formal-forward evidence creation, and no broker connection.
+
+## 2026-07-01 delisted-symbol recent backfill exclusion
+
+- Target: stop `backfill_research_data.bat all` from repeatedly chasing recent daily bars for delisted-name symbols that are still marked `ACTIVE` in the local universe.
+- Root cause: `600421/600599/600636/600696` are named `退市华嵘/退市熊猫/退市国化/退市岩石`, but the local `symbol_universe` rows still had `listed_status=ACTIVE`. Recent daily coverage counted them as expected active main-board symbols, so the default `all` loop kept retrying unavailable post-delisting/suspended bars.
+- Backend: `BasicSymbolInitializer.sync_from_baostock()` now marks names starting with `退市` as `DELISTED` even when the upstream status is still active and no `outDate` is present. `CoreMarketDataService._recent_daily_symbols()` also defensively excludes rows with `delisted_on` or names starting with `退市`.
+- Boundary: no new data source is added. AshareHub/MyData are not connected; this is a universe lifecycle and coverage-pool fix only.
+- Validation: focused pytest passed for delisted-name universe sync, recent daily symbol exclusion, and existing recent daily backfill targeting (`3 passed, 524 deselected`). `backfill_research_data.bat status` now reports recent daily `ready=true` with 0 missing cells across the 8 target dates. `git diff --check` passed with only existing LF/CRLF warnings for local `.bat` files.
+
+## 2026-07-01 Zhihu small-cap/concept proxy audit rejected
+
+- Target: verify the provided Zhihu links before considering absorption, with local backtest evidence and a hard comparison against the current strongest `trend_ex_cyclical_combo_context_source_163_93_v1`.
+- Source extraction: used the authenticated local Chrome CDP session to save `logs/zhihu_small_cap_rotation_sources_20260701.json`. The links did not provide a direct small-cap rotation formula: they map to 60MA/RSI trend, S1 event/concept discretionary trading, ETF MACD, QMT/AI tooling, and general momentum/taxonomy discussion.
+- Script: added `scripts/zhihu_small_cap_direction_proxy_audit.py`, which classifies source actionability and runs only locally testable A-share proxy specs. Low 20-day traded amount is used as the small-cap proxy because point-in-time free-float market cap is not available locally.
+- Result: generated `logs/zhihu_small_cap_direction_proxy_audit_20260701.json`. Tested 8 proxy/parameter variants; passing variants = 0. Best variant `concept_proxy_avoid_extreme_chase_monthly_hold20` selected 625 trades / 125 signal dates with trade win 51.04%, average trade return +2.2839%, average date return +2.2839%, worst date -15.9494%, worst trade -40.5260%, and worst MAE -44.0526%.
+- Decision: do not absorb. The best proxy fails the 163/93 gate on trade win, trade average, date average, worst date, worst trade, and worst MAE. ETF MACD remains untested because the local universe has only A-share bars and no ETF bars.
+- Boundary: research-only external-source audit and historical proxy backtest. No Daily Plan switch, no production candidate, no thesis/position/order/formal-forward sample creation.
+
+## 2026-07-01 test-system real trade record gate relaxed
+
+- Target: align code with the updated local hard boundaries after strict provenance-separation was removed from the skill non-negotiables. The remaining hard execution boundaries are no broker connection, no automatic orders, and real positions only after user-confirmed real trade details.
+- Backend/API: `PortfolioService.real_trade_gate()` no longer blocks `PAPER_OBSERVATION`, `RESEARCH_TRIAL`, or `forward_validation_eligible=false` candidates from user-entered real trade records. It now reports `USER_CONFIRMED_REAL_TRADE_ALLOWED` and `candidate_scope=TEST_SYSTEM_RESEARCH_CANDIDATE`; production preflight counts these rows as user-confirmable while formal switch status still comes from `production_promotion_gate`.
+- UI-facing text: paper-observation counter-evidence no longer says the row can never be confirmed; it now says the row is a test-system observation and should only be recorded after a real user trade.
+- Boundary: this does not connect brokers or place orders automatically. Position creation still requires user-entered actual price, quantity, position size, and trade date; existing price, lot-size, concentration, T+1, and position-cap checks still apply.
+- Validation: installed missing global `pytest`; focused backend tests passed for the real-trade gate and three user-confirmed buy paths (`4 passed`, one existing FastAPI `TestClient` deprecation warning).
+
+## 2026-07-01 strategy version latest-only settings list
+
+- Target: keep the System Settings strategy-version table compact by showing only the latest row for each strategy key instead of every historical version.
+- Backend/API: `/api/strategy-versions` now selects one latest row per `strategy_key`, comparing `effective_from` first and then `version`, and returns the compact list consumed by the settings page.
+- Test: added a focused regression that seeds two versions for one strategy and verifies only the latest version is returned while single-version strategies remain visible.
+- Boundary: display/API compaction only. Historical strategy-version rows remain in the database for audit and rollback; no strategy parameters, recommendation gates, positions, broker connections, or evidence labels are changed.
+- Validation: focused pytest passed (`1 passed, 524 deselected`, one existing FastAPI `TestClient` deprecation warning); `py_compile` passed; `ruff F821` passed; Edge headless opened `http://127.0.0.1:5173/settings` and verified the rendered strategy table has 6 rows with no duplicate strategy names; touched files are UTF-8 without BOM.
+
+## 2026-07-01 local runtime startup and first-screen fast path fix
+
+- Target: fix the frontend proxy error burst caused by the backend crashing during uvicorn import and by slow first-screen endpoints.
+- Root cause: `routes_core_trading.py` now imports root-level `scripts.*` production-switch helpers, but `start_local_stack.bat` launched uvicorn from `backend/`, leaving the project root out of the import path. After startup was fixed, `/api/daily-plan` and research summary paths were still vulnerable to slow full portfolio/research aggregation.
+- Backend/startup: `backend/app/main.py` now inserts the project root into `sys.path` before route imports, and `start_local_stack.bat` sets `PYTHONPATH=%ROOT%;%ROOT%backend`, prefers `backend\.venv\Scripts\python.exe`, and forces UTF-8 console encoding.
+- API: `/api/daily-plan`, `/api/strategy-research?summary=true&refresh=false`, and `/api/strategy-research/rework-experiment-plan` now default to lightweight `fast=true` payloads. Full slow evidence paths remain available with `fast=false`.
+- Result: local backend is listening on `127.0.0.1:8000`; smoke checks passed for `/health`, `/api/daily-plan`, `/api/strategy-research?summary=true&refresh=false`, `/api/strategy-research/rework-experiment-plan`, `/api/events/summary`, `/api/reviews/summary`, `/api/market-overview`, `/api/sectors`, and `/api/strategy-research/routes?refresh=false` with the slowest response around 1.84s.
+- Boundary: this restores system availability and Daily Plan visibility. It does not bypass formal evidence gates, connect brokers, place orders, create real positions, or relabel research/paper evidence as formal forward.
+- Validation: `python scripts/agent_quant_quick_check.py` passed; focused backend tests for fast-mode/default production-switch paths passed earlier in this batch; frontend build passed earlier in this batch; touched files are UTF-8 without BOM; `git diff --check` passed with only existing LF/CRLF warnings for local `.bat` files.
+
+## 2026-07-01 test-system research gate wording relaxed
+
+- Target: align system-design wording with the user's clarification that this is a test system, so research candidates should not be blocked by a formal production-release rule that requires historical replay, real forward samples, and manual review all at once.
+- Docs: updated `docs/system_design.md` so `StrategyResearchService` is described as research display grading and test-system launch audit, not a hard production publication gate. The strategy gate now states that historical replay, paper observation, backfilled samples, real forward evidence, and manual review are separate evidence tiers for display and audit.
+- Boundary: this removes the absolute test-interface publication requirement, but does not erase provenance separation or authorize broker connections, orders, real position creation, or relabeling research/paper/backfilled evidence as real forward evidence.
+- Validation: documentation-only change; UTF-8 without BOM check pending in this batch.
+
+## 2026-07-01 post-ready retry plan surfaced
+
+- Target: make the production switch retry path auditable as a scheduled operator plan, not only a vague `WAITING_FOR_DAILY_BAR_READY` status.
+- Script/API/UI: `scripts/production_switch_post_ready_retry.py` now writes a top-level `retry_plan`. `production_switch_preflight.production_switch_post_ready_retry` exposes the same plan, and Daily Plan displays the scheduled retry time and command in the post-ready retry row.
+- Result: regenerated `logs/production_switch_post_ready_retry_20260701.json`. `retry_plan.status=SCHEDULED_AFTER_DAILY_BAR_READY`, `scheduled_after=2026-07-01T15:30:00`, `command="python scripts/production_switch_post_ready_retry.py --through-date 2026-07-01"`, `will_attempt_backfill=true`, `will_run_due_mature_audit=true`, `will_run_full_audit=true`, `will_run_completion_audit=true`, `counts_as_formal_forward=false`, and `creates_order_or_position=false`.
+- Boundary: this moves the workflow toward production operations by making the next retry explicit. It still does not disable formal evidence gates, connect brokers, place orders, create positions, or relabel pending research evidence.
+
+## 2026-07-01 post-ready retry rerun before daily-bar checkpoint
+
+- Target: continue the production-switch push by rerunning the full post-ready retry chain for `2026-07-01`, using current local state rather than stale preflight output.
+- Command: `python scripts/production_switch_post_ready_retry.py --through-date 2026-07-01`.
+- Result: regenerated `logs/production_switch_post_ready_retry_20260701.json` and `logs/production_switch_formal_forward_gap_probe_20260701.json`. Current status remains `WAITING_FOR_DAILY_BAR_READY`; `daily_bar_availability.now=2026-07-01T05:16:30`, `status=INTRADAY_NOT_FINAL`, `next_retry_after=2026-07-01T15:30:00`, `gap_probe_status=DEFERRED_UNTIL_DAILY_BAR_READY`, `matured_due_count=0`, `pending_due_count=4`, `formal_switch_ready=false`, and `can_real_trade=false`.
+- Boundary: because the system is still before the conservative daily-bar checkpoint, the retry intentionally did not call data sources or record a source failure. It also did not connect brokers, place orders, create positions, or relabel pending research rows as formal forward.
+- Next action: rerun the same post-ready retry chain after `2026-07-01T15:30:00` Beijing time. If `000429 / 2026-07-01` is still missing then, classify it as post-close source/data availability failure and keep formal production blocked until real formal-forward evidence exists.
+
+## 2026-07-01 post-ready production-switch retry pipeline
+
+- Target: convert the formal-forward gap action from a single probe into a full post-daily-bar-ready retry bundle, so Daily Plan can leave an auditable record after the 15:30 daily-bar checkpoint without bypassing production gates.
+- Script/API: added `scripts/production_switch_post_ready_retry.py`. `POST /api/production-switch/formal-forward-gap/refresh` now runs the retry pipeline and returns `retry`, `audit`, `gap_probe`, `full_audit`, `completion_audit`, `formal_forward_gap`, and `raw_preflight`. Preflight embeds lightweight `production_switch_post_ready_retry` status.
+- Frontend: Daily Plan now labels the action as `后置重试留档` and renders the retry status, gap-probe status, matured/pending due counts, completion status, and next action.
+- Result: `logs/production_switch_post_ready_retry_20260701.json` reports `status=WAITING_FOR_DAILY_BAR_READY`, `gap_probe_status=DEFERRED_UNTIL_DAILY_BAR_READY`, `daily_bar_availability.status=INTRADAY_NOT_FINAL`, `next_retry_after=2026-07-01T15:30:00`, `matured_due_count=0`, `pending_due_count=4`, `formal_switch_ready=false`, and `can_real_trade=false`.
+- Boundary: this is the next production-readiness loop, not an override. It does not connect brokers, place orders, create positions, delete old evidence, or relabel research/paper rows as formal forward.
+- Validation: focused production-switch pytest passed (`17 passed, 504 deselected`, one existing FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup PURE-comment and large chunk warnings; `python scripts/agent_quant_quick_check.py` passed and still reports 4 due pending `000429` rows; touched files are UTF-8 without BOM; `git diff --check` passed with only existing LF/CRLF warnings for local bat files.
+
+## 2026-07-01 pre-close formal-forward backfill deferral
+
+- Target: prevent the production-switch gap probe from creating misleading data-source failure evidence before the same-day daily bar can reasonably exist.
+- Script: `scripts/production_switch_formal_forward_gap_probe.py` now classifies `daily_bar_availability` before attempting backfill. If the target date is today and current Beijing time is before the conservative `15:30` daily-bar checkpoint, `--execute-backfill` is deferred instead of calling BaoStock/MOOTDX/TickFlow.
+- Result: regenerated `logs/production_switch_formal_forward_gap_probe_20260701.json`. Current status is `DEFERRED_UNTIL_DAILY_BAR_READY`, `daily_bar_availability.status=INTRADAY_NOT_FINAL`, `next_retry_after=2026-07-01T15:30:00`, `errors=[]`, `backfill_result=null`, and blockers include `BACKFILL_DEFERRED_UNTIL_DAILY_BAR_READY` plus `WAIT_FOR_POST_CLOSE_DAILY_BAR` instead of `BACKFILL_SOURCE_ERROR`.
+- Artifacts: regenerated `logs/production_switch_full_audit_20260701.json`, `logs/production_switch_completion_audit_20260701.json`, and the embedded handoff summary from the cleaner probe state. Formal production remains blocked because the four due `000429` rows are still pending and no formal-forward evidence exists.
+- Boundary: this cleans production evidence timing. It does not connect brokers, place orders, create positions, delete audit evidence, or relabel research rows as formal forward.
+- Validation: focused production-switch pytest passed (`17 passed, 503 deselected`, one existing FastAPI `TestClient` deprecation warning); `python scripts/agent_quant_quick_check.py` passed; `git diff --check` passed with only existing LF/CRLF warnings for local bat files.
+
+## 2026-07-01 formal-forward daily-bar timing classifier
+
+- Target: reduce the production-switch blocker ambiguity for the `000429 / 2026-07-01` formal-forward gap by distinguishing same-day intraday daily-bar timing from post-close or historical data-source failure.
+- Script/API: `scripts/production_switch_formal_forward_gap_probe.py` now writes `daily_bar_availability` with `status`, `target_date_relation`, `ready_after=15:30`, `next_retry_after`, and `wait_reason`. Preflight exposes this under `formal_forward_gap.gap_probe.daily_bar_availability`.
+- Frontend: Daily Plan forward-gap panel now displays the daily-bar status and next retry time beside target symbols/dates, missing valid bars, fallback counts, and checked sources.
+- Result: regenerated `logs/production_switch_formal_forward_gap_probe_20260701.json`. On the current local Beijing runtime (`2026-07-01T04:54:58`), the target `2026-07-01` bar is classified as `INTRADAY_NOT_FINAL`, with `next_retry_after=2026-07-01T15:30:00` and blocker `WAIT_FOR_POST_CLOSE_DAILY_BAR`. Four due `000429` rows remain pending and formal production remains blocked.
+- Artifacts: regenerated `logs/production_switch_full_audit_20260701.json`, `logs/production_switch_completion_audit_20260701.json`, and `logs/production_switch_handoff_summary_20260701.md`; the handoff summary now includes the daily-bar timing state.
+- Boundary: this is production-readiness diagnostics only. It does not treat a same-day missing daily bar as formal-forward evidence, does not connect brokers, does not place orders, and does not create real positions.
+- Validation: focused production-switch pytest passed (`17 passed, 503 deselected`, one existing FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup PURE-comment and large chunk warnings; `python scripts/agent_quant_quick_check.py` passed; touched files are UTF-8 without BOM; `git diff --check` passed with only existing LF/CRLF warnings for local bat files.
+
+## 2026-07-01 real-trade record gate audit-source cleanup
+
+- Target: respond to the interception-logic cleanup request without deleting the backend protection that prevents research/paper rows from becoming real manual fills or positions.
+- Backend/API: production-switch acceptance, goal matrix, and promotion requirements now use `real_trade_record_gate` as the primary evidence source. `daily_plan_confirmation_gate` remains only as a compatibility alias on the preflight payload.
+- Scripts/artifacts: `production_switch_drill_audit.py`, `production_switch_full_audit.py`, `production_switch_completion_audit.py`, and `production_switch_handoff_summary.py` now read `real_trade_record_gate` first. Drill artifacts write `real_trade_record_gate` as the primary block and mark `confirmation_gate` as a deprecated alias.
+- Acceptance: the report now includes `real_trade_record_gate_decoupled_from_selection`, proving `candidate_selection_authority=STRATEGY_COMBO`, `record_authority=USER_MANUAL_REAL_FILL`, `blocks_candidate_selection=false`, and `blocks_candidate_visibility=false`.
+- Result: regenerated `logs/production_switch_full_audit_20260701.json`, `logs/production_switch_drill_audit_20260701.json`, `logs/production_switch_acceptance_report_20260701.json`, `logs/production_switch_completion_audit_20260701.json`, and `logs/production_switch_handoff_summary_20260701.md`. Formal production remains blocked: `formal_switch_ready=false`, `formally_confirmable_count=0`, `can_real_trade=false`, with blockers still tied to formal-forward evidence rather than candidate selection.
+- Boundary: do not delete `PortfolioService.confirm_buy()` enforcement. The combo selects candidates; the record gate only controls whether a candidate can be recorded as a user-confirmed real fill/position.
+- Validation: focused production-switch pytest passed (`16 passed, 503 deselected`, one existing FastAPI `TestClient` deprecation warning).
+
+## 2026-07-01 production forward multi-source fallback hardening
+
+- Target: push the real production-switch blocker by improving the daily-bar refill path for the `000429 / 2026-07-01` formal-forward gap, instead of only displaying the blocker.
+- Backend: `BaoStockDailyFetcher.fetch_history_range()` now retries once after query-stage `用户未登录`, matching the existing batch-fetch relog behavior. `CoreMarketDataService.backfill_recent_daily()` now attempts a narrow single-symbol fallback when batch recent-daily fetch returns no target rows: BaoStock range first, then MOOTDX and TickFlow history tails filtered to the target dates. It records `range_fallback_attempted`, `range_fallback_completed`, `range_fallback_errors`, and `range_fallback_source_attempts`.
+- API/UI: `production_switch_preflight.formal_forward_gap.gap_probe.backfill_attempt` exposes fallback statistics plus attempted sources, and Daily Plan shows the range fallback count and checked sources in the production preflight forward-gap row.
+- Result: reran `scripts/production_switch_formal_forward_gap_probe.py --through-date 2026-07-01 --execute-backfill`. The system performed the additional multi-source fallback (`range_fallback_attempted=1`, `range_fallback_completed=0`): BaoStock returned no `000429 / 2026-07-01` data, MOOTDX returned empty, and TickFlow returned empty. Local latest remains `2026-06-30`, four due rows remain pending, and formal production remains blocked.
+- Next action: this is no longer only a login repair task. Confirm whether `2026-07-01` should have a valid `000429` A-share daily bar in the expected market calendar, or wait/connect a source that can return that bar, then rerun targeted backfill and due mature audit.
+- Boundary: this is production data-readiness hardening and auditability only. It does not connect brokers, place orders, create positions, or relabel pending research rows as formal forward evidence.
+- Validation: focused pytest passed (`11 passed, 508 deselected`; warnings: existing FastAPI `TestClient` deprecation plus two rollback warnings in forced-failure tests); regenerated `logs/production_switch_formal_forward_gap_probe_20260701.json`; `npm run build` passed with existing Rollup PURE-comment and large chunk warnings; `python scripts/agent_quant_quick_check.py` passed and still reports 4 due pending `000429` rows; touched files are UTF-8 without BOM; `git diff --check` passed with only existing LF/CRLF warnings for local bat files.
+
+## 2026-07-01 formal-forward gap execution panel
+
+- Target: move the current production-switch blocker from JSON-only evidence into a Daily Plan operator checklist, so the next production action is visible without inspecting artifacts.
+- Backend/API: `production_switch_preflight.formal_forward_gap.gap_probe` now includes `remaining_gap_preview`, `error_preview`, and a three-step `action_checklist` for repairing the daily-bar source, refreshing target bars, and rerunning due mature audit.
+- Frontend: Daily Plan `生产切换预检` now displays the target symbol/date, min/max missing valid bars, per-row gap preview (`000429`, signal date, latest local bar date, observation count, missing bar count), action checklist, and backfill error preview.
+- Current result: the visible blocker is still `000429` with local latest bar `2026-06-30`, target date `2026-07-01`, four blocked rows, and 2-6 missing valid daily-bar observations. The next action is to repair the daily-bar source/login, refresh target bars, then rerun due mature and production-switch audits.
+- Boundary: this improves production-switch execution readiness and auditability only. It does not count research/paper rows as formal forward evidence, connect brokers, place orders, or create real positions.
+- Validation: focused pytest passed (`9 passed, 505 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup PURE-comment and large chunk warnings; `python scripts/agent_quant_quick_check.py` passed and still reports 4 due pending `000429` rows; touched files are UTF-8 without BOM; `git diff --check` passed with only existing LF/CRLF warnings for local bat files.
+
+## 2026-07-01 real-trade record gate selection decoupling
+
+- Target: modify the apparent "interception" logic so the strategy combo is visibly the only authority for Daily Plan candidate selection, while retaining the backend guard that prevents ineligible rows from becoming real manual fills or positions.
+- Backend/API: `PortfolioService.real_trade_gate()` now exposes `gate_role=REAL_TRADE_RECORD_GATE`, `candidate_selection_authority=STRATEGY_COMBO`, `record_authority=USER_MANUAL_REAL_FILL`, `blocks_recommendation=false`, `blocks_candidate_selection=false`, `blocks_candidate_visibility=false`, `can_record_real_trade`, and `real_trade_record_blocking`. `production_switch_preflight` now exposes the same object as `real_trade_record_gate` while keeping `daily_plan_confirmation_gate` as a compatibility alias.
+- Frontend: Daily Plan now reads `real_trade_record_gate` first and labels the panel as "成交记录门禁 / 不拦截荐股"; row-level text says the gate only blocks real trade/position records, not selection.
+- Boundary: do not delete `PortfolioService.confirm_buy()` enforcement. The combo decides candidates; the record gate only protects real-fill/position creation from research, paper, or formal-forward-ineligible rows.
+- Validation: focused pytest passed (`11 passed, 503 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup PURE-comment and large chunk warnings; `python scripts/agent_quant_quick_check.py` passed; touched files are UTF-8 without BOM; `git diff --check` passed with only existing LF/CRLF warnings for local bat files.
+
+## 2026-07-01 formal-forward gap actionable trade-date plan
+
+- Target: turn the formal-forward observation gap from counts into an executable bar checklist: which remaining trade dates are already known locally, and whether maturity must wait for future market bars or a data backfill.
+- Script/artifact: `scripts/production_switch_formal_forward_gap_probe.py` now records `known_remaining_trade_dates`, `known_remaining_trade_date_count`, and `earliest_known_maturity_date` per due row, plus `trade_observation_gap.unresolved_calendar_count`.
+- Result: regenerated `logs/production_switch_formal_forward_gap_probe_20260701.json`. All four due `000429` rows have zero known remaining trade dates after local latest `2026-06-30`; `earliest_known_maturity_date=null`; `unresolved_calendar_count=4`; blockers include `WAIT_FOR_FUTURE_MARKET_BARS_OR_BACKFILL`.
+- Boundary: this does not wait passively or loosen gates. It records the precise next production-readiness action: repair data source/backfill or wait for future valid market bars before rerunning due mature and production-switch audits.
+- Validation: pending in this edit batch.
+
+## 2026-07-01 formal-forward gap trade-observation precision
+
+- Target: make the formal-forward blocker more precise by distinguishing calendar due dates from valid-trading-day observation maturity.
+- Script/API: `scripts/production_switch_formal_forward_gap_probe.py` now reports `trade_observation_gap` with basis `VALID_DAILY_BAR_OBSERVATION_COUNT`, ready/blocked counts, and min/max missing observations. `production_switch_preflight.formal_forward_gap.gap_probe` exposes this lightweight summary.
+- Result: regenerated `logs/production_switch_formal_forward_gap_probe_20260701.json`. The 4 due `000429` rows remain blocked by valid trading-day observation gaps: missing 5, 6, 2, and 3 observations. Blockers now include `TRADE_OBSERVATION_WINDOW_INCOMPLETE` in addition to `BACKFILL_SOURCE_ERROR`, `TARGET_DAILY_BAR_MISSING`, and `DUE_ROWS_STILL_PENDING`.
+- Boundary: this does not relax formal gates or convert research replay rows into formal forward evidence. It makes the blocker more operationally precise before any production switch.
+- Validation: regenerated `logs/production_switch_formal_forward_gap_probe_20260701.json`, `logs/production_switch_full_audit_20260701.json`, `logs/production_switch_completion_audit_20260701.json`, and `logs/production_switch_handoff_summary_20260701.md`; focused pytest passed (`9 passed, 505 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup PURE-comment and large chunk warnings.
+
+## 2026-07-01 production switch formal-forward gap probe
+
+- Target: push the production-switch blocker itself, not only the UI/audit surface, by trying the shortest formal-forward data-gap path for the 4 due research rows.
+- Script/artifact: added `scripts/production_switch_formal_forward_gap_probe.py` and generated `logs/production_switch_formal_forward_gap_probe_20260701.json`. It targets the due symbol `000429 粤高速A` and missing date `2026-07-01`, attempts a narrow `CoreMarketDataService.backfill_recent_daily()` call when requested, and records remaining observation gaps.
+- Result: targeted backfill failed (`backfill_status=FAILED`) with blockers `BACKFILL_SOURCE_ERROR`, `TARGET_DAILY_BAR_MISSING`, and `DUE_ROWS_STILL_PENDING`. Local latest valid bar for `000429` remains `2026-06-30`; the 4 due rows still have observation gaps of 5, 6, 2, and 3 bars respectively.
+- Follow-up execution: reran `logs/research_due_mature_audit_20260701_execute.json`; result remains `before_due_count=4`, `after_remaining_due_count=4`, `matured_due_count=0`, all `PENDING`. Regenerated the full audit, completion audit, and handoff summary with the probe embedded under `formal_forward_gap.gap_probe`.
+- Boundary: the probe is research/data-readiness only. It does not count as formal forward evidence, does not enable real trading, does not connect brokers, and does not create orders/positions.
+- Validation: regenerated `logs/production_switch_formal_forward_gap_probe_20260701.json`, `logs/research_due_mature_audit_20260701_execute.json`, `logs/production_switch_full_audit_20260701.json`, `logs/production_switch_completion_audit_20260701.json`, and `logs/production_switch_handoff_summary_20260701.md`; focused pytest passed (`9 passed, 505 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup PURE-comment and large chunk warnings.
+
+## 2026-07-01 production switch goal matrix artifact persistence
+
+- Target: make the live production-switch goal matrix durable in the generated audit artifacts, not only visible in Daily Plan preflight.
+- Scripts/artifacts: `scripts/production_switch_full_audit.py` now stores `goal_matrix` plus goal pass/block counts in the full audit bundle. `scripts/production_switch_completion_audit.py` now prefers that matrix as its source of user-objective items and appends the manual real-trade boundary item. `scripts/production_switch_handoff_summary.py` writes a beginner-readable `原始目标完成矩阵` section.
+- Boundary: this is audit persistence only. It does not enable real trading, connect brokers, create orders/positions, delete archived research evidence, or relabel research/paper/replay evidence as formal forward evidence.
+- Validation: regenerated `logs/production_switch_full_audit_20260701.json`, `logs/production_switch_completion_audit_20260701.json`, and `logs/production_switch_handoff_summary_20260701.md`; focused pytest passed (`8 passed, 505 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup PURE-comment and large chunk warnings.
+
+## 2026-07-01 production switch live goal matrix
+
+- Target: answer the user's force-production objective directly in the Daily Plan preflight, without requiring a beginner to infer status from several audit artifacts.
+- Backend: `production_switch_preflight` now includes `production_switch_goal_matrix`, computed live from the same preflight evidence. It maps the original goals to pass/block status: force real trading, promote current combo, archive old combos, delete bad combos, cleanup redundant links, and disable safety production-switch rules.
+- Frontend: Daily Plan renders the goal matrix with completed/blocked counts and per-goal next actions near the production-switch audit rows.
+- Current result: real trading, formal promotion, physical deletion of bad combos, and disabling safety/provenance rules remain blocked; old-combo archive and redundant-link cleanup pass.
+- Boundary: the matrix is an operator-facing audit surface. It does not connect brokers, create orders/positions, delete research evidence, or relabel paper/replay evidence as formal forward evidence.
+- Validation: focused pytest passed (`8 passed, 505 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup PURE-comment and large chunk warnings.
+
+## 2026-07-01 production switch completion audit preflight visibility
+
+- Target: make the latest completion audit visible on Daily Plan initial load/refresh, not only immediately after clicking `完成度审计`.
+- Backend: `production_switch_preflight` now embeds lightweight `production_switch_completion_audit` status when `logs/production_switch_completion_audit_20260701.json` exists. The payload includes status, artifact path, trade date, candidate key, real-trade flag, completion ratio, and blocked keys, and intentionally excludes full item details or raw preflight recursion.
+- Frontend: Daily Plan initializes and refreshes `productionCompletionAudit` from the embedded preflight field, so the completion status survives page reloads and explicit preflight refreshes.
+- Boundary: this is visibility/auditability only. It does not delete the real-trade confirmation gate, relax formal-forward evidence, connect brokers, create orders/positions, physically delete archived combo evidence, or relabel research evidence.
+- Validation: focused pytest passed (`8 passed, 505 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup PURE-comment and large chunk warnings; `python scripts/agent_quant_quick_check.py` passed.
+
+## 2026-07-01 production switch completion audit
+
+- Target: audit the user's original force-production objective requirement by requirement instead of treating scattered preflight/drill/handoff artifacts as implicit completion.
+- Script/artifact: added `scripts/production_switch_completion_audit.py` and generated `logs/production_switch_completion_audit_20260701.json`. The audit maps 7 user-level requirements to `PASSED`/`PARTIAL`/`BLOCKED`, using the same full-audit and handoff evidence.
+- Backend/UI: added `POST /api/production-switch/completion/audit` and Daily Plan `完成度审计`. The UI shows passed/partial/blocked counts and the blocked goal keys after recording.
+- Current result: `status=GOAL_BLOCKED_BY_FORMAL_EVIDENCE_GATES`, `can_real_trade=false`, completion ratio `passed=3 / blocked=4 / total=7`. Passed items: old-combo archive, redundant-link cleanup, manual-trade boundary guidance. Blocked items: force formal real trading, promote current combo to tradable, delete bad combos physically, and disable safety/provenance rules.
+- Boundary: this is an explicit completion audit, not a production override. It does not connect brokers, create orders/positions, delete audit evidence, or relabel paper/replay evidence.
+- Validation: generated the 2026-07-01 completion audit; focused pytest passed (`9 passed, 504 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup PURE-comment and large chunk warnings.
+
+## 2026-07-01 production switch handoff summary preflight visibility
+
+- Target: make the latest Markdown handoff summary visible on Daily Plan initial load, not only immediately after clicking `交接摘要`.
+- Backend: `production_switch_preflight` now embeds lightweight `production_switch_handoff_summary` status when `logs/production_switch_handoff_summary_20260701.md` exists. The payload includes status, artifact path, line count, and a short preview, and intentionally excludes full Markdown text or raw preflight recursion.
+- Frontend: Daily Plan initializes and refreshes `productionHandoffSummary` from the embedded preflight field, so the existing summary row survives page reloads and explicit preflight refreshes.
+- Boundary: this is visibility/readability only. It does not relax formal gates, connect brokers, create orders/positions, delete archived combo evidence, or relabel research evidence.
+- Validation: focused pytest passed (`6 passed, 505 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup PURE-comment and large chunk warnings.
+
+## 2026-07-01 production switch handoff summary UI/API action
+
+- Target: let a beginner/operator generate the Markdown production-switch handoff summary from Daily Plan instead of using the CLI.
+- Backend/UI: added `POST /api/production-switch/handoff/summary` and Daily Plan `交接摘要`. The endpoint rebuilds the same full-audit bundle from live preflight, writes `logs/production_switch_handoff_summary_20260701.md`, and returns a short preview plus the raw preflight for UI refresh.
+- Test: added HTTP route regression covering the new endpoint, route exposure, blocked formal production status, Markdown preview, and no broker/order/position/delete/evidence-relabel side effects.
+- Boundary: this is handoff/usability only. It does not relax formal-forward gates, connect brokers, create orders/positions, delete archived combo evidence, or convert paper/replay evidence into formal forward evidence.
+- Validation: focused pytest passed (`7 passed, 504 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup PURE-comment and large chunk warnings; the Markdown summary was regenerated for 2026-07-01.
+
+## 2026-07-01 production switch handoff summary
+
+- Target: make the production-switch state understandable from one beginner-readable file, instead of requiring JSON inspection across preflight/drill/acceptance/full-audit artifacts.
+- Script/artifact: added `scripts/production_switch_handoff_summary.py` and generated `logs/production_switch_handoff_summary_20260701.md` from the full audit bundle. The Markdown states whether real trading is allowed, current candidate key, sample metrics, blockers, formal-forward gap, archived old combos, safety assertions, artifact paths, and next action.
+- Current result: summary records `FORMAL_PRODUCTION_BLOCKED`, current candidate `trend_ex_cyclical_combo_context_source_163_93_v1`, real trading `否`, formally confirmable count `0`, cleanup delete allowed count `0`, matured due count `0`, pending due count `4`, and no broker/order/position/delete/relabel side effects.
+- Boundary: this is a handoff/usability artifact only. It does not relax formal evidence gates, connect brokers, create orders/positions, delete old evidence, or relabel paper/replay output as formal forward evidence.
+- Validation: focused pytest passed (`9 passed, 501 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); the Markdown was regenerated for 2026-07-01 from the current full-audit artifact.
+
+## 2026-07-01 real-trade gate non-selection semantics
+
+- Target: answer the follow-up request to modify the interception logic because final candidate selection is decided by the strategy combo.
+- Decision: keep the hard backend execution gate, but make its non-selection semantics machine-visible. The gate now explicitly reports `selection_blocking=false`, `candidate_visibility_blocking=false`, and `visibility_decision_source=STRATEGY_COMBO`, while blocked rows report `manual_confirmation_blocking=true` and `position_creation_blocking=true`.
+- Backend/UI: `production_switch_preflight.daily_plan_confirmation_gate` exposes the same split; Daily Plan shows the confirmation gate as "不拦截选股" and renames the enabled action to "记录真实成交" to avoid implying automatic trading.
+- Boundary: this does not delete the real-trade gate, relax formal-forward evidence, connect brokers, create orders/positions, or let paper/research candidates become real positions.
+
+## 2026-07-01 production switch action hierarchy cleanup
+
+- Target: reduce redundant-looking production-switch actions for a beginner user now that the full audit bundle exists.
+- Backend: `production_switch_preflight.operation_actions` now declares `generate_full_audit_bundle` as the recommended action and lists refresh/preflight, acceptance, drill, formal-forward gap refresh, and cleanup archive as secondary actions.
+- Frontend: Daily Plan `生产切换预检` now makes `生成总审计包` the primary action with a short purpose note; refresh/验收/演练 are visually grouped as secondary actions.
+- Boundary: this changes action hierarchy and wording only. It does not change formal gates, broker/order behavior, position creation, or cleanup deletion policy.
+
+## 2026-07-01 production switch full audit panel summary
+
+- Target: make the one-click production-switch full audit visible after generation, not only as a toast or JSON file.
+- Backend: `production_switch_preflight` now embeds a lightweight `production_switch_full_audit` summary when `logs/production_switch_full_audit_20260701.json` exists. The summary intentionally excludes `raw_preflight` to avoid recursive/oversized payloads.
+- Frontend: Daily Plan `生产切换预检` now renders the full-audit status, artifact name, confirmable count, cleanup delete count, beginner summary, and blocker chips directly above the detailed acceptance checklist.
+- Boundary: this is redundant-link cleanup and visibility only. It does not change gates, evidence provenance, broker/order/position behavior, or cleanup policy.
+
+## 2026-07-01 production switch full audit UI action
+
+- Target: let a beginner generate the complete production-switch audit bundle from Daily Plan instead of using the CLI.
+- Backend/UI: added `POST /api/production-switch/full-audit` and Daily Plan `生成总审计包`. The endpoint reuses the same full-audit builder as `scripts/production_switch_full_audit.py` and refreshes the panel from `raw_preflight`.
+- Test: added route-level regression for `/api/production-switch/full-audit`, asserting blocked formal production state, current candidate, no confirmable candidates, zero cleanup deletes, and no broker/order/position/delete/evidence-rewrite side effects.
+- Boundary: this is a one-click audit bundle only. It does not mature pending rows, connect brokers, create orders/positions, delete old combo evidence, or relabel research evidence.
+
+## 2026-07-01 production switch full audit bundle
+
+- Target: reduce the production-switch test from several buttons/commands into one replayable audit bundle for a beginner/operator.
+- Script: added `scripts/production_switch_full_audit.py`. It reads the live preflight once, writes the drill artifact, writes the acceptance report, and creates `logs/production_switch_full_audit_20260701.json` with candidate identity, blocker keys, formal-forward gap counts, cleanup delete count, artifact paths, and no-broker/no-order/no-position/no-delete/no-relabel assertions.
+- Current expected output remains blocked: `FORMAL_PRODUCTION_BLOCKED`, current candidate `trend_ex_cyclical_combo_context_source_163_93_v1`, blocked keys `formal_forward_evidence_ready` and `real_trade_actions_enabled`.
+- Boundary: the bundle is read-only production-switch testing. It does not execute mature-review updates, connect brokers, create positions/orders, physically delete combos, or relabel research evidence.
+
+## 2026-07-01 production switch acceptance CLI
+
+- Target: make the production-switch acceptance report reproducible without depending on the Daily Plan UI button or a running frontend session.
+- Script: added `scripts/production_switch_acceptance_report.py`, mirroring the drill-audit command style. It supports `--trade-date` and `--output`, reads the same live `production_switch_preflight` path, and writes the same `PRODUCTION_SWITCH_ACCEPTANCE_REPORT_20260701` artifact.
+- Test: added script-level regression that the CLI helper uses the same backend acceptance artifact builder and keeps `creates_order_or_position=false`.
+- Boundary: CLI report generation is read-only and preserves all existing blockers; it does not connect brokers, create positions/orders, delete evidence, or relabel research samples.
+
+## 2026-07-01 production switch acceptance report action
+
+- Target: make the production-system switch test produce a durable acceptance artifact from Daily Plan, not only an embedded UI panel.
+- Backend: added `POST /api/production-switch/acceptance/report`, which writes `logs/production_switch_acceptance_report_20260701.json` from the live preflight acceptance payload. The report records pass/block checklist, current candidate, formal blockers, cleanup delete count, and explicit no-broker/no-order/no-position/no-delete/no-rewrite flags.
+- Frontend: Daily Plan `生产切换预检` now has `验收留档`; the action refreshes the panel from returned `raw_preflight`.
+- Current result: acceptance passes current-candidate connection, research-only boundary, old-combo archive/no-delete cleanup, and Daily Plan embedded-preflight cleanup. Formal-forward evidence and real-trade actions remain blocked.
+- Boundary: this action is report generation only. It does not connect brokers, create positions/orders, physically delete old combos, rewrite research evidence, or count paper/replay samples as formal forward evidence.
+
+## 2026-07-01 production switch acceptance report
+
+- Target: make the user's production-switch request auditable as one acceptance report instead of scattered preflight/drill/cleanup rows.
+- Backend: `production_switch_preflight` now embeds `production_switch_acceptance`, with checklist items for current-candidate Daily Plan connection, research-only boundary, old-combo archive/no-delete cleanup, redundant Daily Plan link cleanup, formal-forward evidence, and real-trade action enablement.
+- Frontend: Daily Plan `生产切换预检` now renders `上线闭环验收`, showing passed versus blocked acceptance items before drill/forward-gap/cleanup details.
+- Current result: the 163/93 candidate is connected and old combos are archive-only/no-delete, but formal forward evidence and real-trade actions remain blocked. The report still records `creates_order_or_position=false`.
+- Boundary: this is an acceptance/audit layer only. It does not connect brokers, create positions/orders, delete research evidence, or relabel paper/replay samples as formal forward evidence.
+
+## 2026-07-01 production cleanup archive action
+
+- Target: turn the old/bad-combo cleanup request into an auditable action without destroying rollback and negative evidence.
+- Backend: added `POST /api/production-switch/cleanup/archive`, which writes `logs/production_cleanup_archive_audit_20260701.json` through the current `cleanup_plan`. The artifact records archived keys, item details, `delete_allowed_count`, and explicit no-delete/no-rewrite flags.
+- Frontend: Daily Plan `生产切换预检` now has `归档留档` on the cleanup row. It refreshes the panel from returned `raw_preflight`.
+- Boundary: cleanup means hidden from the primary production flow and retained for audit/rollback. It performs no physical deletion, no database deletion, and no research-evidence rewrite.
+- Validation: generated `logs/production_cleanup_archive_audit_20260701.json` with 3 archived candidates, `delete_allowed_count=0`, and no physical/database delete flags; focused pytest passed (`4 passed, 500 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup/chunk warnings; `scripts/agent_quant_quick_check.py` passed; touched files and new log are UTF-8 without BOM.
+
+## 2026-07-01 formal-forward gap refresh action
+
+- Target: let the user refresh the formal-forward blocker from Daily Plan without knowing the mature-audit command.
+- Backend: added `POST /api/production-switch/formal-forward-gap/refresh`. It runs the due mature audit with `execute=true`, `backfill_missing=false`, writes the standard `logs/research_due_mature_audit_20260701_execute.json`, and returns both `formal_forward_gap` and `raw_preflight`.
+- Frontend: Daily Plan `生产切换预检` now has `后置重试留档` on the formal-forward gap row. The action refreshes the panel from `raw_preflight`.
+- Boundary: this remains a research-only audit refresh. It does not create positions/orders, connect brokers, or count pending research replay rows as formal forward evidence.
+- Validation: focused pytest passed (`6 passed, 497 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup/chunk warnings; `scripts/agent_quant_quick_check.py` passed; touched files are UTF-8 without BOM.
+
+## 2026-07-01 due mature execution and formal-forward gap
+
+- Target: stop waiting on due review rows and determine whether they can advance the production candidate gate today.
+- Execution: ran `scripts/research_due_mature_audit.py --through-date 2026-07-01 --execute --output logs/research_due_mature_audit_20260701_execute.json` after a dry audit. Boundary remained `research_only=true`, `backfill_missing=false`, and `creates_order_or_position=false`.
+- Result: 4 due rows were reviewed, all `DEFENSIVE_REPLACEMENT / 000429 粤高速A`; `matured_due_count=0`, `after_status_counts={"PENDING": 4}`. Managed returns are currently positive (`+4.2781`, `+3.8813`, `+2.0179`, `+0.6637`), but `managed_exit_reason=PENDING` and 10d/20d evidence is incomplete for most rows, so they do not count as mature or formal forward evidence.
+- Backend/UI: `production_switch_preflight` now exposes `formal_forward_gap` from the mature audit, and Daily Plan `生产切换预检` shows due/mature/pending counts so the formal-forward blocker is concrete.
+- Boundary: this does not promote DEFENSIVE, does not switch the current 163/93 candidate, and does not relax real-trade gates.
+- Validation: focused pytest passed (`4 passed, 498 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup/chunk warnings; `scripts/agent_quant_quick_check.py` passed; touched files and new audit logs are UTF-8 without BOM.
+
+## 2026-07-01 production switch drill API action
+
+- Target: let the user generate the 2026-07-01 production-switch drill audit from Daily Plan, not only from a command line script.
+- Backend: added `POST /api/production-switch/drill`. It builds the same live preflight payload, writes the read-only drill artifact through `scripts/production_switch_drill_audit.py`, and returns the artifact plus `raw_preflight`.
+- Frontend: Daily Plan `生产切换预检` now has `生成演练留档`, which calls the drill endpoint and refreshes the preflight panel from the returned raw preflight.
+- Safety boundary: this action is an audit-file generator only. It does not connect brokers, place orders, create positions, delete old combo evidence, or promote paper/replay evidence into formal forward evidence.
+- Validation: focused pytest passed (`5 passed, 497 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup/chunk warnings; `scripts/agent_quant_quick_check.py` passed; touched files are UTF-8 without BOM.
+
+## 2026-07-01 production switch drill UI/API visibility
+
+- Target: make the 2026-07-01 production-switch drill visible in Daily Plan for a beginner user, not only in `logs/production_switch_drill_audit_20260701.json`.
+- Backend: `production_switch_preflight` now embeds `production_switch_drill` with drill status, candidate key, confirmable count, cleanup/delete count, unsafe trade-action flags, and a read-only note.
+- Frontend: Daily Plan `生产切换预检` now renders the drill result line: drill date, confirmable ratio, and whether trade actions are fully blocked.
+- Boundary: the drill summary is derived from the live preflight payload; it does not open trading, connect brokers, create positions, or relabel paper/replay evidence.
+- Validation: focused pytest passed (`3 passed, 498 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup/chunk warnings; `scripts/agent_quant_quick_check.py` passed; touched files are UTF-8 without BOM.
+
+## 2026-07-01 production switch drill audit
+
+- Target: test the requested 2026-07-01 production-system switch with a repeatable, auditable command instead of relying on UI inspection.
+- Artifact: added `scripts/production_switch_drill_audit.py` and generated `logs/production_switch_drill_audit_20260701.json`.
+- Result: drill reads the live `GET /api/production-switch/preflight` path for trade date 2026-07-01. Current candidate is `trend_ex_cyclical_combo_context_source_163_93_v1`; requested mode is `PRODUCTION_REAL_TRADING`, effective mode remains `PRODUCTION_CANDIDATE_GATED`, `formal_switch_ready=false`, and `drill_result=BLOCKED_FORMAL_SWITCH`.
+- Safety/result details: Daily Plan returned `recommendation_count=0` and `formally_confirmable_count=0`; trading, position creation, order placement, and promotion-gate trade actions are all blocked. Old combos are archive-only cleanup items with `delete_allowed_count=0`.
+- Tests: added a unit test for the drill artifact to lock read-only behavior, current-candidate identity, gate scope, no physical delete, and no order/position side effects.
+- Validation: focused pytest passed (`5 passed, 496 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup/chunk warnings; `scripts/agent_quant_quick_check.py` passed; touched files are UTF-8 without BOM.
+
+## 2026-07-01 real-trade gate scope clarification
+
+- Target: answer whether the real-trade interception logic should be deleted because final candidate selection is decided by the strategy combo.
+- Decision: do not delete the execution gate. Clarify it as `REAL_TRADE_CONFIRMATION_ONLY`: the strategy combo remains the `selection_authority`, while `PortfolioService.confirm_buy()` remains the `execution_authority` for user-recorded real fills.
+- Backend: `PortfolioService.real_trade_gate()` now returns `gate_scope`, `selection_authority`, `execution_authority`, and `affects_candidate_selection=false`; `production_switch_preflight.daily_plan_confirmation_gate` exposes the same scope so the preflight cannot be mistaken for a stock-selection filter.
+- Frontend: Daily Plan buy confirmation tooltip now states that the combo decides candidates and the execution gate only controls manual trade confirmation.
+- Validation: focused pytest passed (`4 passed, 496 deselected`, one non-blocking FastAPI `TestClient` deprecation warning); `npm run build` passed with existing Rollup/chunk warnings; `scripts/agent_quant_quick_check.py` passed; touched files are UTF-8 without BOM.
+
+## 2026-07-01 production promotion requirements
+
+- Target: turn the production-switch blockers into a beginner-readable action checklist.
+- Backend: `production_switch_preflight` now exposes `promotion_requirements`, derived from promotion hard checks, Daily Plan confirmable-count, and trade action flags. Each item includes key, label, passed/status, evidence source, and next action.
+- Frontend: Daily Plan `生产切换预检` renders the first promotion requirements as pass/block cards, so the user can see exactly what still blocks formal real trading.
+- Tests: preflight tests now assert that historical combo evidence passes while formal forward evidence, confirmable Daily Plan candidate, and trade actions remain blocked.
+- Validation: focused pytest passed (`3 passed, 497 deselected`, one non-blocking FastAPI `TestClient` deprecation warning) and `npm run build` passed with existing non-blocking Rollup/chunk warnings.
+
+## 2026-07-01 production cleanup itemization
+
+- Target: make the user's requested old/bad-combo cleanup machine-visible without physically deleting audit evidence.
+- Backend: `production_switch_preflight.cleanup_plan` now includes per-candidate `items` with `candidate_key`, `cleanup_action=HIDE_FROM_PRIMARY_AND_KEEP_AUDIT`, `delete_allowed=false`, reason codes, rollback role, and a compact metrics snapshot.
+- Frontend: Daily Plan `生产切换预检` now shows up to three cleanup items so old combos are visibly removed from the primary production flow while remaining auditable.
+- Tests: preflight tests now assert cleanup item action, deletion ban, and rollback role.
+- Validation: focused pytest passed (`3 passed, 497 deselected`, one non-blocking FastAPI `TestClient` deprecation warning) and `npm run build` passed with existing non-blocking Rollup/chunk warnings.
+
+## 2026-07-01 Daily Plan preflight link cleanup
+
+- Target: reduce redundant production-switch links after adding the preflight API and UI.
+- Backend: `/api/daily-plan` now embeds `production_switch_preflight` at the top level and under `research_combo_summary`, reusing the already-loaded Daily Plan and current production candidate instead of forcing the frontend to make a second initial request.
+- Frontend: Daily Plan initial load now reads `plan.production_switch_preflight`; the standalone `GET /api/production-switch/preflight` call remains only for the explicit `刷新预检` action.
+- Tests: extended the Daily Plan weekend/default-date route test to verify embedded preflight and that `DailyPlanService.get()` is still called only once for the page payload.
+- Validation: focused pytest passed (`4 passed, 496 deselected`, one non-blocking FastAPI `TestClient` deprecation warning) and `npm run build` passed with existing non-blocking Rollup/chunk warnings.
+
+## 2026-07-01 production switch preflight HTTP regression
+
+- Target: make the production-switch preflight a real route-level regression, not only a direct function call or frontend assumption.
+- Tests: added an HTTP `TestClient` check for `GET /api/production-switch/preflight?trade_date=2098-03-07`, overriding the DB dependency to use the test transaction. The assertion covers JSON serialization, query parsing, effective `PRODUCTION_CANDIDATE_GATED` mode, blocked formal switch, promotion gate, real-trade confirmation counts, cleanup plan, and beginner-safe note.
+- Test hygiene: updated the business-route exposure test to read FastAPI `_IncludedRouter.original_router.routes`, because this runtime keeps included routers deferred instead of flattening all paths onto `app.routes`.
+- Validation: focused pytest passed (`4 passed, 496 deselected`, one non-blocking FastAPI `TestClient` deprecation warning).
+
+## 2026-07-01 production switch preflight UI
+
+- Target: make the production-switch test visible to a beginner user inside Daily Plan instead of leaving it as a backend-only API.
+- Frontend API: added `getProductionSwitchPreflight()` for `GET /api/production-switch/preflight`.
+- Frontend UI: Daily Plan now loads the preflight payload alongside the plan and shows a compact `生产切换预检` panel with requested/effective mode, formal switch status, trade/position/order gates, confirmable recommendation count, blocker chips, and archive-only cleanup status for old combos.
+- Boundary: the panel is explicitly read-only and still shows blocked formal production when `production_ready=false`; it does not enable automatic orders or relabel research evidence.
+- Validation: `npm run build` passed. Existing Rollup pure-comment and chunk-size warnings remain non-blocking.
+
+## 2026-07-01 production switch preflight
+
+- Target: provide a clear production-switch test surface for a beginner user who requested real trading from 2026-07-01, without silently converting paper research into tradable evidence.
+- Backend: added read-only `GET /api/production-switch/preflight`. It loads the Daily Plan target date, current production candidate, promotion gate, real-trade confirmation gate counts, and cleanup plan in one payload.
+- Gate result: preflight reports `requested_mode=PRODUCTION_REAL_TRADING` but `status=BLOCKED_FORMAL_PRODUCTION_SWITCH` while `production_ready=false`, `can_trade=false`, `can_create_position=false`, and `can_place_order=false`.
+- Cleanup result: old weak combos are returned under `cleanup_plan.status=ARCHIVE_ONLY_NO_PHYSICAL_DELETE`; they are hidden from the primary production flow but retained as audit, rollback, and negative evidence.
+- Validation: focused pytest passed for production-switch preflight plus related Daily Plan/real-trade gates (`6 passed, 493 deselected`).
+
+## 2026-07-01 real-trade gate centralization
+
+- Target: answer whether the real-trade blocking logic should be deleted now that the strategy combo decides candidate quality.
+- Decision: do not delete the backend block. The combo decides research/production candidate quality, while the portfolio entry point still enforces whether a candidate can become a real position.
+- Backend: added `PortfolioService.real_trade_gate()` and reused it inside `confirm_buy()`. Daily Plan recommendation rows now expose `real_trade_gate` with `can_confirm_buy`, `reason_code`, and `reason`, so the API is the single source for real-trade confirmability.
+- Frontend: Daily Plan no longer duplicates research-tier / forward-gate policy locally; the “确认已买入” button consumes `real_trade_gate` and shows the backend-provided block reason.
+- Validation: focused pytest passed for real-trade gate, Daily Plan row exposure, and confirm-buy rejection/acceptance (`5 passed, 493 deselected`).
+
+## 2026-07-01 real-trade confirmation gate hardening
+
+- Target: tighten the real-trade entry point for production-mode use so a research trial cannot be accidentally recorded as a real position.
+- Backend: `PortfolioService.confirm_buy()` now rejects `recommendation_tier=RESEARCH_TRIAL` and any candidate with `forward_validation_eligible=false`. Paper observations were already rejected; this adds the same protection for Daily Plan research trials shown in the main card.
+- Frontend: Daily Plan disables the “确认已买入” action for research trial / formal-forward-ineligible candidates and shows the block reason directly on the button. The buy dialog also catches backend rejection and surfaces the error instead of failing silently.
+- Validation: focused confirm-buy pytest passed (`6 passed, 490 deselected`) and `npm run build` passed. Existing Rollup pure-comment and large-chunk warnings remain non-blocking dependency/build-size warnings.
+
+## 2026-07-01 production candidate UI hardening
+
+- Target: reduce production-mode ambiguity for a non-expert user by making the current production candidate gate visible and moving old combos out of the primary card.
+- Frontend: Daily Plan and Strategy Research now show only the current `PRODUCTION_CANDIDATE_GATED` combo in the primary combo card. Old 156/89, 157/90, and 150/90 evidence is displayed as a compact `已归档旧组合` strip instead of competing with the active candidate.
+- Frontend: both pages now render `production_promotion_gate` as explicit chips: trading, position creation, order placement, gate status, and next action. This makes the production-candidate state visible without implying tradability.
+- Frontend: fixed a mojibake role label in the combo rollback display path.
+- Validation: `npm run build` passed. Existing Rollup pure-comment and large-chunk warnings remain dependency/build-size warnings, not errors.
+
+## 2026-07-01 production candidate gated switch and CRASH research visibility
+
+- Target: move the system from pure research presentation into a production-facing operating posture without relabeling paper/replay evidence as formal tradable evidence.
+- Code: added `TRADING_OPERATING_MODE=production_candidate_gated` / `Settings.trading_operating_mode`. Daily Plan / strategy-research now expose the current strongest combo as `PRODUCTION_CANDIDATE_GATED`, with `production_candidate=true`, `production_ready=false`, and a structured `production_promotion_gate` that keeps `can_trade=false`, `can_create_position=false`, and `can_place_order=false` until formal forward and manual approval are real.
+- Code: old 156/89, 157/90, and 150/90 combo evidence is moved into `archived_research_candidates` / `hidden_from_primary_production_flow` instead of the primary production narrative. Evidence is retained for audit and rollback; it is not physically deleted or rewritten.
+- Code: Daily Plan market gate now treats `CRASH` like `RISK_OFF` for research visibility: formal trading remains blocked, but research/fallback scanning can still produce auditable `RESEARCH_TRIAL` candidates. `DATA_INSUFFICIENT` remains a hard early scan block.
+- Boundary: refused unsafe relabeling of `RESEARCH_PAPER_ONLY` into a formally tradable strategy. The production switch is a gated production-candidate mode, not automatic trading and not formal forward fabrication.
+- Tests: focused pytest passed for CRASH research scan behavior and production-candidate API bridge: `4 passed, 490 deselected`.
+
+## 2026-06-30 trend ex-cyclical 163/93 defended-source paper replay online
+
+- Target: push the defended replacement-event source through the Daily Plan research paper replay path, while keeping all production/trading boundaries false.
+- Code: `ResearchWorkspaceService._with_artifact_backed_guarded_candidates()` now exposes `replacement_event_defended_non2025_source_v1` as an artifact-backed `EXPAND_SAMPLE` candidate from `logs\trend_ex_cyclical_163_93_defended_source_replay_readiness_20260630.json`. Replacement-event defended/strict candidates receive top trial-candidate priority so they are not truncated out of the 5-candidate Daily Plan gate list.
+- Code: `DailyPlanService._trial_candidate_context()` now derives `signal_date` / `signal_year` from signal `trade_date`, allowing the visible `signal_year!=2025` guard to match rebuilt paper replay signals.
+- Replay: `offline-selected-paper-replay` processed 3 defended-source offline-selected rows and created/retained 3 `PAPER_OBSERVATION` rows: `2020-08-13 / 601012`, `2022-08-05 / 002261`, and `2026-02-27 / 002384`. Log: `logs\trend_ex_cyclical_163_93_defended_source_offline_selected_paper_replay_20260630.jsonl`.
+- Mature review: local review maturation updated the newly created historical paper observations; all 3 defended-source paper rows now have mature outcomes with `forward_validation_eligible=false`.
+- Updated readiness audit: `logs\trend_ex_cyclical_163_93_defended_source_replay_readiness_20260630.json`; decision=`DEFENDED_SOURCE_TARGETED_PAPER_REPLAY_COVERAGE_COMPLETE`; coverage is 3/3, offline-only count is 0, overlap managed win is 100.0%, overlap managed average is +20.1393%, 20d win is 100.0%, average 20d is +13.3444%, and average MAE is -5.2521.
+- Combo review: rerunning `scripts\trend_ex_cyclical_163_93_replacement_event_defense_source_scan.py` still finds 0 passing packages. Best defended package improves scale/date count/trade avg/date avg/concentration but fails promotion on trade win (`65.4545% < 65.6442%`). Daily Plan current remains `trend_ex_cyclical_combo_context_source_163_93_v1`.
+- Tests: focused pytest passed for defended-source filter matching, Daily Plan signal-year matching, and artifact-backed candidate exposure.
+- Boundaries: paper replay only; no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 163/93 defended-source replay readiness
+
+- Target: turn the best defended replacement-event source from a static scan lead into a replay-ready trial candidate, without changing Daily Plan current or trading semantics.
+- Code: `ResearchWorkspaceService._trend_quality_filter_specs()` now registers `replacement_event_defended_non2025_source_v1` with candidate type `REPLACEMENT_EVENT_DEFENDED_SOURCE`, base rank mode `route_aware`, and visible include rules: `signal_year!=2025`, HOT/EXPANSION, non-cyclical sector groups, `rps_fast>=85`, `sector_strength>=0.45`, `price_position_60<=0.88`, `smooth_momentum_25d_r2>=0.20`, and `dry_volume_ratio<=1.30`.
+- Code: filter matching now supports `signal_year` for both context dictionaries and historical replay sample rows, so the non-2025 rule is enforced as a first-class visible factor.
+- New script: `scripts/trend_ex_cyclical_163_93_defended_source_replay_readiness_audit.py`; output `logs\trend_ex_cyclical_163_93_defended_source_replay_readiness_20260630.json`; decision=`DEFENDED_SOURCE_REGISTERED_READY_FOR_TARGETED_PAPER_REPLAY`.
+- Readiness result: `trial_candidate_coverage_diagnostic()` recognizes `replacement_event_defended_non2025_source_v1`; offline-selected count = 3, offline-only count = 3, paper sample count = 0. Offline-only quality is managed win 100.0%, managed average +20.1393%, 20d win 100.0%, average 20d +13.3444%, average MAE -5.2521.
+- Target replay rows: `2020-08-13 / 601012`, `2022-08-05 / 002261`, and `2026-02-27 / 002384`.
+- Tests: focused pytest passed for strict-guard and defended-source filter matching.
+- Decision boundary: this enables targeted paper replay/sample generation, not a Daily Plan switch. After replay coverage is created, rerun the 163/93 defended-source combo gate before any promotion claim.
+
+## 2026-06-30 trend ex-cyclical 163/93 defended replacement-event source scan
+
+- Target: after existing strict-guard replacement-event packages failed 163/93 on date average, worst MAE, and max-year share, test whether non-2025 / visible MAE-proxy defenses can produce a stronger replacement-event source without using future return or MAE for selection.
+- New script: `scripts/trend_ex_cyclical_163_93_replacement_event_defense_source_scan.py`; output `logs\trend_ex_cyclical_163_93_replacement_event_defense_source_scan_20260630.json`; decision=`DEFENDED_REPLACEMENT_EVENT_SOURCE_PARTIAL_VALUE_NEEDS_SAMPLE_GENERATION`.
+- Scope: scanned 10,368 visible defense specs around TREND strict guard, using non-2025, route, sector group, `rps_fast`, `rps_slow`, `sector_strength`, `price_position_60`, `smooth_momentum_25d_r2`, `lowvol_rank`, `dry_volume_ratio`, and visible exclusion proxies. Future `return_20d` and `mae_pct` are evaluation-only.
+- Result: 360 source candidates and 1,080 packages were evaluated; 0 packages passed the full 163/93 gate.
+- Best package: source `strict_ex2025_hot_expansion_non_cyclical_price_lte88_smooth_gte20_rpsslow_gteall_lowvol_all_dry_lte13_exclude_none`, slot config `score_displace_4x1`, selected 2 defended rows: `2026-02-27 / 002384` and `2026-03-18 / 000823`.
+- Combo impact: selected trades 163->165, signal dates 93->94, trade avg +7.5262%->+7.5602%, date avg +3.2978%->+3.3176%, max-year share 42.9448%->42.4242%, with worst date/trade/MAE unchanged. It fails promotion only on trade win: 65.6442%->65.4545%.
+- Decision boundary: keep 163/93 current. This is a targeted sample-generation lead, not a Daily Plan switch. Next work should generate/replay more non-2025 defended strict-guard samples around this source and rescan; if trade-win or MAE gates still fail after two defended-source reviews, downgrade the route.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 163/93 replacement-event route audit
+
+- Target: after visible-field fresh-source templates failed the 163/93 gate, test whether existing replacement-event strict-guard evidence can become the next 163/93 combo route with explicit non-2025 / MAE awareness.
+- New script: `scripts/trend_ex_cyclical_163_93_replacement_event_route_audit.py`; output `logs\trend_ex_cyclical_163_93_replacement_event_route_audit_20260630.json`; decision=`REPLACEMENT_EVENT_ROUTE_NOT_READY_FOR_163_93_KEEP_CURRENT`.
+- Scope: current baseline is `trend_ex_cyclical_combo_context_source_163_93_v1`; tested 9 packages from `replacement_event_strict_quality_guard_v1`, `replacement_event_strict_quality_guard_v1_exclude_cyclical`, and the non-2025 strict-guard slice.
+- Result: 0 packages passed the full 163/93 gate. Best package is `replacement_event_strict_quality_guard_v1_exclude_cyclical` with `score_add_or_replace_5x2`, selecting 9 replacement-event rows.
+- Best package impact: selected trades 163->172, signal dates remain 93, trade win 65.6442%->66.2791%, trade avg +7.5262%->+7.8742%, worst date -4.4026%->-3.5221%, but date avg falls +3.2978%->+2.9126%, worst MAE worsens -21.7522%->-25.5534%, and max-year share rises 42.9448%->44.7674%.
+- Decision boundary: keep 163/93 current. Existing strict-guard replacement-event evidence is not a promotion route until new non-2025 / MAE-defended samples are generated; REPAIR split cash-slot evidence remains cash-slot research evidence only.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 163/93 fresh-source scan documentation
+
+- Target: after pure left-tail removal and removal+refill both failed the 163/93 gate, test whether a broader signal-date-visible fresh-source package can beat or preserve the current Daily Plan research combo directly.
+- Script already present: `scripts/trend_ex_cyclical_163_93_fresh_source_scan.py`; output `logs\trend_ex_cyclical_163_93_fresh_source_scan_20260630.json`; decision=`NO_FRESH_SOURCE_BEATS_163_93_GATE`.
+- Scope: considered 468,163 visible-field specs, found 33,603 candidate specs, tested 134,412 packages, and found 0 packages passing the full 163/93 hard gate.
+- Best attempted filter: `all_strategies_sector_tech_route_all_state_all_ex2025_volume_active_smooth_gte050` (`科技成长`, exclude 2025, `volume_ratio>=1.0`, `smooth_momentum_25d_r2>=0.50`). The source pool has 34 rows / 16 signal dates / 30 symbols / 4 strategies, but top-year share is 76.4706% in 2026 before portfolio integration.
+- Best package: selected 23 fresh rows and improved selected trades 163->186, signal dates 93->100, trade win 65.6442%->66.1290%, trade avg +7.5262%->+8.1943%, worst date -4.4026%->-3.5221%, and max-year share 42.9448%->37.6344%. It still fails because date avg falls +3.2978%->+3.0483%, below the current 163/93 gate.
+- Decision boundary: keep `trend_ex_cyclical_combo_context_source_163_93_v1` current. Known visible-field fresh-source templates are now negative promotion evidence; next work should create a truly new independent source/sample family, mature/backfill usable due evidence, or build a replacement-event source with explicit non-2025 and MAE defense rather than continuing the same-grid scan.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 163/93 left-tail refill scan
+
+- Target: after the best 163/93 visible left-tail rule improved tail but shrank the combo to 159/91, test whether mature historical replay refill packages can restore the full 163/93 gate while preserving the left-tail improvement.
+- New script: `scripts/trend_ex_cyclical_163_93_left_tail_refill_scan.py`; output `logs\trend_ex_cyclical_163_93_left_tail_refill_scan_20260630.json`; decision=`NO_LEFT_TAIL_REFILL_PACKAGE_PRESERVES_163_93_GATE`.
+- Scope: tested 2,233 mature historical replay refill candidates, 45 variant groups, and 190 frontier refill packages against the post-rule 159/91 baseline and the full 163/93 hard gate.
+- Result: 0 packages passed. The best package came from context spec `all_states_breadth_all_delta_down_risk_gte1_volume_balanced_dry_balanced_all_years`, but it still failed to restore the complete gate while preserving the tail improvement.
+- Decision boundary: keep 163/93 current and stop this pure left-tail removal + refill route for the current iteration. This is the second consecutive combo-level non-pass after the 163/93 left-tail rule scan, so next work should search a fresh independent context/replacement source rather than continue threshold expansion around the same rule.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 163/93 ex-ante left-tail scan
+
+- Target: test whether a signal-date-visible left-tail defense can improve the current 163/93 research combo without diluting its new combo-level gate.
+- New script: `scripts/trend_ex_cyclical_163_93_ex_ante_left_tail_scan.py`; output `logs\trend_ex_cyclical_163_93_ex_ante_left_tail_scan_20260630.json`; decision=`LEFT_TAIL_RULES_IMPROVE_TAIL_BUT_BREAK_163_93_GATE`.
+- Scope: scanned 13,412 rules using only `sleeve`, `strategy_key`, `sector_group`, `sector_strength`, `rps_fast`, `price_position_60`, and `smooth_momentum_25d_r2`. Future return/MAE and symbol/name identity fields are explicitly rejected.
+- Result: 551 rules improved at least one left-tail metric, but 0 rules preserved the full 163/93 gate. No Daily Plan current switch.
+- Best rule: `sector_group==科技成长&rps_fast>=85&smooth_momentum_25d_r2<=0.4`; selected count drops 163->159 and signal dates drop 93->91, so it fails the current gate even though it improves worst date +0.3444 pct, worst trade +2.3965 pct, worst MAE +2.4407 pct, trade win +0.3936 pct, trade avg +0.0905 pct, date avg +0.0293 pct, and max-year share -0.1775 pct.
+- Decision boundary: keep 163/93 current and downgrade pure removal-rule tuning for this iteration. Next improvement must replace/refill the four removed rows or use a fresh independent context/replacement source that preserves 163/93 sample/date gates.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 163/93 next optimization audit
+
+- Target: after 163/93 became the Daily Plan-visible research current, reset the next optimization gate to the new current combo instead of continuing scans against the old 156/89 baseline.
+- New script: `scripts/trend_ex_cyclical_163_93_next_optimization_audit.py`; output `logs\trend_ex_cyclical_163_93_next_optimization_audit_20260630.json`; decision=`KEEP_163_93_CURRENT_AND_RUN_LEFT_TAIL_OR_NEW_SOURCE_REVIEW`.
+- Current hard gate for future combo changes: selected >=163, signal dates >=93, trade win >=65.6442%, trade avg >=+7.5262%, date avg >=+3.2978%, worst date >=-4.4026%, worst trade >=-17.6103%, worst MAE >=-21.7522%, max-year share <45% and <=42.9448%, dates with two TREND <=5, and leave-one identity pass count >0.
+- Decision: keep `trend_ex_cyclical_combo_context_source_163_93_v1` as current. The primary unresolved blocker is unchanged left tail, so the next active review should be a 163/93-specific ex-ante left-tail defense using signal-date-visible fields only, or a fresh independent context/replacement source that clears the 163/93 gate.
+- Downgrade boundary: the previous 156/89 next-route gate is now historical route evidence only. Do not promote packages that merely beat 156/89 but dilute 163/93.
+- Due-review state: current due rows are pending DEFENSIVE observations with no mature 10d/20d outcomes, so they remain unusable for combo promotion.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 163/93 context pivot to Daily Plan research current
+
+- Target: close the Daily Plan research visibility loop after the context-source scan produced a non-dilutive 163/93 candidate.
+- New formal pivot audit: `scripts/trend_ex_cyclical_156_89_context_pivot_audit.py`; output `logs\trend_ex_cyclical_156_89_context_pivot_audit_20260630.json`; decision=`SWITCH_TO_CONTEXT_SOURCE_163_93_RESEARCH_PAPER_ONLY`.
+- API current: `current_research_combo_candidate` now reads the context pivot audit first and exposes `trend_ex_cyclical_combo_context_source_163_93_v1` as `RESEARCH_PAPER_ONLY_VISIBLE`. The superseded candidate is `trend_ex_cyclical_combo_remove_one_156_89_v1`; rollback evidence is preserved as 156/89, 157/90, and 150/90.
+- Combo-level improvement versus 156/89: selected +7, signal dates +4, trade win +0.9006 pct, trade avg +0.0658 pct, date avg +0.0286 pct, max-year share -1.9270 pct, with worst date/trade/MAE unchanged. Leave-one identity robustness passes 5/7.
+- Focused tests were updated so Daily Plan, strategy workbench, strategy research bridge, and allocation evidence expect 163/93 as current and keep 156/89 / 157/90 / 150/90 as rollback evidence.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 156/89 context-source scan
+
+- Target: generate and audit a new independent source after source coverage proved all mature historical strategy sources had already been scanned.
+- New script: `scripts/trend_ex_cyclical_156_89_context_source_scan.py`; output `logs\trend_ex_cyclical_156_89_context_source_scan_20260630.json`; decision=`CONTEXT_SOURCE_NON_DILUTIVE_PIVOT_CANDIDATE_FOUND_REVIEW_ONLY`.
+- Scope: cross-strategy context source using signal-date-visible market breadth, breadth delta, sector state, recent risk-off count, volume ratio, dry-volume ratio, and year exclusion. It excludes already-active 156/89 same-date same-symbol identities and does not use future return/MAE fields for selection.
+- Best filter: `sector_state=RETREAT`, `market_breadth_60=0.35-0.70`, `recent_risk_off_count_3d=0`, `volume_ratio<=1.10`, `dry_volume_ratio<=1.10`, exclude 2025.
+- Candidate pool: 12 samples / 7 signal dates / 4 strategy sources, 20d win 83.3333%, average return +7.0340%, worst return -11.5403%, worst MAE -19.4987%.
+- Best package: selected 7 context rows and moved the combo to 163 selected / 93 signal dates. Trade win 65.6442%, trade avg +7.5262%, date avg +3.2978%, max-year share 42.9448%, worst date/trade/MAE unchanged.
+- Robustness: leave-one-identity-out pass count is 5/7. This is review-candidate evidence for a formal pivot audit, not a Daily Plan current switch.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 156/89 source coverage audit
+
+- Target: check whether the local mature historical replay table already contains an unscanned independent source for the next 156/89 combo improvement.
+- New script: `scripts/trend_ex_cyclical_156_89_source_coverage_audit.py`; output `logs\trend_ex_cyclical_156_89_source_coverage_audit_20260630.json`; decision=`NO_UNSCANNED_MATURE_SOURCE_GENERATE_NEW_INDEPENDENT_SOURCE`.
+- Result: mature historical replay has 6 strategy sources and all 6 were already covered by the broad-visible source scan: BREAKOUT, DEFENSIVE, REPAIR, TREND, WEAK, and WYCKOFF. Uncovered mature historical strategy sources = 0.
+- Decision boundary: do not rerun another combo scan over the same mature source table without a new source/sample base. Next progress requires generating a new independent candidate/source, adding a new context/source family, or maturing/backfilling due rows into combo-relevant evidence.
+- Also fixed `scripts/trend_ex_cyclical_156_89_next_independent_source_audit.py` so the next-source gate normalizes Daily Plan metric names; the JSON now records explicit 156/89 thresholds instead of nulls.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 156/89 next independent-source route audit
+
+- Target: after REPAIR broad robustness failed promotion, prevent repeated threshold tuning by consolidating the next allowed optimization routes into a machine-readable audit.
+- New script: `scripts/trend_ex_cyclical_156_89_next_independent_source_audit.py`; output `logs\trend_ex_cyclical_156_89_next_independent_source_route_20260630.json`; decision=`NEXT_INDEPENDENT_SOURCE_ROUTE_REQUIRED_KEEP_156_89_CURRENT`.
+- Result: 7 recent routes are downgraded for this iteration window: REPAIR broad threshold robustness, WYCKOFF broad-visible review, REPAIR+WYCKOFF joint packing, strict-guard single-row increment, known TREND/WYCKOFF/BREAKOUT/DEFENSIVE frontiers, same-family REPAIR left-tail refill, and pending DEFENSIVE due-review rows.
+- Next route order: new independent non-dilutive source first; replacement-event only with visible non-2025 / MAE defenses or broader adjacent-window source second; mature due-review evidence after bars/backfill third.
+- Minimum gate for the next source: selected trades >=156, signal dates >=89, max-year share <45%, trade win >=64.7436%, trade avg >=+7.4604%, date avg >=+3.2692%, worst date >=-4.4026%, worst MAE >=-21.7522%, and leave-one identity robustness >0.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 156/89 REPAIR broad robustness audit
+
+- Target: audit whether the REPAIR broad-visible 159/90 non-dilutive review candidate is robust enough for a Daily Plan current switch.
+- New script: `scripts/trend_ex_cyclical_156_89_repair_broad_robustness_audit.py`; output `logs\trend_ex_cyclical_156_89_repair_broad_robustness_20260630.json`; decision=`REPAIR_BROAD_NON_DILUTIVE_CANDIDATE_FOUND_BUT_NOT_ROBUST`.
+- Scope: tested 1,296 signal-date-visible REPAIR specs and 2,560 packages, using the same visible fields as the broad-source review. No future return/MAE fields were used for selection.
+- Result: 24 packages passed the non-dilutive combo gate. The best package selected `2023-08-30 / 603788`, `2023-12-28 / 603367`, and `2026-03-31 / 603985`, moving 156/89 to 159 selected / 90 signal dates.
+- Best-package impact: trade win 64.7799%, trade avg +7.5847%, date avg +3.3499%, max-year share 44.0252%, worst date/trade/MAE unchanged.
+- Robustness blocker: leave-one-identity-out pass count is 0/3. Removing `2026-03-31 / 603985` leaves trade avg +7.3652% and date avg +3.2688%, below the 156/89 baseline; the other two identity removals also fail the strict non-dilutive gate.
+- Decision boundary: keep `trend_ex_cyclical_combo_remove_one_156_89_v1` current and do not promote REPAIR broad without a new independent source or new mature evidence. This direction is retained only as review evidence, not a pivot candidate.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 156/89 due-review relevance audit
+
+- Target: after broad-source joint packing failed, check whether due research review samples can provide mature evidence for the current 156/89 combo or its review candidates.
+- Dry run: `scripts/research_due_mature_audit.py --through-date 2026-06-30 --output logs/research_due_mature_audit_20260630_dry.json`; result: 4 due rows, all still `PENDING`.
+- New script: `scripts/trend_ex_cyclical_156_89_due_review_relevance_audit.py`; output `logs\trend_ex_cyclical_156_89_due_review_relevance_20260630.json`; decision=`DUE_REVIEW_PENDING_NOT_USABLE_FOR_COMBO_PROMOTION`.
+- Due sample facts: all 4 due rows are `DEFENSIVE_REPLACEMENT`, observation counts are 6-9, 0 rows have 10d/20d returns, and all managed exits remain `PENDING`. Interim managed observations are 3/4 positive with average +2.0600%, but this is pending observation only.
+- Combo relevance: due rows are not part of the current 156/89 combo and not part of the REPAIR/WYCKOFF broad-visible review candidates. They provide 0 usable mature combo evidence rows.
+- Decision boundary: do not execute mature from this local-data state, do not use pending due rows for combo promotion, and do not revive DEFENSIVE from pending observations. Keep 156/89 current; next progress needs additional bars/backfill to mature outcomes or a new independent source.
+- Boundaries remain paper-only/read-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 156/89 broad visible joint audit
+
+- Target: test whether the REPAIR broad-visible and WYCKOFF broad-visible review candidates become robust when combined, rather than failing leave-one-identity-out separately.
+- New script: `scripts/trend_ex_cyclical_156_89_broad_visible_joint_audit.py`; output `logs\trend_ex_cyclical_156_89_broad_visible_joint_audit_20260630.json`; decision=`BROAD_VISIBLE_JOINT_CANDIDATE_NOT_STRONG_KEEP_156_89_CURRENT`.
+- Scope: reused only the two visible filters from the prior candidate audit. No new threshold expansion and no future return/MAE fields were used.
+- Best joint package: 6 slots / current_cap 4 / challenger_cap 3 / current_first; selected 19 broad-source rows, with 12 WYCKOFF and 7 REPAIR. Combo expanded to 175 selected / 93 signal dates.
+- Improvements: max-year share improved to 40.0000%, worst date improved to -2.9351%, and worst trade/MAE did not worsen.
+- Regression: trade win fell to 63.4286% (-1.3150 pct), trade avg fell to +7.1999% (-0.2605 pct), and date avg fell to +2.2580% (-1.0111 pct). Source leave-one-out variants also failed the joint gate.
+- Decision boundary: do not switch Daily Plan current and do not continue this as slot expansion / joint packing. Keep REPAIR 159/90 and WYCKOFF 159/92 only as isolated review evidence; next improvement needs due/mature evidence, a non-dilutive robustness expansion, or a new independent source.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 156/89 broad visible-source scan
+
+- Target: after the strict-guard 157/89 package failed thin-increment robustness, search broader signal-date-visible historical replay sources for non-single-identity combo improvement.
+- New scripts: `scripts/trend_ex_cyclical_156_89_broad_visible_source_scan.py` and `scripts/trend_ex_cyclical_156_89_broad_visible_candidate_audit.py`.
+- New outputs: `logs\trend_ex_cyclical_156_89_broad_visible_source_scan_20260630.json` and `logs\trend_ex_cyclical_156_89_broad_visible_candidate_audit_20260630.json`.
+- Broad scan result: 5,888 visible specs and 6,492 packages evaluated; 14 packages passed combo gates. Passing packages came from REPAIR_STRONG_LOWVOL_RECLAIM (8) and WYCKOFF_ACCUMULATION (6). Unlike the strict-guard candidate, removing the top occurrence identity still leaves passing packages, so the broad-source direction is valid review evidence.
+- Best return candidate: non-2025 `REPAIR_STRONG_LOWVOL_RECLAIM_BROAD_VISIBLE`, route=`REPAIR`, `rps_fast>=75`, `rps_slow>=60`, `price_position_60<=0.70`, `lowvol_rank=0.30-0.75`; selected 3 added rows and moved 156/89 to 159 selected / 90 signal dates. Trade win 64.7799%, trade avg +7.5847%, date avg +3.3499%, max-year share 44.0252%, worst date/trade/MAE unchanged.
+- Best scale candidate: non-2025 `WYCKOFF_ACCUMULATION_BROAD_VISIBLE`, route=`WEAK`, `rps_fast>=60`, `sector_strength>=0.20`, `price_position_60<=0.65`, `lowvol_rank=0.20-0.85`; selected 4 added rows and moved 156/89 to 159 selected / 92 signal dates. Trade win/avg and concentration improve, but date avg improvement is only +0.0030 pct.
+- Candidate audit result: both candidates remain review-only. REPAIR leave-one-identity-out passes 1/3 removals; WYCKOFF passes 0/4. Decision=`BROAD_VISIBLE_CANDIDATE_FOUND_REQUIRE_ROBUSTNESS_REVIEW`; `switch_daily_plan_current=false`.
+- Decision boundary: keep `trend_ex_cyclical_combo_remove_one_156_89_v1` current. Next work should expand/validate REPAIR broad-visible and WYCKOFF broad-visible robustness, not switch Daily Plan current and not return to strict-guard single-row threshold tuning.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 156/89 strict-guard thin-increment audit
+
+- Target: audit whether the new 157/89 strict-guard visible-filter candidate is robust enough for a Daily Plan current switch, or whether it depends on one selected identity.
+- New script: `scripts/trend_ex_cyclical_156_89_strict_guard_thin_increment_audit.py`; output `logs\trend_ex_cyclical_156_89_strict_guard_thin_increment_audit_20260630.json`; decision=`STRICT_GUARD_THIN_INCREMENT_WEAK_KEEP_156_89_CURRENT`.
+- Scope: reran adjacent visible specs around the candidate using only signal-date-visible fields: sector_group, excluded years, rps_fast, sector_strength, price_position_60, and smooth_momentum_25d_r2. No future return/MAE fields are used for selection.
+- Result: 288 adjacent specs produced 633 packages, with 6 passing the combo gate. Passing packages involve 2 selected candidate identities, but the top identity `2026-02-27 / 002384 / REPLACEMENT_EVENT_STRICT_GUARD_FILTERED` appears in all 6 passing packages.
+- Identity-exclusion test: removing `2026-02-27 / 002384` leaves 0 passing packages. Removing the secondary `2025-07-15 / 603186` still leaves the same top 002384-driven packages, so the candidate is not robust enough for a formal pivot audit.
+- Decision boundary: keep `trend_ex_cyclical_combo_remove_one_156_89_v1` as current `RESEARCH_PAPER_ONLY_VISIBLE`; keep the 157/89 strict-guard visible-filter package only as review evidence. Next improvement should search broader replacement-event source evidence rather than continue same-threshold tuning.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 156/89 strict-guard visible-filter scan
+
+- Target: continue the independent replacement-event path by adding signal-date-visible concentration / MAE defenses to strict guard, without selecting on future return or MAE.
+- New script: `scripts/trend_ex_cyclical_156_89_strict_guard_visible_filter_scan.py`; output `logs\trend_ex_cyclical_156_89_strict_guard_visible_filter_scan_20260630.json`; decision=`STRICT_GUARD_VISIBLE_FILTER_COMBO_CANDIDATE_FOUND_RESEARCH_ONLY_REVIEW`.
+- Scope: scanned 1,536 visible specs using only sector_group, excluded years, rps_fast, sector_strength, price_position_60, and smooth_momentum_25d_r2. 988 specs had candidates; 2,964 combo packages were evaluated.
+- Result: 6 packages passed the combo gate. Best visible filter is non-2025 strict guard with sector groups `科技成长/先进制造/综合行业/金融地产`, `rps_fast>=85`, `sector_strength>=0.45`, `price_position_60<=0.82`, and `smooth_momentum_25d_r2>=0.20`.
+- Best package impact: selected 1 actual replacement-event row and moves the combo from 156/89 to 157 selected / 89 signal dates. Trade win improves +0.2246 pct to 64.9682%, trade avg +0.0916 pct to +7.5519%, date avg +0.0613 pct to +3.3305%, max-year share improves -0.2858 pct to 44.5860%; worst date, worst trade, worst MAE, and same-day two-TREND do not worsen.
+- Decision boundary: this is a real combo-level improvement candidate, but the selected increment is only 1 row. Keep 156/89 current and treat the new 157/89 strict-guard visible-filter package as `RESEARCH_PAPER_ONLY_REVIEW_CANDIDATE` pending thin-increment robustness / identity audit before any Daily Plan current switch.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 156/89 replacement-event source readiness
+
+- Target: after known sleeve challengers failed, test whether existing independent replacement-event sources can become a stronger combo source for current `trend_ex_cyclical_combo_remove_one_156_89_v1`.
+- New script: `scripts/trend_ex_cyclical_156_89_replacement_event_source_readiness_audit.py`; output `logs\trend_ex_cyclical_156_89_replacement_event_source_readiness_20260630.json`; decision=`REPLACEMENT_EVENT_SOURCES_NOT_READY_KEEP_156_89_CURRENT`.
+- Scope: compared `replacement_event_strict_quality_guard_v1` and `replacement_event_strict_quality_guard_v1_exclude_cyclical` against the 156/89 baseline, while carrying prior replacement-event evidence from strict guard robustness, adjacent replay, and REPAIR split cash-slot audits. The script was corrected to require real candidate selection and to reject cash-denominator-only improvements.
+- Result: 0 of 6 packages passed combo gate. The exclude-cyclical strict guard is the closest source: it selects 6-9 rows and improves trade win, trade avg, and worst date, but max-year share rises to 45.679%-46.667% and worst MAE worsens to -25.5534. Full strict guard raises 2025 concentration to 47.674%-48.2955% and weakens win/avg.
+- Decision boundary: keep 156/89 current. Replacement-event strict guard remains a useful independent-source direction, but it needs a non-2025 / MAE guard or broader adjacent-window sample before any combo promotion. REPAIR split remains cash-slot replacement evidence only, not formal holding replacement evidence.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 156/89 stronger-combo challenger scan
+
+- Target: after two failed REPAIR left-tail replacement reviews, stop same-family repair and test whether any known historical replay sleeve frontier can beat the current `trend_ex_cyclical_combo_remove_one_156_89_v1` at combo level.
+- New script: `scripts/trend_ex_cyclical_156_89_stronger_combo_challenger_scan.py`; output `logs\trend_ex_cyclical_156_89_stronger_combo_challenger_scan_20260630.json`; decision=`NO_STRONGER_KNOWN_CHALLENGER_KEEP_156_89_CURRENT`.
+- Scope: compared 384 simulated packages built from known TREND_PULLBACK, WYCKOFF_ACCUMULATION, BREAKOUT_IGNITION, and DEFENSIVE_REPLACEMENT frontiers against the current 156/89 baseline. All evidence remains historical replay / simulated combo only.
+- Result: 0 packages passed the stronger-combo gate. The closest BREAKOUT package reached 172 selected / 101 signal dates and improved trade average (+0.3080 pct), date average (+0.0382 pct), and max-year share (-0.1044 pct), but trade win fell -0.7901 pct and worst date worsened -0.9427 pct to -5.3453, so it cannot replace the current combo.
+- Decision boundary: keep 156/89 current. Do not revive old BREAKOUT-like as a mainline from this scan; next improvement requires a genuinely independent replacement-event source or a new hypothesis that fixes the challenger win-rate / worst-date regression.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 156/89 replacement follow-through
+
+- Target: after the ex-ante REPAIR left-tail rule proved weakly robust, test whether the two target REPAIR left-tail rows can be replaced by same-date visible next-eligible candidates instead of promoting the 152/87 removal rule.
+- Robustness audit: `scripts/trend_ex_cyclical_156_89_ex_ante_left_tail_robustness_audit.py`; output `logs\trend_ex_cyclical_156_89_ex_ante_left_tail_robustness_20260630.json`; decision=`ROBUSTNESS_WEAK_KEEP_156_89_CURRENT_AND_DO_NOT_PROMOTE_RULE`.
+- Robustness result: 27 same-family variants tested, only 2 combo-gate passes, no-sector combo-gate pass count 0, dependency gate count 0, gate thresholds 0.4 and 0.3; all gate-passing variants remove a strong winner. Daily Plan current stays `trend_ex_cyclical_combo_remove_one_156_89_v1`; do not promote the 152/87 candidate.
+- New replacement scan: `scripts/trend_ex_cyclical_156_89_repair_left_tail_replacement_scan.py`; output `logs\trend_ex_cyclical_156_89_repair_left_tail_replacement_scan_20260630.json`; decision=`SAME_DATE_REPLACEMENT_NOT_STRONG_ENOUGH_KEEP_156_89_CURRENT`.
+- Same-date supply result: the two target dates (`2023-12-22 / 603501 / REPAIR_FILTERED`, `2023-12-28 / 002045 / REPAIR_FILTERED`) each have only the target row in the visible same-date pool, so there is no next-eligible replacement. Removing both improves trade win to 65.5844%, trade avg to +7.7815%, date avg to +3.4436%, worst date to -4.0582%, worst trade to -15.2138%, and worst MAE to -19.3115%, but sample count falls to 154 / 87 dates and max-year share rises to 45.4545%, reintroducing `MAX_YEAR_SHARE_GE_45`.
+- New refill scan: `scripts/trend_ex_cyclical_156_89_left_tail_non2025_refill_scan.py`; output `logs\trend_ex_cyclical_156_89_left_tail_non2025_refill_scan_20260630.json`; decision=`NON_2025_REFILL_PACKAGE_NOT_FOUND_KEEP_156_89_CURRENT`.
+- Refill result: 17 non-2025 visible candidates existed (REPAIR 9, WEAK 7, TREND 1), and 442 remove/refill packages were attempted, but 0 were executable under the current slot/date constraints and 0 passed the combo gate.
+- Decision boundary: keep 156/89 current and do not switch Daily Plan. This is now two non-improving combo-level replacement reviews after the weak robustness result, so stop same-family REPAIR left-tail repair and switch the search to a stronger replacement combo rather than more threshold tuning.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 156/89 ex-ante left-tail rule scan
+
+- Target: translate the post-hoc 154/88 pressure finding into signal-date-visible evidence, without using future return/MAE or symbol-specific removal, and without changing Daily Plan current trading semantics.
+- New script: `scripts/trend_ex_cyclical_156_89_ex_ante_left_tail_rule_scan.py`; output `logs\trend_ex_cyclical_156_89_ex_ante_left_tail_rule_scan_20260630.json`; decision=`EX_ANTE_LEFT_TAIL_RULE_FOUND_RESEARCH_ONLY_REQUIRE_ROBUSTNESS_REVIEW`.
+- Scope: allowed fields are sleeve, sector_group, sector_strength, rps_fast, price_position_60, and smooth_momentum_25d_r2. Rejected fields are return_20d, mae_pct, symbol-specific removal, and name-specific removal.
+- Result: 1,568 improving visible-rule candidates, 55 left-tail improving rules, 7 combo-gate rules. Best rule is `REPAIR_FILTERED + 科技成长 + smooth_momentum_25d_r2<=0.4`.
+- Best rule metrics: removes 4 rows and leaves 152 selected / 87 signal dates. Trade win improves to 65.1316%, trade avg to +7.5533%, date avg to +3.2992%, worst date to -4.0582%, worst trade to -15.2138%, worst MAE to -19.3115%, max-year share to 44.7368%.
+- Review warning: the rule also removes two winners, including one strong winner, so it is only `RESEARCH_PAPER_ONLY_REVIEW_CANDIDATE` (`trend_ex_cyclical_combo_ex_ante_left_tail_152_87_v1`). Daily Plan current remains `trend_ex_cyclical_combo_remove_one_156_89_v1` until robustness or replacement replay preserves the combo-level improvements.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical 156/89 left-tail pressure audit
+
+- Target: continue the current 156/89 `RESEARCH_PAPER_ONLY` combo at combo level, testing whether the remaining left-tail blocker can be improved without waiting for future dates or tuning single-strategy thresholds.
+- New script: `scripts/trend_ex_cyclical_156_89_left_tail_pressure_audit.py`; output `logs\trend_ex_cyclical_156_89_left_tail_pressure_audit_20260630.json`; decision=`KEEP_156_89_CURRENT_RESEARCH_PAPER_ONLY_AND_REQUIRE_EX_ANTE_LEFT_TAIL_RULE`.
+- Baseline rechecked: 156 selected / 89 signal dates / 8 years; trade win 64.7436%, trade avg +7.4604%, date avg +3.2692%, worst date -4.4026%, worst trade -17.6103%, worst MAE -21.7522%, max-year share 44.8718%, concentration flags empty.
+- Pressure result: single-remove tests produced 0 pressure-gate packages; two-remove tests produced 122 pressure-gate packages, but all are post-hoc removal pressure tests. Best 154/88 package removes `2023-12-22 / 603501 / REPAIR_FILTERED` and `2025-07-15 / 600589 / TREND_DEEP_MAIN`, improving worst date to -4.2321, worst trade to -16.9284, trade win to 65.5844%, trade avg to +7.6921%, max-year share to 44.8052%, and same-day two-TREND count to 4.
+- Decision boundary: do not switch Daily Plan current to the 154/88 pressure package because it is post-hoc sample surgery without an ex-ante selection rule. Keep 156/89 current; next work must translate the pressure finding into a signal-date-visible rule, replacement row source, or sample-acquisition package.
+- Boundaries remain paper-only: no thesis, no position, no order, no real trade, no formal forward, no full-slot restore.
+
+## 2026-06-30 trend ex-cyclical combo pivot to 156/89 remove-one research current
+
+- Target: finish the formal pivot audit for 157/90 current vs 156/89 remove-one package vs 150/90 rollback, and expose the stronger combo as Daily Plan current research candidate without changing any production/trading semantics.
+- Updated `scripts/trend_ex_cyclical_combo_pivot_audit.py`; output `logs\trend_ex_cyclical_combo_pivot_audit_20260630.json`; decision=`SWITCH_TO_REMOVE_ONE_DIVERSIFIED_RESEARCH_PAPER_ONLY`.
+- Current research candidate is now `trend_ex_cyclical_combo_remove_one_156_89_v1`: 156 selected / 89 signal dates / 8 years; trade win 64.7436%, trade avg +7.4604%, date win 64.0449%, date avg +3.2692%, worst date -4.4026%, worst MAE -21.7522%.
+- Combo-level improvement versus 157/90: trade win +0.4124 pct, trade avg +0.1290 pct, average date return +0.0719 pct, max-year share -0.3511 pct to 44.8718%, concentration flags cleared; worst date, worst trade, worst MAE, and same-day two-TREND count did not worsen. Regression retained: sample count -1 and signal dates -1, still above the 150/70 research gate.
+- Updated `backend/app/api/routes_core_trading.py` so `/api/daily-plan`, strategy workbench, bridge, and allocation evidence read `active_candidate` from the pivot audit. It now exposes 156/89 as current, keeps 157/90 as superseded/rollback, keeps 150/90 as rollback evidence, and carries `rollback_candidates`.
+- Updated `frontend/src/views/DailyPlanView.vue` and `frontend/src/views/StrategyResearchView.vue` to render rollback candidates from the API without duplicating the active current candidate.
+- Boundaries remain `RESEARCH_PAPER_ONLY`: `safe_to_trade=false`, `forward_validation_eligible=false`, `creates_trade_thesis=false`, `creates_position=false`, `places_order=false`, `counts_as_formal_forward=false`, `full_slot_restore_supported=false`.
+- Validation: `py_compile` passed for the pivot script, route file, and focused test file; focused backend tests passed (5 tests); `npm run build` passed with existing bundle-size / Rollup annotation warnings.
+
+## 2026-06-30 trend ex-cyclical non-2025 diversifier package
+
+- 目标：基于上一轮 157/90 风险归因，构建一个最小组合级分散增量包；只接受能改善集中度且不恶化胜率/均收/左尾/同日 TREND 的研究方案。
+- 新增脚本：`scripts/trend_ex_cyclical_non2025_diversifier_package.py`，输出 `logs\trend_ex_cyclical_non2025_diversifier_package_20260630.json`。口径为 historical replay / simulated combo increment package only，不改 Daily Plan 当前状态，不写 DB 交易语义。
+- 结论：找到研究包，decision=`NON_2025_DIVERSIFIER_PACKAGE_FOUND_RESEARCH_ONLY`；candidate pool 16 条，但 add-one / replace-one 因当前日期槽位已满没有可执行包，remove-one 71 个包中 50 个通过 gate。
+- 最佳包：`REMOVE_ONE_2025_CONCENTRATION_ROW`，移除 `2025-08-26 / 000676 / TREND_DEEP_GAP`（return_20d=-12.7863，MAE=-14.4999，科技成长）。移除后组合仍有 156 selected / 89 signal dates / 8 years。
+- 组合级改善：max-year share 从 45.2229% 降到 44.8718%，集中度 flags 清空；trade win +0.4124 pct，trade avg +0.1290 pct，average date return +0.0718 pct；worst date、worst MAE、同日双 TREND 不恶化。
+- 决策边界：该包是下一轮研究组合审计候选，不是 production、formal forward、real trade、thesis/position/order。下一步应把 156/89 remove-one 包作为新 candidate 与 157/90 当前包、150/90 rollback 包同屏比较，再决定是否切换 current research candidate。
+- 验证：`py_compile` 通过；脚本执行成功；新增脚本和日志 UTF-8 无 BOM。
+
+## 2026-06-30 trend ex-cyclical 157/90 current risk attribution
+
+- 目标：继续推进当前 157/90 `RESEARCH_PAPER_ONLY` 研究组合，不再围绕单策略阈值内卷；先确认剩余集中度和左尾 blocker 的来源，并给出下一步组合级改善动作。
+- 新增审计：`scripts/trend_ex_cyclical_current_risk_attribution_audit.py` 复跑当前 `trend_ex_cyclical_combo_mitigation_157_90_v1` 的历史回放选中样本，输出 `logs\trend_ex_cyclical_current_risk_attribution_20260630.json`。口径仍是 historical replay / simulated combo audit / Daily Plan research preview only，不写仓位、不下单、不计 formal forward。
+- 结论：保留 157/90 为当前研究候选，但下一步必须先做一个非 2025 或 replacement diversifying increment。2025 年为 71/157=45.2229%，只需移除 1 个 2025 样本或补入 1 个非 2025 样本即可低于 45% review floor。
+- 左尾归因：worst date=-4.4026，worst MAE=-21.7522，靠近 -22 research floor；left-tail rows 共 10 条，按 sleeve 分布为 REPAIR_FILTERED 6、TREND_DEEP_GAP 2、TREND_DEEP_EXTRA 1、WEAK_FILTERED 1，说明风险不是单一 TREND 月份，而是 REPAIR 与跨年尾部共同约束。
+- 下一步实验包：优先寻找非 2025 TREND ex-cyclical 未入选样本、非 2025 WEAK/REPAIR replacement rows（MAE>-18），或能增加日期而不复制 2025 集中的 guarded REPAIR complement。成功标准必须至少改善 max-year share、worst MAE、average date return 或同日 TREND；两包无改善即降级该方向。
+- 验证：`PYTHONPATH=backend;scripts backend\.venv\Scripts\python.exe scripts\trend_ex_cyclical_current_risk_attribution_audit.py` 成功；`py_compile` 通过；新增脚本和日志 UTF-8 无 BOM。
+
+## 2026-06-30 trend ex-cyclical combo pivot to 157/90 research current
+
+- 目标：按组合级审计标准处理 150/90 主选的集中度阻断；若备选在组合级指标上更强，则保留原主选证据并把当前 Daily Plan 研究候选切到更强替代组合。
+- 新增审计：`scripts/trend_ex_cyclical_combo_pivot_audit.py` 读取 `logs\daily_plan_research_surface_trend_ex_cyclical_combo_20260630.json`，输出 `logs\trend_ex_cyclical_combo_pivot_audit_20260630.json`。该脚本只读历史回放 / 模拟组合 / Daily Plan 研究预览证据，不写仓位、不下单、不计正式前向。
+- 决策：`trend_ex_cyclical_combo_primary_150_90_v1` 因 `CONCENTRATION_REVIEW_REQUIRED` / `MAX_YEAR_SHARE_GE_45` / `PAPER_COMBO_REVIEW_REQUIRED` 继续阻断，当前研究候选切换为 `trend_ex_cyclical_combo_mitigation_157_90_v1`；150/90 保留在 `superseded_candidate` 和 rollback plan 中。
+- 组合级改善：157/90 相对 150/90 增加 7 个样本，trade win +2.9979 pct，trade avg +0.3012 pct，worst date 改善 +1.4675 pct，年度集中度下降 3.4438 pct，同日双 TREND 从 13 降到 5。已保留回归项：average date return 从 +3.9056 降到 +3.1973。
+- API/展示：`backend/app/api/routes_core_trading.py` 读取 pivot audit 后，在 `/api/daily-plan` 顶层与 `research_combo_summary.current_research_combo_candidate` 暴露当前 157/90；`frontend/src/views/DailyPlanView.vue` 和 `frontend/src/views/StrategyResearchView.vue` 展示“当前 + 原主选/回滚”，并避免 157/90 同时作为 current/backup 重复出现。
+- 边界：仍为 `RESEARCH_PAPER_ONLY`，`safe_to_trade=false`、`forward_validation_eligible=false`、`creates_trade_thesis=false`、`creates_position=false`、`places_order=false`、`counts_as_formal_forward=false`；不 production、不 real trade、不自动交易。
+- 验证：`python -m py_compile scripts\trend_ex_cyclical_combo_pivot_audit.py backend\app\api\routes_core_trading.py` 通过；聚焦后端 5 tests 通过；`npm run build` 通过。
+
+## 2026-06-30 trend ex-cyclical combo frontend research visibility
+
+- 目标：补齐 Daily Plan 可见闭环，把当前主选 `trend_ex_cyclical_combo_primary_150_90_v1` 与备选 `trend_ex_cyclical_combo_mitigation_157_90_v1` 从 API 可见推进到前端 Daily Plan / 策略研究室可审计展示。
+- 前端：`frontend/src/views/DailyPlanView.vue` 在“今日研究组合”区新增 `RESEARCH_PAPER_ONLY` 研究组合候选面板，展示主/备选样本数、信号日、胜率、均收、日均、最差日、最差 MAE、年度集中、同日 TREND、blockers、审计文件、复盘日和失败/切换条件。
+- 前端：`frontend/src/views/StrategyResearchView.vue` 在 Daily Plan bridge 摘要下新增同构研究组合候选面板，从 `current_research_combo_candidate` 读取同一主/备选证据，避免研究页仍只看到旧组合状态而看不到 150/90 主线。
+- 边界：展示层只读，不新增交易按钮、不创建 thesis/position/order、不改变 `safe_to_trade=false`、`forward_validation_eligible=false`、`counts_as_formal_forward=false`；仍是 historical replay / simulated combo audit / Daily Plan preview 证据。
+- 验证：`npm run build` 通过；`PYTHONPATH=backend backend\.venv\Scripts\python.exe -m pytest backend\tests\test_core_trading.py -q -k "workbench_aggregates_fast_reads_without_seed or daily_plan_bridge_reads_combo_without_research_summaries or combo_allocation_evidence or trend_ex_cyclical_combo_package" --tb=short` 通过 4 tests；两处前端文件 UTF-8 无 BOM。
+
+## 2026-06-30 trend ex-cyclical combo Daily Plan research surface
+
+- 目标：把当前最强 3 槽 150/90 组合推进为 Daily Plan 可见、可审计、可回滚的 `RESEARCH_PAPER_ONLY` 研究组合，并同时保留 4 槽 157/90 风险缓解备选。
+- 代码：`DailyPlanService` 新增读取 `logs\trend_ex_cyclical_selected_audit_20260629.json` 与 `logs\trend_ex_cyclical_concentration_mitigation_20260629.json` 的组合候选路径；`replacement_research_trial_candidates` 现在会优先暴露 `trend_ex_cyclical_combo_primary_150_90_v1` 和 `trend_ex_cyclical_combo_mitigation_157_90_v1`。Compact/audit 输出新增 `evidence_artifacts`、`concentration_warning`、`historical_evidence`、`failure_conditions`。
+- API 可见性：`_current_research_combo_candidate()` 现在优先读取 `logs\daily_plan_research_surface_trend_ex_cyclical_combo_20260630.json`，把 150/90 主选作为 strategy-research bridge/workbench/allocation-evidence 的当前研究组合；旧 SECTOR_ROUTE 8%/20d 代理保留在 `legacy_candidate`，只作历史对照。
+- 主选暴露：3 槽 150/90，trade win 61.33%，trade avg +7.03，date win 64.44%，date avg +3.91，worst date -5.87，worst trade -17.61，worst MAE -21.75；同时保留 blocker `CONCENTRATION_REVIEW_REQUIRED`、`MAX_YEAR_SHARE_GE_45`、`PAPER_COMBO_REVIEW_REQUIRED`。
+- 备选暴露：4 槽 157/90，trade win 64.33%，trade avg +7.33，date avg +3.20，worst date -4.40，worst MAE -21.75；2025 年占比降至 45.22%，同日双 TREND 降至 5，但仍保留集中度 blocker。
+- 实跑工件：`logs\daily_plan_research_surface_trend_ex_cyclical_combo_20260630.json` 与 `logs\daily_plan_research_surface_trend_ex_cyclical_combo_20260630.jsonl`。信号日 `2026-06-26` / 计划日 `2026-06-29` 的正式 Daily Plan 仍为 selected_stock_slots=0 / cash_reserve_slots=4；研究候选列表中主选 150/90 排第 1，备选 157/90 排第 2，旧 WEAK+REPAIR 排后。
+- API 工件：`logs\daily_plan_research_api_visibility_trend_ex_cyclical_combo_20260630.json`。轻量抽样确认 bridge/workbench 顶层 `current_research_combo_candidate` 均为 `trend_ex_cyclical_combo_primary_150_90_v1`，备选为 `trend_ex_cyclical_combo_mitigation_157_90_v1`；直接抽样慢 allocation-evidence 触发历史实验超时，改由聚焦测试覆盖该入口。
+- 边界：全部为 historical replay / simulated combo audit / Daily Plan preview 证据；`safe_to_trade=false`、`forward_validation_eligible=false`、`creates_trade_thesis=false`、`creates_position=false`、`places_order=false`、`counts_as_formal_forward=false`，不 production、不 formal forward、不实盘、不自动交易。
+- 验证：`python -m py_compile backend\app\api\routes_core_trading.py backend\app\services\daily_plan_service.py backend\app\scripts\backfill_research_data.py` 通过；`PYTHONPATH=backend backend\.venv\Scripts\python.exe -m pytest backend\tests\test_core_trading.py -q -k "workbench_aggregates_fast_reads_without_seed or daily_plan_bridge_reads_combo_without_research_summaries or combo_allocation_evidence or trend_ex_cyclical_combo_package" --tb=short` 通过 4 tests；新增/修改文件 UTF-8 无 BOM。
+
 ## 2026-06-29 trend ex-cyclical selected-row and concentration audit
 
 - 目标：审查 3 槽 150/90 主选是否只是样本数达标，还是存在重复标的、年份/月度集中、同日双 TREND 等上线候选风险。

@@ -1,5 +1,613 @@
 # 研究决策归档
 
+## 2026-07-01 Wyckoff fifth-watch connection boundary
+- Research question: after rejecting Wyckoff structural as primary/capacity fill, should the observation-quality result be connected to the system?
+- Decision: yes, but only as a Daily Plan research shadow fifth-watch surface. It is not a primary combo, not a replacement combo, not a capacity-fill buy path, not a trial candidate, and not a recommendation.
+- Implementation evidence: `DailyPlanService` exposes the artifact-backed payload at `research_combo_summary.research_shadow_watch`; `DailyPlanView.vue` renders it as `第五观察位` with metrics and rows only. The payload keeps `safe_to_trade=false`, `forward_validation_eligible=false`, `creates_trade_thesis=false`, `creates_position=false`, `places_order=false`, `counts_as_formal_forward=false`, `switch_daily_plan_current=false`, `fills_capacity_slot=false`, and `can_confirm_buy=false`.
+- Evidence source: `logs/wyckoff_structural_capacity_slot_audit_20260701.json` and `logs/wyckoff_structural_shadow_source_audit_20260701.json`. Best observation package remains 7 rows / 7 dates / 7 symbols, 20d win 100.0%, average +8.2122%, worst return +2.8318%, worst MAE -5.2614%, top-year share 42.8571%.
+- Boundary: no candidate ranking impact, no `recommendations` / `inactive_recommendations` impact, no real-trade confirmation, no position/order, and no formal-forward evidence. Current strongest combo remains `trend_ex_cyclical_combo_context_source_163_93_v1`.
+
+## 2026-07-01 Wyckoff structural capacity-slot decision
+- Research question: if trade win, trade average, and sample count can improve in some modes, should the Wyckoff structural source be added despite date-average concerns?
+- Decision: do not add it to the primary combo and do not use it as same-day capacity fill. It can be retained only as a research shadow fifth-watch candidate because that mode does not dilute or alter the core 163/93 combo.
+- Evidence: `scripts/wyckoff_structural_capacity_slot_audit.py` generated `logs/wyckoff_structural_capacity_slot_audit_20260701.json` from local historical replay samples. Candidate specs = 201, capacity packages = 168, passing capacity packages = 0, watch packages = 201, watch candidates = 44.
+- Capacity-fill comparison: best capacity fill adds 25 rows on existing signal dates and increases date average to +3.4536%, but it weakens too many execution-quality metrics: trade win 65.6442% -> 62.7660%, trade average +7.5262% -> +6.8338%, worst date -4.4026% -> -6.0731%, and max-year share +3.8637 pct. This is not a suitable capacity addition.
+- Fifth-watch comparison: best watch package selects 7 observation rows / 7 dates / 7 symbols with 20d win 100.0%, average +8.2122%, worst return +2.8318%, worst MAE -5.2614%, and top-year share 42.8571%. Because it is observation-only, it can be useful for shadow attribution without changing the core combo.
+- Current direction: keep `trend_ex_cyclical_combo_context_source_163_93_v1` as the current combo. The next implementable Wyckoff step, if any, is a Daily Plan research-only fifth-watch surface; otherwise pivot to a different independent source family for true combo improvement.
+- Boundary: no Daily Plan current switch, no production candidate, no strategy config change, no trade thesis, no position, no order, no broker connection, and no formal-forward evidence.
+
+## 2026-07-01 backfill stalled-loop decision
+- Research question: should `backfill_research_data.bat` keep running indefinitely when data sources repeatedly fail to reduce missing recent/history coverage?
+- Decision: no. The default backfill loop should stop when complete, and also stop after 3 consecutive batches with no remaining-work reduction.
+- Evidence: the recent delisted-symbol incident showed that unavailable or ineligible bars can keep the default `all` loop alive even though more retries do not improve usable coverage. A generic stalled-batch guard prevents this class of operational loop without adding new data sources.
+- Implementation: `backfill_research_data.py` now uses `--max-stalled-batches` with default `3` for `recent`, `history`, and `all`; `0` disables the guard when an operator intentionally wants unlimited retries.
+- Boundary: this is workflow safety only. It does not change strategy selection, create recommendations, connect brokers, place orders, create positions, or relabel evidence.
+
+## 2026-07-01 Wyckoff structural shadow source rejection
+- Research question: without waiting for future due-review dates, can the WyckoffTradingAgent-inspired structural source idea become the current next direction against the active 163/93 gate?
+- Decision: not as an absorption or switch direction. Keep `trend_ex_cyclical_combo_context_source_163_93_v1` current. The Wyckoff structural family is useful shadow/diagnostic evidence, but the current now-actionable direction should pivot to another independent source family that can preserve date-average quality while adding samples.
+- Evidence: `scripts/wyckoff_structural_shadow_source_audit.py` generated `logs/wyckoff_structural_shadow_source_audit_20260701.json` using local `HISTORICAL_REPLAY` mature samples only. The audit considered 216 specs, found 145 candidate specs, tested 580 packages, and found 0 passing packages. Structural passing packages = 0; right-side comparator passing packages = 0.
+- Best structural package: `structural_wyckoff_only_all_sectors_weak_repair_weak_base_structural_ex2025`. Source pool = 12 samples / 8 signal dates / 12 symbols, all from `WYCKOFF_ACCUMULATION`, with 20d win 58.3333%, average +4.5271%, worst return -16.1039%, worst MAE -17.6616%, top-year share 66.6667%.
+- Combo impact: selected 8 shadow rows and expanded the combo to 171 trades / 97 signal dates. Improvements: trade win 66.0819%, trade average +7.5644%, worst date -3.5221%, max-year share 40.9357%. Failure: average date return falls to +2.6671%, below the required +3.2978%; therefore it fails the full 163/93 gate.
+- Direction rule: added `Direction Questions Need Immediate Replay` to `references/project-rules.md`. Future direction questions should not lead with calendar waiting when historical replay/source audits can answer the current lane now.
+- Boundary: historical replay / simulated shadow source only. It creates no Daily Plan switch, production candidate, strategy config change, trade thesis, position, order, broker connection, or formal-forward evidence.
+
+## 2026-07-01 WyckoffTradingAgent source-read decision
+- Research question: should the open-source `YoungCan-Wang/WyckoffTradingAgent` project be absorbed into this system as a new Wyckoff/small-cap style strategy source?
+- Decision: no direct absorption. The repo is useful as a design reference, but not as production logic or a Daily Plan switch. Any future use must be a new shadow/replay source with local outcome evidence against the current 163/93 gate.
+- Evidence read: fetched `origin/main` at commit `32e78b1` (`2026-07-01 10:36:45 +0800`). Reviewed the L1-L4 funnel, mainline/timing engine, eight-channel L2 strength, L4 trigger functions, candidate loss guard, candidate shadow scoring, feedback loop design, and backtest workflow/metrics. The latest remote commit only exposes recommendation evaluation tooling and does not materially change the strategy rules reviewed at `c2ac9b2`.
+- Strategy facts: L1 filters ST/board/market-cap/liquidity/financial quality; L2 uses multi-channel strength and RPS/RS; L3 uses concept/sector resonance; L4 includes Spring, LPS, EVR, SOS, Compression, and Trend Pullback. The candidate policy itself treats structural triggers differently from naked right-side `sos/evr`, and defaults many pure signals to observe-only or loss-guarded paths.
+- Absorption blockers: the repo has AGPL/product-stack coupling, external services, Supabase state, LLM/notification/web workflows, and no local replay proof that its thresholds beat this system's current strongest combo. It also overlaps with our already-retired `WYCKOFF_ACCUMULATION` family, which local docs mark as no-further-repair unless a genuinely independent source and evidence exist.
+- Local comparison: current hard gate remains `trend_ex_cyclical_combo_context_source_163_93_v1`: selected >=163, signal dates >=93, trade win >=65.6442%, trade average >=+7.5262%, date average >=+3.2978%, worst date >=-4.4026%, worst trade >=-17.6103%, worst MAE >=-21.7522%, max-year share <=42.9448%. Existing `trend_ex_cyclical_163_93_fresh_source_scan_20260630.json` tested 134,412 packages and found 0 passing packages; no WyckoffTradingAgent evidence invalidates that baseline.
+- Reusable design: candidate shadow score should remain observational and outcome-attributed; structural Wyckoff triggers can be replayed separately from naked right-side momentum; external/mainline candidates should enter shadow observations first; signal health/registry promotion should require 1/3/5/10/20d outcome proof.
+- Next validation route: if pursued, build a local `WYCKOFF_STRUCTURAL_SHADOW_SOURCE` replay using only signal-date-visible local daily-bar fields. Compare structural-only Spring/LPS/Compression/TrendPB variants against naked SOS/EVR variants and require the full 163/93 gate before any Daily Plan or strategy-profile change.
+- Boundary: this decision creates no code import, production candidate, strategy config change, trade thesis, position, order, broker connection, or formal-forward sample.
+
+## 2026-07-01 delisted-symbol recent backfill decision
+- Research question: should the remaining recent daily gaps for `600421/600599/600636/600696` be solved by adding AshareHub/MyData or another new market data source?
+- Decision: no. The gaps are caused by stale universe lifecycle state, not by lack of another source. The four symbols are `退市华嵘/退市熊猫/退市国化/退市岩石` and should not remain in the active recent backfill pool.
+- Evidence: local DB inspection showed the names start with `退市`, recent bars are suspended/ended around 2026-06-22 to 2026-06-26, and existing MOOTDX/TickFlow probes did not return the missing post-suspension dates. Continuing to retry them keeps `backfill_research_data.bat all` running without improving usable research coverage.
+- Implementation: mark `退市*` names as `DELISTED` during BaoStock universe sync, and defensively exclude `退市*` / `delisted_on` rows from `CoreMarketDataService._recent_daily_symbols()`.
+- Boundary: this changes only universe lifecycle filtering for recent backfill coverage. It does not add new data sources, change strategy selection, create recommendations, create positions, or relabel research evidence.
+
+## 2026-07-01 Zhihu small-cap/concept direction proxy rejection
+- Research question: do the provided Zhihu links contain a verifiable small-cap rotation strategy that should be absorbed into the current system?
+- Decision: no. Do not absorb this direction. Browser-authenticated extraction shows the links are mostly 60MA/RSI trend, event/concept discretionary trading, ETF MACD trend following, QMT/AI tooling, and general momentum/taxonomy discussion rather than a direct small-cap rotation recipe.
+- Evidence: extracted source artifact `logs/zhihu_small_cap_rotation_sources_20260701.json`; proxy audit `logs/zhihu_small_cap_direction_proxy_audit_20260701.json`; script `scripts/zhihu_small_cap_direction_proxy_audit.py`.
+- Backtest result: 8 local A-share proxy specs were tested over effective signals `2016-01-01..2026-05-29`, using low traded-amount as a point-in-time small-cap proxy plus momentum/turnover variants. Passing specs = 0. Best spec `concept_proxy_avoid_extreme_chase_monthly_hold20` selected 625 trades / 125 signal dates, trade win 51.04%, average trade return +2.2839%, average date return +2.2839%, worst date -15.9494%, worst trade -40.5260%, worst MAE -44.0526%, max-year share 9.60%.
+- Gate comparison: best spec fails the current `trend_ex_cyclical_combo_context_source_163_93_v1` absorption gate on trade win, trade average return, average date return, worst date, worst trade, and worst MAE. Current gate remains 163 trades / 93 dates, trade win >=65.6442%, trade average >=+7.5262%, date average >=+3.2978%, worst date >=-4.4026%, worst trade >=-17.6103%, worst MAE >=-21.7522%, max-year share <=42.9448%.
+- Boundary: this is external text extraction plus local historical proxy backtest only. It creates no theses, positions, orders, formal-forward samples, production candidates, or Daily Plan switch. ETF MACD was recorded but not backtested because the local universe currently contains only `A_SHARE` rows and no ETF bars.
+
+## 2026-07-01 test-system real trade record gate decision
+- Research question: after removing strict provenance-separation from the local skill non-negotiables, should paper/research/formal-forward-ineligible candidates still be blocked from user-entered real trade records?
+- Decision: no. In test-system mode, those candidates may be recorded as real positions only when the user supplies actual trade details. Formal switch/readiness can remain separately blocked, but the manual real-trade record gate should not reject solely because the row is paper/research/formal-forward-ineligible.
+- Evidence: `PortfolioService.real_trade_gate()` now returns `USER_CONFIRMED_REAL_TRADE_ALLOWED` for test-system research candidates, and focused tests confirm research-trial, paper-observation, and formal-forward-ineligible rows can create positions after user confirmation.
+- Boundary: the remaining hard boundary is execution authority, not research tier. Real positions still require user-entered price, quantity, position size, and trade date; automatic trading remains disabled.
+
+## 2026-07-01 runtime availability and fast-path decision
+- Research question: should Daily Plan and Strategy Research initial screens run the full portfolio/research aggregation by default when that can block the UI or surface proxy errors after backend startup issues?
+- Decision: no. The first-screen contract should be high-availability and audit-visible by default. Use lightweight `fast=true` payloads for initial Daily Plan, research summary, and rework-plan status; keep complete slow evidence paths on explicit `fast=false`.
+- Evidence: the observed failure was a backend uvicorn import crash from missing root `scripts.*` on `PYTHONPATH`, followed by slow first-screen endpoints. Startup is now fixed through project-root `sys.path` insertion plus `start_local_stack.bat` `PYTHONPATH`, and endpoint smoke checks returned successfully for Daily Plan, research summary, rework plan, events, reviews, market overview, sectors, and routes.
+- Boundary: fast mode is a display and availability decision, not a research-quality shortcut. It marks deferred full work explicitly and does not authorize trading, create positions, count as formal forward evidence, or hide production blockers.
+
+## 2026-07-01 test-system gate wording decision
+- Research question: should a test-system research candidate be blocked from the visible test workflow until historical replay, real forward samples, and manual review have all passed?
+- Decision: no. Treat those as separate evidence tiers for audit and display rather than one absolute gate for test-system research publication.
+- Evidence: `docs/system_design.md` now describes `StrategyResearchService` as research display grading and test-system launch audit. The strategy gate text now permits research candidates to enter the test interface with explicit evidence labels.
+- Boundary: evidence provenance remains mandatory. Historical replay, paper observation, backfilled samples, real forward validation, and user-confirmed real fills must stay separately labeled; this decision does not connect brokers, place orders, create real positions, or turn research output into real trading proof.
+
+## 2026-07-01 post-ready retry plan decision
+- Research question: after the retry chain defers before 15:30, should the next production-switch action remain an informal instruction, or be stored as a machine-visible operator plan?
+- Decision: store it as `retry_plan`. The post-ready retry artifact and preflight now expose the scheduled retry time, command, expected evidence, and no-trade boundaries.
+- Evidence: `logs/production_switch_post_ready_retry_20260701.json` now includes `retry_plan.status=SCHEDULED_AFTER_DAILY_BAR_READY`, `scheduled_after=2026-07-01T15:30:00`, `command="python scripts/production_switch_post_ready_retry.py --through-date 2026-07-01"`, `will_attempt_backfill=true`, `will_run_due_mature_audit=true`, `will_run_full_audit=true`, `will_run_completion_audit=true`, `counts_as_formal_forward=false`, and `creates_order_or_position=false`.
+- Boundary: this is an operational readiness plan, not a production approval. It makes the next retry inspectable in Daily Plan while preserving the real-trade and provenance gates.
+
+## 2026-07-01 post-ready retry rerun decision
+- Research question: after adding the post-ready retry pipeline, does rerunning it on the current local system state allow formal production to proceed?
+- Decision: no. The rerun is still before the conservative 15:30 Beijing daily-bar checkpoint, so the correct production-readiness behavior is to defer backfill again and leave formal trading blocked.
+- Evidence: `logs/production_switch_post_ready_retry_20260701.json` now reports `daily_bar_availability.now=2026-07-01T05:16:30`, `status=WAITING_FOR_DAILY_BAR_READY`, `gap_probe_status=DEFERRED_UNTIL_DAILY_BAR_READY`, `next_retry_after=2026-07-01T15:30:00`, `matured_due_count=0`, `pending_due_count=4`, `formal_switch_ready=false`, and `can_real_trade=false`.
+- Boundary: this is not a failed data-source attempt and not production approval. It preserves the evidence clock: before 15:30, missing `000429 / 2026-07-01` daily bar is timing, not formal-forward maturity.
+
+## 2026-07-01 post-ready retry pipeline decision
+- Research question: should the Daily Plan formal-forward gap action stay as a one-off gap refresh, or run the complete retry chain after the same-day daily bar should be available?
+- Decision: run the complete retry chain and persist it. The refresh endpoint now executes the formal-forward gap probe with backfill enabled, due mature audit, full production-switch audit, completion audit, and handoff artifact updates, then exposes a lightweight `production_switch_post_ready_retry` status in preflight.
+- Evidence: `logs/production_switch_post_ready_retry_20260701.json` reports `status=WAITING_FOR_DAILY_BAR_READY`, `gap_probe_status=DEFERRED_UNTIL_DAILY_BAR_READY`, `daily_bar_availability.status=INTRADAY_NOT_FINAL`, `next_retry_after=2026-07-01T15:30:00`, `matured_due_count=0`, `pending_due_count=4`, `formal_switch_ready=false`, and `can_real_trade=false`.
+- Boundary: this records the next executable production-readiness step after the daily-bar checkpoint. It still blocks real trading and does not convert pending `000429` research rows into formal forward evidence.
+
+## 2026-07-01 pre-close backfill deferral decision
+- Research question: when the target daily bar is same-day and before the conservative publish checkpoint, should the production gap probe still call data sources and record their empty responses as failures?
+- Decision: no. Before `15:30` Beijing time, defer the targeted backfill and record a timing blocker instead of a source blocker.
+- Evidence: `logs/production_switch_formal_forward_gap_probe_20260701.json` now reports `backfill_status=DEFERRED_UNTIL_DAILY_BAR_READY`, `daily_bar_availability.status=INTRADAY_NOT_FINAL`, `backfill_result=null`, `errors=[]`, and blocker `BACKFILL_DEFERRED_UNTIL_DAILY_BAR_READY`. The prior pre-close `BACKFILL_SOURCE_ERROR` is no longer emitted.
+- Boundary: this keeps production-readiness evidence clean. It does not mature the four `000429` due rows and does not enable formal trading; it only says the next valid action is to rerun after `2026-07-01T15:30:00`.
+
+## 2026-07-01 formal-forward daily-bar timing decision
+- Research question: should the missing `000429 / 2026-07-01` daily bar be treated as a permanent data-source failure, or should same-day daily-bar publication timing be classified separately?
+- Decision: classify it separately. A same-day missing daily bar before the conservative 15:30 Beijing publish checkpoint is `INTRADAY_NOT_FINAL`; after that, all-source-empty results can be interpreted as post-close source/data availability failure.
+- Evidence: `logs/production_switch_formal_forward_gap_probe_20260701.json` now carries `daily_bar_availability.status=INTRADAY_NOT_FINAL`, `target_date_relation=TODAY`, `ready_after=15:30`, and `next_retry_after=2026-07-01T15:30:00` for the current local runtime. The blocker list includes `WAIT_FOR_POST_CLOSE_DAILY_BAR`.
+- Boundary: this does not make the four due `000429` rows mature and does not count as formal forward evidence. It only changes the next production-readiness action: retry targeted backfill/due mature after the daily bar should exist, then regenerate the production-switch audit.
+
+## 2026-07-01 real-trade record gate audit-source cleanup decision
+- Research question: after confirming the strategy combo decides final candidates, should the remaining interception logic be removed from the production-switch chain?
+- Decision: no physical deletion of the real-fill/position guard. Instead, demote the old `daily_plan_confirmation_gate` wording to compatibility-only and make `real_trade_record_gate` the primary audit source in production-switch artifacts.
+- Evidence: the regenerated drill/full/acceptance artifacts now expose `real_trade_record_gate` as the primary gate, with `candidate_selection_authority=STRATEGY_COMBO`, `record_authority=USER_MANUAL_REAL_FILL`, `blocks_candidate_selection=false`, and `blocks_candidate_visibility=false`. The acceptance checklist adds `real_trade_record_gate_decoupled_from_selection=PASSED`.
+- Boundary: this closes the naming/redundant-link ambiguity only. It still blocks research, paper, and formal-forward-ineligible rows from becoming user-recorded real fills or positions, and it does not authorize formal trading.
+
+## 2026-07-01 production forward multi-source fallback decision
+- Research question: can the formal-production blocker be reduced by making the `000429 / 2026-07-01` recent-daily backfill more resilient across the configured sources?
+- Decision: improve and audit the multi-source data path, but current real data still does not clear the blocker. Query-stage BaoStock session expiry now triggers relog in range fetches, and recent-daily backfill now retries BaoStock range, then MOOTDX and TickFlow history tails filtered to the target date.
+- Evidence: `logs/production_switch_formal_forward_gap_probe_20260701.json` now records `range_fallback_attempted=1`, `range_fallback_completed=0`, and `range_fallback_source_attempts` for `BAOSTOCK`, `MOOTDX`, and `TICKFLOW`. Result: BaoStock had no `000429 / 2026-07-01` daily row, MOOTDX was empty, and TickFlow was empty.
+- Boundary: this proves the system attempted all configured daily data sources for the production gap. It still does not create formal forward evidence, because the target daily bar remains missing and the four due rows remain `PENDING`.
+
+## 2026-07-01 formal-forward gap execution-panel decision
+- Research question: should the production-switch blocker remain a JSON artifact, or become a Daily Plan operator checklist?
+- Decision: expose it in Daily Plan. The current blocker is concrete: `000429` has no local valid daily bar after `2026-06-30`, so all four due rows lack the valid-bar observation maturity required before they can be retested.
+- Evidence: `production_switch_preflight.formal_forward_gap.gap_probe` now returns `remaining_gap_preview`, `error_preview`, and `action_checklist`. Daily Plan renders target symbol/date, 2-6 missing valid bars, latest local bar date, and the data-source error.
+- Boundary: the checklist is a production-readiness action list, not trading approval. It does not convert pending research replay rows into formal forward evidence.
+
+## 2026-07-01 real-trade record gate selection decision
+- Research question: should the apparent interception logic be deleted because final stock selection is decided by the strategy combo?
+- Decision: no. Keep the hard backend record/position gate, but make it explicit that it has zero authority over candidate selection, candidate visibility, or recommendation ranking.
+- Evidence: `PortfolioService.real_trade_gate()` now reports `gate_role=REAL_TRADE_RECORD_GATE`, `candidate_selection_authority=STRATEGY_COMBO`, `record_authority=USER_MANUAL_REAL_FILL`, and `blocks_recommendation=false / blocks_candidate_selection=false / blocks_candidate_visibility=false`. `production_switch_preflight.real_trade_record_gate` exposes the same object; `daily_plan_confirmation_gate` remains a compatibility alias.
+- Boundary: the strategy combo decides Daily Plan candidates. The gate only blocks research/paper/formal-forward-ineligible rows from being recorded as real manual fills or real positions.
+
+## 2026-07-01 formal-forward actionable trade-date decision
+- Research question: after identifying observation gaps, can the system name the exact remaining local trade dates needed for each due row?
+- Decision: yes, and the current result is that no local post-2026-06-30 trade dates are available for `000429`; all four due rows require future market bars or a successful data-source backfill before maturity can be tested again.
+- Evidence: `logs/production_switch_formal_forward_gap_probe_20260701.json` now records `known_remaining_trade_dates=[]`, `known_remaining_trade_date_count=0`, and `earliest_known_maturity_date=null` for each due row. `trade_observation_gap.unresolved_calendar_count=4`, and blockers include `WAIT_FOR_FUTURE_MARKET_BARS_OR_BACKFILL`.
+- Boundary: this makes the next production-readiness action concrete. It does not authorize formal trading, and it does not convert pending research replay rows into formal forward samples.
+
+## 2026-07-01 formal-forward trade-observation precision decision
+- Research question: should a calendar-due research trial be treated as mature if the expected date has passed but local valid daily-bar observation count is still below `max_holding_days`?
+- Decision: no. Formal-forward readiness must distinguish calendar due/review dates from valid-trading-day observation maturity. A row remains pending when it has neither a managed stop/take-profit exit nor enough valid bars for `TIME_EXIT`.
+- Evidence: `logs/production_switch_formal_forward_gap_probe_20260701.json` now records `trade_observation_gap.basis=VALID_DAILY_BAR_OBSERVATION_COUNT`, `blocked_count=4`, `minimum_missing_observations=2`, and `maximum_missing_observations=6`. Each due `000429` row has `trade_observation_ready=false`.
+- Boundary: this precision prevents premature promotion. It is not a reason to bypass evidence gates; it is the reason the current formal switch remains blocked.
+
+## 2026-07-01 production switch formal-forward gap probe decision
+- Research question: can the current formal-production blocker be reduced by maturing the 4 due `DEFENSIVE_REPLACEMENT / 000429` rows on 2026-07-01?
+- Decision: no, not with current local data. The due rows remain research-only pending samples because 2026-07-01 valid local daily bar coverage for `000429` is missing and managed exits have not reached `TIME_EXIT` or stop/take-profit maturity.
+- Evidence: `scripts/production_switch_formal_forward_gap_probe.py --through-date 2026-07-01 --execute-backfill` wrote `logs/production_switch_formal_forward_gap_probe_20260701.json`. It targeted symbol `000429` and date `2026-07-01`; result `backfill_status=FAILED`, blockers `BACKFILL_SOURCE_ERROR`, `TARGET_DAILY_BAR_MISSING`, `DUE_ROWS_STILL_PENDING`. Rerunning `logs/research_due_mature_audit_20260701_execute.json` still shows 4 due rows, 0 matured, all pending.
+- Boundary: this proves a concrete data-readiness blocker, not production approval. The rows remain historical research replay evidence and must not be counted as formal forward or used to open real trading.
+
+## 2026-07-01 production switch goal matrix artifact decision
+- Research question: should the live goal matrix remain UI/preflight-only, or be persisted into audit artifacts used for handoff and completion checks?
+- Decision: persist it. The full audit bundle is the authoritative generated package, so it now carries `goal_matrix`; completion audit reuses that matrix, and the Markdown handoff summary includes a human-readable matrix section.
+- Evidence: `scripts/production_switch_full_audit.py`, `scripts/production_switch_completion_audit.py`, and `scripts/production_switch_handoff_summary.py` now share the same production-switch goal evidence instead of each artifact requiring separate inference.
+- Boundary: this reduces drift and improves auditability only. It must not be interpreted as approval to bypass formal forward evidence, broker/order prohibitions, or audit-retention rules.
+
+## 2026-07-01 production switch live goal matrix decision
+- Research question: does the production-switch surface answer the user's original force-production objective clearly enough for a beginner, without inspecting multiple artifacts?
+- Decision: add a live goal matrix to preflight. It must derive status from the current preflight state, not from stale artifact files alone.
+- Evidence: `production_switch_preflight.production_switch_goal_matrix` now reports pass/block status for force real trading, current-combo promotion, old-combo archive, bad-combo deletion, redundant-link cleanup, and disabling safety rules. Daily Plan renders the same matrix.
+- Current outcome: archive and redundant-link cleanup pass; force real trading, formal promotion, physical deletion, and disabling safety/provenance rules are blocked by formal evidence and audit-retention boundaries.
+- Boundary: this improves auditability of the requested objective. It must not be used as an override to make research/paper evidence tradable or to remove execution gates.
+
+## 2026-07-01 production switch completion preflight visibility decision
+- Research question: after adding `完成度审计`, should completion status disappear from Daily Plan until the user clicks the button again?
+- Decision: no. Embed a lightweight latest-completion status in production preflight and let Daily Plan restore it on initial load/refresh.
+- Evidence: `production_switch_preflight.production_switch_completion_audit` now carries status, artifact path, trade date, candidate key, `can_real_trade`, completion ratio, and blocked keys when `logs/production_switch_completion_audit_20260701.json` exists; Daily Plan consumes that field.
+- Boundary: this keeps the user-level objective auditable, but it is not formal production approval. The real-trade gate remains execution/confirmation-only and still blocks real fills or positions until formal evidence exists.
+
+## 2026-07-01 production switch completion audit decision
+- Research question: can the user's force-production objective be considered complete from current artifacts, or does it need explicit requirement-level evidence?
+- Decision: add an explicit completion audit. Do not infer completion from preflight visibility or handoff summaries.
+- Evidence: `scripts/production_switch_completion_audit.py --trade-date 2026-07-01 --output logs/production_switch_completion_audit_20260701.json` maps 7 objective requirements to evidence-backed statuses. API/UI evidence: `POST /api/production-switch/completion/audit` and Daily Plan `完成度审计`.
+- Current outcome: `GOAL_BLOCKED_BY_FORMAL_EVIDENCE_GATES`, `can_real_trade=false`, `passed=3`, `blocked=4`, `total=7`. Blocked keys are `force_formal_real_trading`, `promote_current_combo`, `delete_bad_combos`, and `disable_safety_production_switch_rules`.
+- Boundary: this audit records why the full user objective is not complete. It must not be used to mark paper research as formally tradable or to bypass manual real-trade evidence requirements.
+
+## 2026-07-01 production switch handoff preflight visibility decision
+- Research question: after adding the `交接摘要` action, should the summary disappear from Daily Plan until the user clicks the button again?
+- Decision: no. Embed a lightweight latest-summary status in production preflight and let Daily Plan restore it on initial load/refresh.
+- Evidence: `production_switch_preflight.production_switch_handoff_summary` now carries `HANDOFF_SUMMARY_AVAILABLE`, artifact path, line count, and a short preview when `logs/production_switch_handoff_summary_20260701.md` exists; Daily Plan consumes that field.
+- Boundary: the embedded status is read-only visibility. It does not change formal production state, trading gates, or evidence provenance.
+
+## 2026-07-01 production switch handoff summary UI/API decision
+- Research question: after adding a Markdown handoff summary, should a beginner need CLI access to regenerate it?
+- Decision: no. Expose the same handoff summary through Daily Plan and a backend endpoint.
+- Evidence: `POST /api/production-switch/handoff/summary` rebuilds the full audit from live preflight, writes `logs/production_switch_handoff_summary_20260701.md`, and returns a preview; Daily Plan exposes the action as `交接摘要`.
+- Current outcome: generated summary still records `FORMAL_PRODUCTION_BLOCKED`, current candidate `trend_ex_cyclical_combo_context_source_163_93_v1`, real trading `否`, zero formally confirmable candidates, zero cleanup deletes, zero matured due rows, and four pending due rows.
+- Boundary: this reduces handoff friction only. It must not be interpreted as formal production approval or permission to create real positions from research/paper candidates.
+
+## 2026-07-01 production switch handoff summary decision
+- Research question: after creating full-audit JSON, is the production-switch state still too hard for a beginner/operator to inspect safely?
+- Decision: yes. Add a Markdown handoff summary generated from the full audit bundle.
+- Evidence: `scripts/production_switch_handoff_summary.py --trade-date 2026-07-01 --output logs/production_switch_handoff_summary_20260701.md` writes one readable file with status, current combo, tradability, blocker keys, counts, cleanup state, formal-forward gap, safety assertions, and artifact paths.
+- Current outcome: the summary records `FORMAL_PRODUCTION_BLOCKED`, current candidate `trend_ex_cyclical_combo_context_source_163_93_v1`, real trading `否`, `formally_confirmable_count=0`, `cleanup_delete_allowed_count=0`, `matured_due_count=0`, and `pending_due_count=4`.
+- Boundary: this improves handoff and auditability only. It does not convert the 163/93 paper/replay evidence into formal forward evidence and does not enable real trading.
+
+## 2026-07-01 real-trade gate non-selection decision
+- Research question: should the interception logic be deleted because strategy combo decides the final stock set?
+- Decision: no deletion. The combo is the only selection/visibility authority, but the portfolio entry point must still block ineligible rows from becoming user-recorded real positions.
+- Code evidence: `PortfolioService.real_trade_gate()` and `production_switch_preflight.daily_plan_confirmation_gate` now expose `selection_blocking=false`, `candidate_visibility_blocking=false`, `visibility_decision_source=STRATEGY_COMBO`, plus separate manual-confirmation/position-creation blocking fields.
+- UI evidence: Daily Plan shows the confirmation gate as "不拦截选股" and the buy action as "记录真实成交" when allowed.
+- Boundary: this is a semantics and auditability fix only. It preserves the formal-forward gate and does not enable broker/order/position creation for research or paper candidates.
+
+## 2026-07-01 production switch action hierarchy decision
+- Research question: after adding the full-audit bundle, should drill/acceptance/refresh/cleanup actions remain visually co-equal with the recommended beginner path?
+- Decision: no. Mark the full audit bundle as the recommended action and group the others as secondary/supporting actions.
+- Evidence: `production_switch_preflight.operation_actions.recommended.key=generate_full_audit_bundle`; Daily Plan renders `生成总审计包` as the primary action and places refresh/验收/演练 as secondary actions.
+- Boundary: this is redundant-link cleanup and user guidance only. It does not change eligibility, evidence provenance, or any real-trade gate.
+
+## 2026-07-01 production switch full audit panel decision
+- Research question: after adding the full-audit button, should users have to inspect the JSON file or toast to know the result?
+- Decision: no. Surface the latest full-audit summary directly in the Daily Plan production-switch panel and embed a lightweight summary in preflight.
+- Evidence: `production_switch_preflight.production_switch_full_audit` now carries status, artifact path, summary counts, safety assertions, and blocker keys without `raw_preflight`; Daily Plan renders that summary above the detailed checklist.
+- Boundary: this improves readability and reduces redundant drill/acceptance navigation. It does not relax production gates or enable real trading.
+
+## 2026-07-01 production switch full audit UI decision
+- Research question: after adding the one-shot CLI bundle, should a beginner still need command-line access to generate the full production-switch audit?
+- Decision: no. Add a Daily Plan action and API route for the same full audit bundle.
+- Evidence: `POST /api/production-switch/full-audit` and Daily Plan `生成总审计包` reuse the CLI full-audit builder and return `raw_preflight` for UI refresh.
+- Current outcome: the generated bundle still records `FORMAL_PRODUCTION_BLOCKED`, current candidate `trend_ex_cyclical_combo_context_source_163_93_v1`, no formal confirmable candidates, zero cleanup deletes, and blocked real-trade actions.
+- Boundary: this reduces operational friction only; it does not override formal evidence gates or perform real trading actions.
+
+## 2026-07-01 production switch full audit bundle decision
+- Research question: is the production-switch test still too fragmented across preflight, drill, cleanup, forward-gap, and acceptance artifacts for a beginner/operator?
+- Decision: yes. Add a one-shot full audit bundle script that writes the drill artifact, acceptance report, and one summary artifact from the same live preflight.
+- Evidence: `scripts/production_switch_full_audit.py --trade-date 2026-07-01 --output logs/production_switch_full_audit_20260701.json` records candidate key, blocked keys, formal-forward gap counts, confirmable count, cleanup delete count, artifact paths, and safety assertions.
+- Current outcome: the full audit remains `FORMAL_PRODUCTION_BLOCKED` because formal-forward evidence and real-trade actions are still blocked.
+- Boundary: this reduces operational friction only. It does not run destructive cleanup, mature pending rows, connect brokers, create positions/orders, or convert research evidence into formal forward evidence.
+
+## 2026-07-01 production switch acceptance CLI decision
+- Research question: should production-switch acceptance be reproducible only through UI/API, or also through a command-line artifact generator?
+- Decision: add a CLI helper so the switch acceptance report can be regenerated during handoff, testing, or operations without frontend dependency.
+- Evidence: `scripts/production_switch_acceptance_report.py --trade-date 2026-07-01 --output logs/production_switch_acceptance_report_20260701.json` reads the same preflight path and writes the same `PRODUCTION_SWITCH_ACCEPTANCE_REPORT_20260701` schema.
+- Boundary: this improves reproducibility only. The resulting report still blocks formal production because formal-forward evidence and real-trade actions are not ready.
+
+## 2026-07-01 production switch acceptance artifact decision
+- Research question: should the production-switch acceptance state remain only in the live preflight response, or be recorded as a durable audit artifact?
+- Decision: record it as an artifact generated from Daily Plan.
+- Evidence: `POST /api/production-switch/acceptance/report` writes `logs/production_switch_acceptance_report_20260701.json` from `production_switch_preflight.production_switch_acceptance`; Daily Plan exposes the action as `验收留档`.
+- Current outcome: accepted items remain candidate connection, research-only boundary, old-combo archive/no-delete cleanup, and embedded-preflight link cleanup. Blocked items remain formal-forward evidence and real-trade action enablement.
+- Boundary: the report proves the switch test outcome; it does not approve production trading, broker connection, order placement, real position creation, destructive cleanup, or evidence relabeling.
+
+## 2026-07-01 production switch acceptance report decision
+- Research question: after adding preflight, drill, forward-gap refresh, and cleanup archive, does the system have a single acceptance view that says what is actually online and what is still blocked?
+- Decision: add a production-switch acceptance report under the preflight payload and Daily Plan panel.
+- Code evidence: `production_switch_preflight.production_switch_acceptance` summarizes current-candidate connection, research-only boundary, old-combo archive/no-delete cleanup, Daily Plan embedded-preflight link cleanup, formal-forward readiness, and real-trade action readiness.
+- Current outcome: candidate connection, research-only boundary, archive/no-delete cleanup, and redundant-link cleanup pass; formal-forward evidence and real-trade actions remain blocked.
+- Boundary: this is audit/visibility only. It must not be used to mark the 163/93 research candidate as production-ready or to enable real trading without formal forward evidence and user-confirmed real trade details.
+
+## 2026-07-01 cleanup archive action decision
+- Research question: can old/bad research combos be "cleaned" from the production path without deleting audit evidence?
+- Decision: yes. Add an archive-audit action, not a destructive delete.
+- Evidence: `POST /api/production-switch/cleanup/archive` writes `logs/production_cleanup_archive_audit_20260701.json` from the live `cleanup_plan`; Daily Plan exposes the action as `归档留档`.
+- Boundary: `physical_delete_performed=false`, `database_delete_performed=false`, `rewrote_research_evidence=false`, and `rollback_supported=true`. Old combos remain available as rollback/negative evidence while staying hidden from the primary production flow.
+
+## 2026-07-01 due mature execution decision
+- Research question: can the 4 due research review rows unblock formal production evidence on 2026-07-01?
+- Decision: no. Execute the mature audit once, preserve provenance, and surface the gap in production preflight.
+- Evidence: `logs/research_due_mature_audit_20260701_execute.json` reviewed 4 due `DEFENSIVE_REPLACEMENT / 000429 粤高速A` rows. All remain `PENDING`; `matured_due_count=0`.
+- Outcome facts: managed returns are positive so far, but `managed_exit_reason=PENDING`, several rows lack 10d/20d returns, and the evidence source is historical research replay, not real formal forward.
+- Code evidence: `production_switch_preflight.formal_forward_gap` and Daily Plan `生产切换预检` now show due/mature/pending counts from the mature audit. `POST /api/production-switch/formal-forward-gap/refresh` plus Daily Plan `后置重试留档` can regenerate that audit from the production preflight surface.
+- Boundary: keep current 163/93 production candidate gated. Do not use these pending DEFENSIVE rows to force production readiness or real-trade eligibility.
+
+## 2026-07-01 production switch drill decision
+- Research question: can the system be tested as a production switch on 2026-07-01 without falsely promoting paper research or opening automatic trading?
+- Decision: yes. Add a read-only drill artifact that exercises the same production-switch preflight path used by Daily Plan and records whether the system is formally tradable.
+- Evidence: `logs/production_switch_drill_audit_20260701.json` shows requested mode `PRODUCTION_REAL_TRADING`, effective mode `PRODUCTION_CANDIDATE_GATED`, current candidate `trend_ex_cyclical_combo_context_source_163_93_v1`, `formal_switch_ready=false`, `formally_confirmable_count=0`, and `all_trade_actions_blocked=true`.
+- API/UI evidence: `POST /api/production-switch/drill` and Daily Plan `生成演练留档` can regenerate the same read-only audit path from the UI.
+- Cleanup evidence: archived weak combos remain visible as cleanup items, but `delete_allowed_count=0`; they are hidden from the primary production flow rather than physically deleted.
+- Boundary: this is a production-system switch drill, not a real trade, not a broker connection, and not a conversion of research/paper evidence into formal forward evidence.
+
+## 2026-07-01 real-trade gate scope decision
+- Research question: should the real-trade interception logic be removed because the final stock picks are decided by the strategy combo?
+- Decision: no. Candidate selection and real-trade confirmation are separate authorities. The combo decides which candidates are visible in Daily Plan; `real_trade_gate` only decides whether a visible candidate can be recorded as a real manual fill.
+- Code evidence: `PortfolioService.real_trade_gate()` and `production_switch_preflight.daily_plan_confirmation_gate` now expose `gate_scope=REAL_TRADE_CONFIRMATION_ONLY`, `selection_authority=STRATEGY_COMBO`, `execution_authority=PORTFOLIO_CONFIRM_BUY_GATE`, and `affects_candidate_selection=false`.
+- Boundary: this clarification preserves the current 163/93 production candidate path without deleting the hard safety block for paper/research/formal-forward-ineligible candidates.
+
+## 2026-07-01 production promotion requirements decision
+- Research question: is a flat list of blocker codes enough for a beginner user trying to understand why production real trading is blocked?
+- Decision: no. Expose a structured promotion checklist with pass/block state, evidence source, and next action.
+- Code evidence: `production_switch_preflight.promotion_requirements` now includes hard-check requirements, Daily Plan formally confirmable candidate requirement, and trade-action enablement requirement; Daily Plan renders them in the preflight panel.
+- Boundary: this clarifies the path to formal production but does not relax gates, create broker connectivity, or relabel research evidence.
+
+## 2026-07-01 production cleanup itemization decision
+- Research question: how should the system respond to the user's request to delete old useless data and bad-return combos?
+- Decision: expose an explicit cleanup list, but keep deletion disallowed. Old combos are hidden from the primary production flow and retained as audit/rollback/negative evidence.
+- Code evidence: `cleanup_plan.items` now carries `cleanup_action=HIDE_FROM_PRIMARY_AND_KEEP_AUDIT`, `delete_allowed=false`, reason codes, metrics snapshot, and rollback role; Daily Plan renders the first cleanup items in the production preflight panel.
+- Boundary: this satisfies cleanup visibility and production-flow simplification without destroying evidence or rewriting research provenance.
+
+## 2026-07-01 Daily Plan preflight link cleanup decision
+- Research question: should Daily Plan load production preflight through a separate initial frontend request after the page already loads the plan and current production candidate?
+- Decision: no. Embed preflight into `/api/daily-plan` and keep the standalone endpoint only for explicit refresh/testing.
+- Code evidence: `get_daily_plan()` now attaches `production_switch_preflight` without a second `DailyPlanService.get()` call; `DailyPlanView.vue` initializes from `plan.production_switch_preflight` and calls `getProductionSwitchPreflight()` only in `刷新预检`.
+- Boundary: this is redundant-link cleanup only. It does not change formal trading gates or evidence provenance.
+
+## 2026-07-01 production switch preflight HTTP regression decision
+- Research question: is the production-switch preflight sufficiently guarded if only the service/function path is tested?
+- Decision: no. It now has HTTP route-level regression coverage so the production-switch entry can be validated through the same path used by the frontend.
+- Code evidence: `test_production_switch_preflight_http_route_uses_gated_payload` uses `TestClient` against `/api/production-switch/preflight` and verifies the gated payload; `test_only_new_business_routes_are_exposed` now accounts for deferred included routers.
+- Boundary: this strengthens production-switch testing only. It does not enable broker access, automatic orders, or formal evidence relabeling.
+
+## 2026-07-01 production switch preflight UI decision
+- Research question: should the production-switch preflight remain backend-only, or be shown directly in Daily Plan for a beginner user?
+- Decision: show it in Daily Plan. The user-facing screen now states whether formal trading is allowed, why it is blocked, how many recommendations are formally confirmable, and how old combos are cleaned up.
+- Code evidence: `frontend/src/api/core.ts` exposes `getProductionSwitchPreflight()`, and `DailyPlanView.vue` renders the `生产切换预检` panel with blocker chips and archive-only cleanup status.
+- Boundary: visibility does not change the formal gate. The UI makes the blocked production switch more explicit without creating orders, positions, or formal forward evidence.
+
+## 2026-07-01 production switch preflight decision
+- Research question: can the system expose a production-switch test that answers the user's real-trading request without force-promoting research evidence?
+- Decision: yes. Add a read-only preflight endpoint that makes the effective production state explicit: the system is in production-candidate mode, but the formal production switch remains blocked until promotion evidence and formal confirmable Daily Plan rows exist.
+- Code evidence: `GET /api/production-switch/preflight` returns the current 163/93 production candidate, `promotion_gate`, Daily Plan real-trade confirmation counts, and an archive-only cleanup plan for old combos.
+- Boundary: this is a production switch test/audit surface, not a broker connection, not automatic order placement, and not a relabeling of paper replay into formal forward evidence.
+
+## 2026-07-01 real-trade gate centralization decision
+- Research question: should the real-trade blocking logic be removed because the strategy combo ultimately decides candidate quality?
+- Decision: no. The combo decides whether a candidate deserves research/production-candidate visibility; the portfolio entry point decides whether it is legally/auditably confirmable as a real position.
+- Code evidence: `PortfolioService.real_trade_gate()` is now the shared policy source. `confirm_buy()` enforces it, and Daily Plan rows expose `real_trade_gate` so the frontend displays backend reasons instead of duplicating policy.
+- Boundary: this preserves production-candidate visibility without enabling false real positions, automatic trading, or relabeling research/paper evidence as formal forward evidence.
+
+## 2026-07-01 real-trade confirmation gate decision
+- Research question: in production-candidate mode, should Daily Plan research-trial candidates be confirmable into real positions if the user manually clicks “confirmed buy”?
+- Decision: no. A real position can only be created from a formally eligible candidate. Research trial and formal-forward-ineligible candidates are blocked at `PortfolioService.confirm_buy()` and disabled in Daily Plan UI.
+- Code evidence: backend rejects `recommendation_tier=RESEARCH_TRIAL` and `forward_validation_eligible=false`; frontend `canConfirmBuy()` consumes the backend `real_trade_gate` and displays the block reason.
+- Boundary: this is production-mode safety for the real-trade entry point. It does not delete research evidence and does not promote paper/replay output into formal trading.
+
+## 2026-07-01 production candidate UI hardening decision
+- Research question: after switching to `PRODUCTION_CANDIDATE_GATED`, should old combo candidates remain co-equal in the primary Daily Plan / Strategy Research card?
+- Decision: no. Keep only `trend_ex_cyclical_combo_context_source_163_93_v1` in the primary production-candidate card. Surface old 156/89, 157/90, and 150/90 evidence as compact archived evidence so it remains auditable without looking like an active trading choice.
+- Evidence: the API already exposes `archived_research_candidates` and `production_promotion_gate`; the frontend now renders those fields directly in Daily Plan and Strategy Research.
+- Boundary: this is production UI hardening. It does not change `production_ready=false`, `safe_to_trade=false`, `can_trade=false`, `can_create_position=false`, or `can_place_order=false`.
+
+## 2026-07-01 production candidate gated switch decision
+- Research question: should the current 163/93 paper combo be force-promoted into a formally tradable strategy after the user asked to stop research and enter real trading on 2026-07-01?
+- Decision: no unsafe relabeling. The system now exposes `trend_ex_cyclical_combo_context_source_163_93_v1` as the current `PRODUCTION_CANDIDATE_GATED` candidate, not as `PRODUCTION_READY`.
+- Evidence: current 163/93 remains the strongest combo-level evidence set: 163 selected / 93 signal dates, trade win 65.6442%, trade average +7.5262%, average date return +3.2978%, worst date -4.4026%, worst trade -17.6103%, worst MAE -21.7522%, max-year share 42.9448%. It is still historical/paper/replay evidence, with formal forward and manual approval absent.
+- Code evidence: `routes_core_trading._current_research_combo_candidate_from_audit()` now returns production-candidate metadata with `production_ready=false`, `production_promotion_gate.status=BLOCKED_FORMAL_GATE`, and explicit no-trade booleans. Prior 156/89, 157/90, and 150/90 candidates are retained under `archived_research_candidates` and hidden from the primary production flow.
+- Market-gate decision: `CRASH` and `RISK_OFF` continue to block formal trading, but now allow research scan visibility so Daily Plan can show what the combo would observe while still marking `formal_trading_blocked=true`.
+- Boundary: do not delete or rewrite bad evidence to make a strategy appear production-ready. Old weak combinations may be hidden from primary production UX, but evidence remains auditable and rollback-safe.
+
+## 2026-06-30 TREND ex-cyclical 163/93 defended-source paper replay online decision
+- Research question: after the defended non-2025 replacement-event source became replay-ready, can it be pushed into Daily Plan paper visibility with mature paper coverage, and does that justify a 163/93 current switch?
+- Decision: paper visibility and mature coverage are complete, but no current switch. Keep `trend_ex_cyclical_combo_context_source_163_93_v1` as Daily Plan research current.
+- Evidence: replay command log `logs\trend_ex_cyclical_163_93_defended_source_offline_selected_paper_replay_20260630.jsonl`; updated readiness audit `logs\trend_ex_cyclical_163_93_defended_source_replay_readiness_20260630.json`; updated combo scan `logs\trend_ex_cyclical_163_93_replacement_event_defense_source_scan_20260630.json`.
+- Code evidence: `ResearchWorkspaceService` now exposes `replacement_event_defended_non2025_source_v1` as an artifact-backed `EXPAND_SAMPLE` candidate, and replacement-event defended/strict candidates are prioritized before the 5-candidate gate truncation. `DailyPlanService._trial_candidate_context()` derives `signal_year` from `trade_date`, so non-2025 guards work when Daily Plan rebuilds historical paper signals.
+- Paper replay facts: 3 offline-selected rows were replayed into `PAPER_OBSERVATION` and matured locally: `2020-08-13 / 601012`, `2022-08-05 / 002261`, and `2026-02-27 / 002384`. Coverage is 100.0%, offline-only count is 0, overlap managed win is 100.0%, overlap managed average is +20.1393%, 20d win is 100.0%, average 20d is +13.3444%, and average MAE is -5.2521.
+- Promotion failure: after coverage completion, the defended-source combo scan still finds 0 passing packages. The best package still fails only on trade win, moving `65.6442%` to `65.4545%`, despite improving selected count, signal dates, trade average, date average, and max-year share.
+- Route decision: this route has completed paper-online onboarding but remains a review/sample-generation lead, not a stronger replacement. If the next defended-source review still fails trade win or MAE, downgrade this route and pivot to a new independent source or mature due evidence.
+- Boundary: this is historical paper replay / research evidence. It does not create thesis/position/order, does not count as formal forward, does not change production trading state, and does not restore stock slots.
+
+## 2026-06-30 TREND ex-cyclical 163/93 defended-source replay readiness decision
+- Research question: can the best defended replacement-event source be made executable through the existing trial-candidate replay path so that the next iteration can generate paper coverage instead of remaining a static scan lead?
+- Decision: yes. `replacement_event_defended_non2025_source_v1` is now registered as a research-only TREND trial candidate and is ready for targeted offline-selected paper replay. Keep 163/93 as current; do not switch Daily Plan current from readiness evidence.
+- Evidence: `logs\trend_ex_cyclical_163_93_defended_source_replay_readiness_20260630.json`, generated by `scripts\trend_ex_cyclical_163_93_defended_source_replay_readiness_audit.py`; status=`DEFENDED_SOURCE_REGISTERED_READY_FOR_TARGETED_PAPER_REPLAY`.
+- Code evidence: `ResearchWorkspaceService._trend_quality_filter_specs()` includes the defended source spec. The filter matcher supports `signal_year` in context dictionaries and historical replay samples, so `signal_year!=2025` is enforced as a visible selection field.
+- Readiness facts: coverage diagnostic found 3 offline-selected rows, 3 offline-only rows, and 0 paper rows. Offline-only quality is managed win 100.0%, managed average +20.1393%, 20d win 100.0%, average 20d +13.3444%, and average MAE -5.2521.
+- Target replay rows: `2020-08-13 / 601012`, `2022-08-05 / 002261`, and `2026-02-27 / 002384`.
+- Required next evidence: run targeted offline-selected paper replay for these rows, then rerun the 163/93 defended-source combo gate. If replayed rows break trade-win or MAE gates, downgrade this route rather than expanding thresholds.
+- Boundary: this is read-only readiness / historical replay evidence. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 163/93 defended replacement-event source decision
+- Research question: can non-2025 and signal-date-visible MAE-proxy defenses turn the strict-guard replacement-event route into a 163/93-compatible source after the unguarded route failed on date average, MAE, and concentration?
+- Decision: not yet. Keep `trend_ex_cyclical_combo_context_source_163_93_v1` current, but retain the best defended source as a targeted sample-generation lead.
+- Evidence: `logs\trend_ex_cyclical_163_93_replacement_event_defense_source_scan_20260630.json`, generated by `scripts\trend_ex_cyclical_163_93_replacement_event_defense_source_scan.py`; status=`DEFENDED_REPLACEMENT_EVENT_SOURCE_PARTIAL_VALUE_NEEDS_SAMPLE_GENERATION`.
+- Scan facts: 10,368 visible defense specs were considered, 360 source candidates were found, 1,080 packages were tested, and 0 packages passed the full 163/93 gate. Selection fields were signal-date-visible; future `return_20d` and `mae_pct` were used only for evaluation.
+- Best defended source: `strict_ex2025_hot_expansion_non_cyclical_price_lte88_smooth_gte20_rpsslow_gteall_lowvol_all_dry_lte13_exclude_none`. It requires non-2025, HOT/EXPANSION TREND, non-cyclical sectors, `rps_fast>=85`, `sector_strength>=0.45`, `price_position_60<=0.88`, `smooth_momentum_25d_r2>=0.20`, and `dry_volume_ratio<=1.30`.
+- Best package impact: `score_displace_4x1` selected `2026-02-27 / 002384` and `2026-03-18 / 000823`, moving the combo to 165 selected / 94 signal dates. Trade average improved +7.5262%->+7.5602%, date average improved +3.2978%->+3.3176%, max-year share improved 42.9448%->42.4242%, and worst date/trade/MAE did not worsen.
+- Promotion failure: trade win fell 65.6442%->65.4545%, so the package is not a Daily Plan current switch. The source sample is only 2 selected rows and needs additional defended non-2025 sample generation before another combo promotion review.
+- Route decision: run targeted paper replay / sample generation around the best defended source, then rescan 163/93. If the next two defended-source reviews still fail trade-win or MAE gates, downgrade this route and pivot to a new independent source or mature due evidence.
+- Boundary: this is historical replay / simulated defended-source evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 163/93 replacement-event route decision
+- Research question: after the current visible-field fresh-source templates failed, can existing replacement-event strict-guard evidence improve or replace the 163/93 Daily Plan research combo while preserving the full 163/93 gate?
+- Decision: no. Keep `trend_ex_cyclical_combo_context_source_163_93_v1` current and require new non-2025 / MAE-defended replacement-event samples before rescanning this route.
+- Evidence: `logs\trend_ex_cyclical_163_93_replacement_event_route_audit_20260630.json`, generated by `scripts\trend_ex_cyclical_163_93_replacement_event_route_audit.py`; status=`REPLACEMENT_EVENT_ROUTE_NOT_READY_FOR_163_93_KEEP_CURRENT`.
+- Scan facts: 9 packages were tested from `replacement_event_strict_quality_guard_v1`, `replacement_event_strict_quality_guard_v1_exclude_cyclical`, and the non-2025 strict-guard slice. Passing packages = 0.
+- Best attempted package: `replacement_event_strict_quality_guard_v1_exclude_cyclical` with `score_add_or_replace_5x2`, selecting 9 replacement-event rows. It improves selected trades 163->172, trade win 65.6442%->66.2791%, trade average +7.5262%->+7.8742%, and worst date -4.4026%->-3.5221%.
+- Promotion failure: date average falls +3.2978%->+2.9126%, worst MAE worsens -21.7522%->-25.5534%, and max-year share rises 42.9448%->44.7674%, so the package does not preserve the current 163/93 quality and concentration gate.
+- Route decision: existing strict-guard replacement-event evidence remains useful review evidence, but not a Daily Plan current switch. Further replacement-event work must first generate new non-2025 and MAE-defended samples; cash-slot-only REPAIR split evidence must not be relabeled as formal holding replacement evidence.
+- Boundary: this is historical replay / simulated route audit evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 163/93 fresh-source decision
+- Research question: after pure 163/93 left-tail removal and removal+refill both failed, can a broader signal-date-visible fresh-source package beat or preserve the current 163/93 Daily Plan research combo directly?
+- Decision: no. Keep `trend_ex_cyclical_combo_context_source_163_93_v1` current and stop expanding the same visible-field fresh-source template grid as a promotion route.
+- Evidence: `logs\trend_ex_cyclical_163_93_fresh_source_scan_20260630.json`, generated by `scripts\trend_ex_cyclical_163_93_fresh_source_scan.py`; status=`NO_FRESH_SOURCE_BEATS_163_93_GATE`.
+- Scan facts: 468,163 visible-field specs were considered, 33,603 candidate specs were found, 134,412 packages were tested, and 0 packages passed the full 163/93 gate.
+- Best attempted filter: `all_strategies_sector_tech_route_all_state_all_ex2025_volume_active_smooth_gte050`, using `科技成长`, excluding 2025, `volume_ratio>=1.0`, and `smooth_momentum_25d_r2>=0.50`. The source pool has 34 rows / 16 signal dates / 30 symbols / 4 strategies, but top-year share is 76.4706% in 2026 before integration.
+- Best package impact: selected 23 fresh rows and improved selected trades 163->186, signal dates 93->100, trade win 65.6442%->66.1290%, trade average +7.5262%->+8.1943%, worst date -4.4026%->-3.5221%, and max-year share 42.9448%->37.6344%. It failed promotion because date average fell +3.2978%->+3.0483%.
+- Route decision: the current visible-field fresh-source templates are useful negative evidence, not a switch candidate. Next combo-level optimization should generate a truly new independent source/sample family, mature/backfill due rows into usable 10d/20d outcomes, or design a replacement-event source with explicit non-2025 and MAE defense that is not the already-failed strict-guard single-row path.
+- Boundary: this is historical replay / simulated fresh-source scan evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 163/93 left-tail refill decision
+- Research question: after the best visible left-tail rule improves tail but shrinks 163/93 to 159/91, can mature historical replay refill packages restore the 163/93 sample/date gate while preserving the tail improvement?
+- Decision: no. Keep `trend_ex_cyclical_combo_context_source_163_93_v1` current and stop the pure left-tail removal + refill route for this iteration.
+- Evidence: `logs\trend_ex_cyclical_163_93_left_tail_refill_scan_20260630.json`, generated by `scripts/trend_ex_cyclical_163_93_left_tail_refill_scan.py`; status=`NO_LEFT_TAIL_REFILL_PACKAGE_PRESERVES_163_93_GATE`.
+- Scan facts: 2,233 mature historical replay refill candidates, 45 variant groups, and 190 frontier packages were tested against the post-rule 159/91 baseline and the full 163/93 hard gate. Passing packages = 0.
+- Best attempted package: context spec `all_states_breadth_all_delta_down_risk_gte1_volume_balanced_dry_balanced_all_years`, but it still did not restore the full 163/93 gate while preserving the left-tail improvement.
+- Route decision: this is the second consecutive non-pass after the 163/93 ex-ante left-tail rule scan. Do not continue threshold expansion around the same removal/refill family. Next work should search a fresh independent context/replacement source that beats the 163/93 gate directly.
+- Boundary: this is historical replay / simulated refill evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 163/93 ex-ante left-tail decision
+- Research question: can a signal-date-visible removal rule improve the 163/93 left tail while preserving the full 163/93 combo gate?
+- Decision: no. Keep `trend_ex_cyclical_combo_context_source_163_93_v1` current and downgrade pure removal-rule tuning for this iteration; the next route needs replacement/refill evidence or a fresh independent source.
+- Evidence: `logs\trend_ex_cyclical_163_93_ex_ante_left_tail_scan_20260630.json`, generated by `scripts/trend_ex_cyclical_163_93_ex_ante_left_tail_scan.py`; status=`LEFT_TAIL_RULES_IMPROVE_TAIL_BUT_BREAK_163_93_GATE`.
+- Scan scope: 13,412 signal-date-visible rules using `sleeve`, `strategy_key`, `sector_group`, `sector_strength`, `rps_fast`, `price_position_60`, and `smooth_momentum_25d_r2`. Future return/MAE and symbol/name identity selection fields were explicitly rejected.
+- Result: 551 rules improved at least one left-tail metric, but 0 preserved the full 163/93 gate: selected >=163, signal dates >=93, win/return/date-average not below current, worst date/trade/MAE not worse, max-year share <=42.9448 and <45%.
+- Best rule: `sector_group==科技成长&rps_fast>=85&smooth_momentum_25d_r2<=0.4`. It improves worst date +0.3444 pct, worst trade +2.3965 pct, worst MAE +2.4407 pct, trade win +0.3936 pct, trade average +0.0905 pct, date average +0.0293 pct, and max-year share -0.1775 pct, but fails because selected count drops to 159 and signal dates drop to 91. It also removes two strong winners.
+- Required next evidence: test a replacement/refill package for the four removed rows or search a fresh independent context/replacement source. Do not promote a rule that merely improves tail by shrinking below the 163/93 sample/date gate.
+- Boundary: this is historical replay / simulated ex-ante rule evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 163/93 next optimization decision
+- Research question: after the 163/93 context-source combo became Daily Plan research current, what is the next valid optimization route and what gate should future candidates beat?
+- Decision: keep `trend_ex_cyclical_combo_context_source_163_93_v1` current and require all future scans to beat or preserve the 163/93 gate, not the older 156/89 gate.
+- Evidence: `logs\trend_ex_cyclical_163_93_next_optimization_audit_20260630.json`, generated by `scripts/trend_ex_cyclical_163_93_next_optimization_audit.py`; status=`KEEP_163_93_CURRENT_AND_RUN_LEFT_TAIL_OR_NEW_SOURCE_REVIEW`.
+- Hard next-combo gate: selected >=163, signal dates >=93, trade win >=65.6442%, trade average >=+7.5262%, date average >=+3.2978%, worst date >=-4.4026%, worst trade >=-17.6103%, worst MAE >=-21.7522%, max-year share <45% and <=42.9448%, dates with two TREND <=5, and leave-one identity pass count >0.
+- Primary route: run a 163/93-specific ex-ante left-tail defense with signal-date-visible fields only. This is the main blocker because 163/93 improves scale, win, return, and concentration while worst date/trade/MAE remain unchanged versus 156/89.
+- Secondary route: search a fresh independent context or replacement-event source that beats the 163/93 gate. Existing replacement-event evidence remains blocked unless a visible non-2025 / MAE defense fixes concentration and MAE.
+- Due-review boundary: current due rows are pending DEFENSIVE observations and have no mature 10d/20d outcomes relevant to combo promotion, so they are not usable now.
+- Boundary: this is historical replay / simulated route-decision evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 163/93 context pivot decision
+- Research question: after the context-source scan found a 163/93 non-dilutive candidate, should it replace the 156/89 Daily Plan current research combo while preserving rollback evidence?
+- Decision: yes. Switch the visible Daily Plan research current to `trend_ex_cyclical_combo_context_source_163_93_v1` with `RESEARCH_PAPER_ONLY` scope, and keep `trend_ex_cyclical_combo_remove_one_156_89_v1`, `trend_ex_cyclical_combo_mitigation_157_90_v1`, and `trend_ex_cyclical_combo_primary_150_90_v1` as rollback evidence.
+- Evidence: `logs\trend_ex_cyclical_156_89_context_pivot_audit_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_context_pivot_audit.py`; status=`SWITCH_TO_CONTEXT_SOURCE_163_93_RESEARCH_PAPER_ONLY`.
+- Combo impact versus 156/89: selected count +7, signal dates +4, trade win +0.9006 pct, trade average +0.0658 pct, date average +0.0286 pct, max-year share -1.9270 pct, and no worst-date/trade/MAE regression. Current metrics are 163 selected / 93 signal dates, trade win 65.6442%, trade average +7.5262%, date average +3.2978%, worst date -4.4026%, worst MAE -21.7522%, and max-year share 42.9448%.
+- Robustness: context-source leave-one-identity-out passes 5/7. The selected increment comes from DEFENSIVE, WEAK, BREAKOUT, and WYCKOFF context rows using signal-date-visible fields, not future return/MAE selection.
+- Failure/switch conditions: demote or replace this path if combo-level concentration, left tail, win/return, sample-maturity speed, or stronger replacement evidence blocks the 163/93 package. Do not continue same-threshold tuning after two non-improving combo reviews.
+- Boundary: this is historical replay / simulated context-source pivot evidence only. `safe_to_trade=false`, `forward_validation_eligible=false`, `creates_trade_thesis=false`, `creates_position=false`, `places_order=false`, `counts_as_formal_forward=false`, and `full_slot_restore_supported=false`.
+
+## 2026-06-30 TREND ex-cyclical 156/89 context-source decision
+- Research question: after source coverage proved no unscanned mature strategy source remained, can a new signal-date-visible cross-strategy context source improve the current 156/89 combo without falling back to old threshold families?
+- Decision: yes, a review candidate exists. This was followed by the formal 163/93 pivot decision above, so this section is now the source-scan evidence rather than the current Daily Plan decision.
+- Evidence: `logs\trend_ex_cyclical_156_89_context_source_scan_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_context_source_scan.py`; status=`CONTEXT_SOURCE_NON_DILUTIVE_PIVOT_CANDIDATE_FOUND_REVIEW_ONLY`.
+- Source definition: generated from signal-date-visible context fields shared across strategies: market breadth, 3-day breadth change, sector state, recent risk-off count, volume ratio, dry-volume ratio, and year exclusion. The scan excluded already-active 156/89 same-date same-symbol identities and did not use future return or MAE as selection fields.
+- Best visible context filter: `sector_state=RETREAT`, `market_breadth_60=0.35-0.70`, `recent_risk_off_count_3d=0`, `volume_ratio<=1.10`, `dry_volume_ratio<=1.10`, exclude 2025. Candidate pool: 12 samples / 7 signal dates / 12 symbols / 4 strategy sources; 20d win 83.3333%, average return +7.0340%, worst return -11.5403%, worst MAE -19.4987%.
+- Selected increment: 7 rows from `DEFENSIVE_REPLACEMENT`, `WEAK_SUPPORT_RECLAIM`, `BREAKOUT_IGNITION`, and `WYCKOFF_ACCUMULATION`, adding 2022/2023/2026 context-sourced exposure rather than a single sleeve threshold tweak.
+- Combo impact: 163 selected / 93 signal dates; trade win 65.6442%, trade average +7.5262%, date average +3.2978%, max-year share 42.9448%, worst date -4.4026%, worst MAE -21.7522%. Versus 156/89, this improves selected count +7, signal dates +4, trade win +0.9006 pct, trade average +0.0659 pct, date average +0.0286 pct, and max-year share -1.9270 pct, with no left-tail deterioration.
+- Robustness: leave-one-identity-out passes 5/7, clearing the basic context-source robustness gate. The follow-up formal pivot audit now switches Daily Plan research current to 163/93 while preserving rollback evidence and paper-only boundaries.
+- Boundary: this is historical replay / simulated context-source evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 156/89 source coverage decision
+- Research question: after deciding that the next improvement needs a new independent non-dilutive source, does the local mature historical replay table already contain an unscanned strategy source?
+- Decision: no. Keep `trend_ex_cyclical_combo_remove_one_156_89_v1` current and do not repeat another scan over the same mature source table without a new source or new sample base.
+- Evidence: `logs\trend_ex_cyclical_156_89_source_coverage_audit_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_source_coverage_audit.py`; status=`NO_UNSCANNED_MATURE_SOURCE_GENERATE_NEW_INDEPENDENT_SOURCE`.
+- Coverage facts: local mature historical replay contains 6 strategy sources: `BREAKOUT_IGNITION`, `DEFENSIVE_REPLACEMENT`, `REPAIR_STRONG_LOWVOL_RECLAIM`, `TREND_PULLBACK`, `WEAK_SUPPORT_RECLAIM`, and `WYCKOFF_ACCUMULATION`. The broad-visible source scan already covered all 6. Uncovered mature historical strategy sources = 0.
+- Required next evidence: generate a new independent candidate/source or context-feature source family, or mature/backfill due rows until they have combo-relevant 10d/20d outcomes. Do not recycle REPAIR broad, WYCKOFF broad, joint packing, strict-guard single-row, known frontier, or same-family REPAIR refill scans without new data.
+- Boundary: this is local database / historical replay source coverage evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 156/89 next independent-source route decision
+- Research question: after REPAIR broad robustness failed promotion, which optimization route should remain active without falling back into rejected threshold or slot-expansion loops?
+- Decision: keep `trend_ex_cyclical_combo_remove_one_156_89_v1` current and require a new independent non-dilutive source or mature evidence for the next combo-level improvement.
+- Evidence: `logs\trend_ex_cyclical_156_89_next_independent_source_route_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_next_independent_source_audit.py`; status=`NEXT_INDEPENDENT_SOURCE_ROUTE_REQUIRED_KEEP_156_89_CURRENT`.
+- Downgraded routes in this iteration window: REPAIR broad threshold robustness, WYCKOFF broad-visible review, REPAIR+WYCKOFF joint packing, strict-guard single-row increment, known TREND/WYCKOFF/BREAKOUT/DEFENSIVE frontiers, same-family REPAIR left-tail refill, and pending DEFENSIVE due-review rows.
+- Next route priority: first search or generate a new independent non-dilutive source; second revisit replacement-event evidence only with visible non-2025 / MAE defenses or broader adjacent-window source; third use due-review rows only after local bars/backfill create mature 10d/20d outcomes relevant to combo promotion.
+- Minimum next-source gate: selected trades >=156, signal dates >=89, max-year share <45%, trade win >=64.7436%, average trade return >=+7.4604%, average date return >=+3.2692%, worst date >=-4.4026%, worst MAE >=-21.7522%, and leave-one-identity robustness >0.
+- Boundary: this is historical replay / simulated route-decision evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 156/89 REPAIR broad robustness decision
+- Research question: after REPAIR broad-visible produced the best non-dilutive 159/90 review candidate, does adjacent visible-spec robustness make it strong enough to replace the current 156/89 Daily Plan research combo?
+- Decision: no. Keep `trend_ex_cyclical_combo_remove_one_156_89_v1` current. REPAIR broad has non-dilutive packages, but the best improvement is not robust enough for promotion.
+- Evidence: `logs\trend_ex_cyclical_156_89_repair_broad_robustness_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_repair_broad_robustness_audit.py`; status=`REPAIR_BROAD_NON_DILUTIVE_CANDIDATE_FOUND_BUT_NOT_ROBUST`.
+- Search result: 1,296 signal-date-visible REPAIR specs and 2,560 packages were tested; 24 packages passed the non-dilutive combo gate. No future return/MAE fields were used for selection.
+- Best package: non-2025 REPAIR route with `rps_fast>=75`, `rps_slow>=60`, `price_position_60<=0.70`, and `lowvol_rank=0.30-0.75`; it selects 3 rows (`2023-08-30 / 603788`, `2023-12-28 / 603367`, `2026-03-31 / 603985`) and moves the combo to 159 selected / 90 signal dates.
+- Combo impact: trade win improves to 64.7799%, trade average to +7.5847%, date average to +3.3499%, max-year share improves to 44.0252%, and worst date/trade/MAE do not worsen.
+- Robustness blocker: leave-one-identity-out passes 0/3. Removing `2026-03-31 / 603985` leaves 158 selected / 89 dates, trade average +7.3652%, and date average +3.2688%, which dilutes below the 156/89 baseline. The two other removals also fail the strict non-dilutive gate.
+- Required next evidence: do not continue REPAIR broad threshold tuning unless a new independent source or new mature evidence changes the sample base. Next progress should come from a new non-dilutive source, replacement-event evidence with concentration/MAE defenses, or matured due-review rows.
+- Boundary: this is historical replay / simulated robustness evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 156/89 due-review relevance decision
+- Research question: after broad-source joint packing failed, can due research review samples provide mature evidence to improve or switch the current 156/89 combo?
+- Decision: no. Keep `trend_ex_cyclical_combo_remove_one_156_89_v1` current. Do not run mature execution from the current local-data state and do not use the due rows for combo promotion.
+- Evidence: dry run `logs\research_due_mature_audit_20260630_dry.json`; relevance audit `logs\trend_ex_cyclical_156_89_due_review_relevance_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_due_review_relevance_audit.py`; status=`DUE_REVIEW_PENDING_NOT_USABLE_FOR_COMBO_PROMOTION`.
+- Due facts: 4 due rows exist, all `DEFENSIVE_REPLACEMENT`, all `PENDING`. Observation counts are 6-9; 0 rows have 10d return and 0 rows have 20d return. All managed exits still have `managed_exit_reason=PENDING`.
+- Pending observation only: interim managed returns are 3/4 positive with average +2.0600%, but one row is -5.4659% and none is mature. These rows are not part of the current 156/89 combo and not part of the REPAIR/WYCKOFF broad-visible review candidates.
+- Required next evidence: wait for additional local bars or backfill review ranges until mature outcomes exist, or search a new independent source that improves combo-level date average without dilution. Do not revive DEFENSIVE or promote any combo from these pending rows.
+- Boundary: this is a read-only due-review relevance audit. Pending observations are not mature combo evidence, not real forward validation, and do not create thesis/position/order.
+
+## 2026-06-30 TREND ex-cyclical 156/89 broad visible joint decision
+- Research question: can the two broad-visible review candidates, REPAIR and WYCKOFF, be combined into a stronger and more robust replacement package than either candidate alone?
+- Decision: no. Keep `trend_ex_cyclical_combo_remove_one_156_89_v1` as current. Do not merge REPAIR broad-visible and WYCKOFF broad-visible as a larger capacity package.
+- Evidence: `logs\trend_ex_cyclical_156_89_broad_visible_joint_audit_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_broad_visible_joint_audit.py`; status=`BROAD_VISIBLE_JOINT_CANDIDATE_NOT_STRONG_KEEP_156_89_CURRENT`.
+- Best joint package: 6 slots / current_cap 4 / challenger_cap 3 / current_first. It selects 19 broad-source rows from both sources and expands the combo to 175 selected / 93 signal dates.
+- Improvements: max-year share improves from 44.8718% to 40.0000%, worst date improves from -4.4026% to -2.9351%, and worst trade/MAE do not worsen.
+- Regression: trade win falls to 63.4286% (-1.3150 pct), trade average falls to +7.1999% (-0.2605 pct), and date average falls to +2.2580% (-1.0111 pct). Source leave-one-out also fails: REPAIR-only and WYCKOFF-only variants both lower trade win, trade average, and date average.
+- Required next evidence: do not continue slot expansion or combined broad-source packing. Keep the isolated REPAIR 159/90 and WYCKOFF 159/92 packages only as review evidence; next progress should come from due/mature review evidence, broader source robustness that does not dilute average date return, or a new independent source.
+- Boundary: this is historical replay / simulated joint combo evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 156/89 broad visible-source decision
+- Research question: after strict-guard 157/89 failed as a thin identity-dependent increment, can broader signal-date-visible historical replay sources produce a stronger, non-single-identity combo candidate?
+- Decision: candidates exist, but do not switch Daily Plan current. Keep `trend_ex_cyclical_combo_remove_one_156_89_v1` as current `RESEARCH_PAPER_ONLY_VISIBLE`; carry REPAIR broad-visible and WYCKOFF broad-visible as review candidates.
+- Evidence: `logs\trend_ex_cyclical_156_89_broad_visible_source_scan_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_broad_visible_source_scan.py`; status=`BROAD_VISIBLE_SOURCE_COMBO_CANDIDATE_FOUND_RESEARCH_ONLY_REVIEW`. Follow-up evidence: `logs\trend_ex_cyclical_156_89_broad_visible_candidate_audit_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_broad_visible_candidate_audit.py`; status=`BROAD_VISIBLE_CANDIDATE_FOUND_REQUIRE_ROBUSTNESS_REVIEW`.
+- Search result: 5,888 signal-date-visible specs and 6,492 packages were evaluated. 14 packages passed combo gates: 8 from `REPAIR_STRONG_LOWVOL_RECLAIM_BROAD_VISIBLE` and 6 from `WYCKOFF_ACCUMULATION_BROAD_VISIBLE`. Removing the top occurrence identity in the broad scan still leaves passing packages, so this is stronger than the rejected strict-guard single-row direction.
+- Best return candidate: non-2025 REPAIR route with `rps_fast>=75`, `rps_slow>=60`, `price_position_60<=0.70`, and `lowvol_rank=0.30-0.75`; it selects 3 added rows (`2023-08-30 / 603788`, `2023-12-28 / 603367`, `2026-03-31 / 603985`) and moves the combo to 159 selected / 90 signal dates. Trade win improves to 64.7799%, trade average to +7.5847%, date average to +3.3499%, max-year share to 44.0252%, and worst date/trade/MAE do not worsen.
+- Best scale candidate: non-2025 WYCKOFF WEAK route with `rps_fast>=60`, `sector_strength>=0.20`, `price_position_60<=0.65`, and `lowvol_rank=0.20-0.85`; it selects 4 added rows and moves the combo to 159 selected / 92 signal dates. Trade win/average and concentration improve, but date average improves only +0.0030 pct.
+- Robustness blocker: candidate audit reran leave-one-identity-out tests. REPAIR passes only 1/3 identity removals; WYCKOFF passes 0/4. Therefore neither candidate is pivot-ready. Both require broader source expansion or adjacent robustness before a formal pivot audit.
+- Boundary: this is historical replay / simulated broad visible-source evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 156/89 strict-guard thin-increment decision
+- Research question: does the 157/89 strict-guard visible-filter candidate survive adjacent-threshold and identity-dependency audit strongly enough to justify a Daily Plan current switch or formal pivot audit?
+- Decision: no. Keep `trend_ex_cyclical_combo_remove_one_156_89_v1` as the current `RESEARCH_PAPER_ONLY_VISIBLE` combo. Keep the 157/89 strict-guard package only as a `RESEARCH_PAPER_ONLY_REVIEW_CANDIDATE`.
+- Evidence: `logs\trend_ex_cyclical_156_89_strict_guard_thin_increment_audit_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_strict_guard_thin_increment_audit.py`; status=`STRICT_GUARD_THIN_INCREMENT_WEAK_KEEP_156_89_CURRENT`.
+- Robustness result: 288 adjacent visible specs produced 633 packages and 6 passing packages. The pass set used 2 candidate identities, but the best package still selects only `2026-02-27 / 002384 / REPLACEMENT_EVENT_STRICT_GUARD_FILTERED`.
+- Identity dependency: `2026-02-27 / 002384` appears in all 6 passing packages; removing that one identity leaves 0 passing packages. `2025-07-15 / 603186` appears in 2 passing packages but cannot sustain a passing package by itself.
+- Best package impact retained for review only: 157 selected / 89 signal dates; trade win 64.9682%, trade average +7.5519%, date average +3.3305%, max-year share 44.5860%; worst date/trade/MAE and same-day two-TREND unchanged.
+- Required next evidence: stop pivot work on this thin 157/89 package unless broader replacement-event source evidence creates non-identity-dependent passing packages. Continue by searching broader adjacent replacement-event sources or another stronger replacement combo source.
+- Boundary: this is historical replay / simulated combo thin-increment evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 156/89 strict-guard visible-filter decision
+- Research question: can the independent strict replacement-event guard be made combo-ready by signal-date-visible concentration / MAE defenses, without using future return or MAE as selection fields?
+- Decision: a candidate exists, but keep `trend_ex_cyclical_combo_remove_one_156_89_v1` as current until thin-increment robustness is audited. The new 157/89 package is a `RESEARCH_PAPER_ONLY_REVIEW_CANDIDATE`, not a Daily Plan current switch.
+- Evidence: `logs\trend_ex_cyclical_156_89_strict_guard_visible_filter_scan_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_strict_guard_visible_filter_scan.py`; status=`STRICT_GUARD_VISIBLE_FILTER_COMBO_CANDIDATE_FOUND_RESEARCH_ONLY_REVIEW`.
+- Search result: 1,536 visible specs scanned, 988 with candidates, 2,964 packages evaluated, 6 passed. Fields used were sector_group, excluded years, rps_fast, sector_strength, price_position_60, and smooth_momentum_25d_r2 only.
+- Best package: non-2025 strict guard, sector groups `科技成长/先进制造/综合行业/金融地产`, `rps_fast>=85`, `sector_strength>=0.45`, `price_position_60<=0.82`, `smooth_momentum_25d_r2>=0.20`. It adds 1 selected replacement-event row and moves the combo to 157 selected / 89 signal dates.
+- Combo impact: trade win improves to 64.9682%, trade average to +7.5519%, date average to +3.3305%, max-year share improves to 44.5860%, and worst date/trade/MAE plus same-day two-TREND do not worsen.
+- Promotion warning: the actual selected increment is only 1 row, so this could be a thin identity-driven improvement. Required next evidence is thin-increment robustness / identity audit before any current-candidate switch.
+- Boundary: this is historical replay / simulated visible-filter combo evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 156/89 replacement-event source readiness decision
+- Research question: after known sleeve challengers failed, can existing independent replacement-event sources improve the current 156/89 paper combo enough to become the next research candidate?
+- Decision: not yet. Keep `trend_ex_cyclical_combo_remove_one_156_89_v1` current. Existing replacement-event sources are useful evidence, but none are combo-ready.
+- Evidence: `logs\trend_ex_cyclical_156_89_replacement_event_source_readiness_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_replacement_event_source_readiness_audit.py`; status=`REPLACEMENT_EVENT_SOURCES_NOT_READY_KEEP_156_89_CURRENT`.
+- Strict guard evidence retained: `replacement_event_strict_quality_guard_v1` has 16 comparable replacement events, 87.5% helpful rate, and +14.964 average advantage in the prior audit, but robustness still required due to concentration/adjacent-window thinness.
+- Combo result: exclude-cyclical strict guard is the closest. It adds 6-9 rows and improves trade win, trade average, and worst date versus 156/89, but max-year share rises to 45.679%-46.667% and worst MAE worsens to -25.5534. Full strict guard raises concentration to 47.674%-48.2955% and weakens win/average return.
+- Required next evidence: if continuing this independent-source path, add a signal-date-visible non-2025 / MAE guard or generate broader adjacent-window samples, then rerun combo readiness. REPAIR split remains cash-slot replacement evidence only and cannot be relabeled as formal holding replacement evidence.
+- Boundary: this is historical replay / paper-only replacement-event source evidence. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 156/89 stronger-combo challenger decision
+- Research question: after REPAIR left-tail replacement failed, does any known historical replay sleeve frontier form a stronger combo than the current 156/89 Daily Plan-visible paper combo?
+- Decision: no. Keep `trend_ex_cyclical_combo_remove_one_156_89_v1` as current. Known TREND / WYCKOFF / BREAKOUT / DEFENSIVE challengers do not satisfy the stronger-combo gate.
+- Evidence: `logs\trend_ex_cyclical_156_89_stronger_combo_challenger_scan_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_stronger_combo_challenger_scan.py`; status=`NO_STRONGER_KNOWN_CHALLENGER_KEEP_156_89_CURRENT`.
+- Search result: 384 packages were tested from the known sleeve frontiers; 0 passed. The closest BREAKOUT package improves scale to 172 selected / 101 signal dates and improves trade average, date average, and max-year share, but it lowers trade win by 0.7901 pct and worsens worst date by 0.9427 pct to -5.3453, so it is not a stronger replacement.
+- Required next evidence: search for an independent replacement-event source or a new candidate family with explicit evidence that repairs the challenger win-rate / worst-date regression. Do not revive old BREAKOUT-like as a mainline from this scan.
+- Boundary: this is historical replay / simulated combo challenger evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 156/89 replacement follow-through decision
+- Research question: after finding a signal-date-visible REPAIR left-tail rule, can it survive robustness review or be converted into same-date replacement evidence strong enough to replace the 156/89 current paper-only combo?
+- Decision: no. Keep `trend_ex_cyclical_combo_remove_one_156_89_v1` as the Daily Plan current research combo. Do not promote `trend_ex_cyclical_combo_ex_ante_left_tail_152_87_v1`, and do not switch to a pure same-date removal package.
+- Robustness evidence: `logs\trend_ex_cyclical_156_89_ex_ante_left_tail_robustness_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_ex_ante_left_tail_robustness_audit.py`; status=`ROBUSTNESS_WEAK_KEEP_156_89_CURRENT_AND_DO_NOT_PROMOTE_RULE`. Only 2 of 27 same-family variants pass combo gates, no no-sector variant passes, dependency gate count is 0, and all gate-passing variants remove a strong winner.
+- Replacement evidence: `logs\trend_ex_cyclical_156_89_repair_left_tail_replacement_scan_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_repair_left_tail_replacement_scan.py`; status=`SAME_DATE_REPLACEMENT_NOT_STRONG_ENOUGH_KEEP_156_89_CURRENT`.
+- Same-date finding: `2023-12-22` and `2023-12-28` each have only the target REPAIR row in the visible same-date candidate pool. Removing both target rows improves win/return and left tail, but leaves no replacement, reduces the combo to 154 selected / 87 signal dates, and raises max-year share to 45.4545%, reintroducing the concentration blocker.
+- Non-2025 refill evidence: `logs\trend_ex_cyclical_156_89_left_tail_non2025_refill_scan_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_left_tail_non2025_refill_scan.py`; status=`NON_2025_REFILL_PACKAGE_NOT_FOUND_KEEP_156_89_CURRENT`. The visible non-2025 pool had 17 candidates (REPAIR 9, WEAK 7, TREND 1), but 442 attempted remove/refill packages produced 0 executable packages under current slot/date constraints.
+- Required next evidence: this is the second non-improving combo-level replacement review after the weak robustness result. Stop same-family REPAIR left-tail repair, keep 156/89 current, and switch the search to a stronger replacement combo or an independent replacement-event source.
+- Boundary: this is historical replay / simulated combo evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 156/89 ex-ante left-tail rule decision
+- Research question: can the post-hoc left-tail pressure improvement be reproduced by a signal-date-visible rule, without using future return/MAE or symbol identity?
+- Decision: a visible rule candidate exists, but keep `trend_ex_cyclical_combo_remove_one_156_89_v1` as the Daily Plan current paper-only combo. The new `trend_ex_cyclical_combo_ex_ante_left_tail_152_87_v1` is only a robustness-review candidate.
+- Evidence: `logs\trend_ex_cyclical_156_89_ex_ante_left_tail_rule_scan_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_ex_ante_left_tail_rule_scan.py`; status=`EX_ANTE_LEFT_TAIL_RULE_FOUND_RESEARCH_ONLY_REQUIRE_ROBUSTNESS_REVIEW`.
+- Best rule: `REPAIR_FILTERED + 科技成长 + smooth_momentum_25d_r2<=0.4`, using only signal-date-visible fields. The scan explicitly rejects `return_20d`, `mae_pct`, symbol-specific removal, and name-specific removal.
+- Evidence strength: 1,568 improving rule candidates, 55 left-tail improving rules, 7 combo-gate rules. Best rule removes 4 rows, leaves 152 selected / 87 signal dates, and improves trade win to 65.1316%, trade average to +7.5533%, worst date to -4.0582%, worst trade to -15.2138%, and worst MAE to -19.3115%.
+- Promotion warning: the best rule removes two winners, including a +41.3532% row, so it may be overfit to this historical pressure scan. It cannot replace the Daily Plan current candidate unless adjacent-threshold robustness or replacement-row replay preserves combo-level gains.
+- Boundary: this remains historical replay / simulated combo rule-scan evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 156/89 left-tail pressure decision
+- Research question: after 156/89 cleared concentration and became current paper-only, can the remaining left-tail pressure be improved at combo level without waiting for future dates?
+- Decision: keep `trend_ex_cyclical_combo_remove_one_156_89_v1` as current. Do not switch to the best 154/88 pressure package because it is post-hoc sample surgery and lacks an ex-ante selection rule.
+- Evidence: `logs\trend_ex_cyclical_156_89_left_tail_pressure_audit_20260630.json`, generated by `scripts/trend_ex_cyclical_156_89_left_tail_pressure_audit.py`; status=`KEEP_156_89_CURRENT_RESEARCH_PAPER_ONLY_AND_REQUIRE_EX_ANTE_LEFT_TAIL_RULE`.
+- Baseline: 156 selected / 89 signal dates; trade win 64.7436%, trade average +7.4604%, worst date -4.4026%, worst trade -17.6103%, worst MAE -21.7522%, max-year share 44.8718%, concentration flags empty.
+- Pressure evidence: single-remove packages did not pass the left-tail pressure gate. Two-remove pressure tests had 122 gate-passing post-hoc packages. Best package removes `2023-12-22 / 603501 / REPAIR_FILTERED` and `2025-07-15 / 600589 / TREND_DEEP_MAIN`; after metrics are 154 selected / 88 signal dates, trade win 65.5844%, trade average +7.6921%, worst date -4.2321%, worst trade -16.9284%, worst MAE unchanged at -21.7522%, max-year share 44.8052%.
+- Required next evidence: reproduce the pressure improvement through signal-date-visible REPAIR/WEAK left-tail rules, replacement rows, or non-2025 candidate acquisition. A removal package selected with future return/MAE knowledge cannot become a Daily Plan current candidate.
+- Boundary: this remains historical replay / simulated combo pressure evidence only. It does not create thesis/position/order, does not count as formal forward, and does not change production trading state.
+
+## 2026-06-30 TREND ex-cyclical 156/89 remove-one pivot decision
+- Research question: after 157/90 became the visible paper-only current combo, does the 156/89 remove-one package improve combo-level risk/return enough to replace it while preserving rollback evidence?
+- Decision: yes. Switch the visible current Daily Plan research candidate to `trend_ex_cyclical_combo_remove_one_156_89_v1`; keep `trend_ex_cyclical_combo_mitigation_157_90_v1` and `trend_ex_cyclical_combo_primary_150_90_v1` as rollback candidates.
+- Evidence: `logs\trend_ex_cyclical_combo_pivot_audit_20260630.json`, generated by `scripts/trend_ex_cyclical_combo_pivot_audit.py`, with status `SWITCH_TO_REMOVE_ONE_DIVERSIFIED_RESEARCH_PAPER_ONLY`.
+- Metrics: 156 selected / 89 signal dates / 8 years; trade win 64.7436%, trade average +7.4604%, date win 64.0449%, date average +3.2692%, worst date -4.4026%, worst trade -17.6103%, worst MAE -21.7522%.
+- Improvement versus 157/90: trade win +0.4124 pct, trade average +0.1290 pct, average date return +0.0719 pct, max-year share -0.3511 pct to 44.8718%, concentration flags cleared. No deterioration in worst date, worst trade, worst MAE, or same-day two-TREND count.
+- Regression retained: sample count -1 and signal dates -1 versus 157/90. This is accepted because 156/89 remains above the 150 selected / 70 signal-date research gate and removes the active concentration blocker.
+- Failure conditions: downgrade if left tail breaks worst-date -8 or worst-MAE -22 research floors, if trade win/average return falls below the 157/90 baseline, or if two combo-level reviews produce no further improvement; then switch to rollback or a stronger replacement combo.
+- Boundary: this is historical replay / simulated combo / Daily Plan preview evidence only. It is not production, formal forward, real trade, real holding restoration, thesis creation, position creation, order placement, or automatic trading.
+
+## 2026-06-30 TREND ex-cyclical non-2025 diversifier package decision
+- 研究问题：157/90 组合只差一个集中度增量即可清掉 45% 年度集中度线，是否存在一个不恶化组合级指标的最小研究包。
+- 决策：存在。`logs\trend_ex_cyclical_non2025_diversifier_package_20260630.json` 找到 50 个通过的 remove-one 包；最佳动作为移除 `2025-08-26 / 000676 / TREND_DEEP_GAP`。
+- 指标：移除后组合为 156 selected / 89 signal dates / 8 years；2025 占比降为 44.8718%，集中度 flags 清空；trade win +0.4124 pct，trade average +0.1290 pct，average date return +0.0718 pct；worst date、worst MAE、同日双 TREND 不恶化。
+- 被移除样本：`000676`，2025-08-26，TREND_DEEP_GAP，return_20d=-12.7863，MAE=-14.4999，sector_group=科技成长。该样本本身是亏损且来自 top-year/top-quarter 集中区间，所以移除同时改善集中度和收益。
+- 失败/保留事实：add-one 与 replace-one 包均为 0，原因是当前 157/90 在候选日期上已经满槽；因此当前最短可行改善是 remove-one，而不是硬加非 2025 样本。
+- 边界：该包只是下一轮研究组合审计候选，不能自动替代 Daily Plan current candidate，不能作为生产、正式前向、真实交易或自动下单证据。
+
+## 2026-06-30 TREND ex-cyclical 157/90 risk attribution decision
+- 研究问题：157/90 风险缓解组合已经成为当前 Daily Plan 可见研究候选后，剩余 blocker 是结构性失败，还是可由一个组合级分散增量解决。
+- 决策：保留 `trend_ex_cyclical_combo_mitigation_157_90_v1` 为当前 `RESEARCH_PAPER_ONLY` 候选，但禁止继续同族阈值内卷；下一步必须构建一个非 2025 或 replacement diversifying increment。
+- 证据：`logs\trend_ex_cyclical_current_risk_attribution_20260630.json`，脚本 `scripts\trend_ex_cyclical_current_risk_attribution_audit.py`。口径为 historical replay / simulated combo audit / Daily Plan research preview only；不创建 thesis/position/order、不计 formal forward。
+- 集中度事实：当前 157/90 的 2025 年占比为 71/157=45.2229%，只高出 45% review floor 很小一截。审计计算显示移除 1 个 2025 样本或补入 1 个非 2025 样本即可低于 45%。
+- 左尾事实：worst date=-4.4026，worst MAE=-21.7522。按 `return_20d<=-12 or mae_pct<=-18` 计，left-tail rows 共 10 条，其中 REPAIR_FILTERED 6、TREND_DEEP_GAP 2、TREND_DEEP_EXTRA 1、WEAK_FILTERED 1；年份分布为 2023=3、2025=3、2020=2、2026=2。
+- 下一步失败条件：如果两个候选包都不能改善集中度、左尾、收益/胜率、互补性、样本成熟速度或 replacement-event 证据，则降级 157/90 修补方向，转向更强替代组合。
+
+## 2026-06-30 TREND ex-cyclical combo pivot audit decision
+- 研究问题：150/90 主选进入 Daily Plan 研究面后，组合级审计是否因集中度阻断而应切换到 157/90 风险缓解组合，同时保留原主选作为可回滚证据。
+- 决策：切换当前 `RESEARCH_PAPER_ONLY` 研究候选为 `trend_ex_cyclical_combo_mitigation_157_90_v1`，把 `trend_ex_cyclical_combo_primary_150_90_v1` 保留为 `superseded_candidate` / rollback evidence。状态为 `SWITCH_TO_BACKUP_RISK_MITIGATION_RESEARCH_PAPER_ONLY`。
+- 证据：`logs\trend_ex_cyclical_combo_pivot_audit_20260630.json`，来源为 historical replay / simulated combo audit / Daily Plan research preview only；不写 DB 交易状态、不创建 thesis/position/order、不计 formal forward。
+- 改善项：sample count +7，trade win +2.9979 pct，trade average +0.3012 pct，worst date +1.4675 pct，max-year share -3.4438 pct，same-day two-TREND dates -8。回归项：average date return -0.7083 pct。
+- 保留 blocker：157/90 仍有 `CONCENTRATION_REVIEW_REQUIRED`、`MAX_YEAR_SHARE_GE_45`、`PAPER_COMBO_REVIEW_REQUIRED`，所以这只是研究面 current-candidate pivot，不是生产、正式前向、真实持仓或自动交易。
+- 失败条件：若 157/90 的年度集中度继续无法被新分散证据解释、average-date-return 衰减超过风险缓解收益、左尾跌破 worst date -8 / worst MAE -22，或连续两轮组合级 review 无改善，则切到更强替代组合。
+
+## 2026-06-30 TREND ex-cyclical frontend visibility decision
+- 研究问题：150/90 主选和 157/90 备选已经被 API 暴露后，是否还需要停留在后端证据层，还是应推进到 Daily Plan / 策略研究室前端，让用户可见、可审计、可回滚。
+- 决策：推进到前端研究展示层。Daily Plan 与 Strategy Research 都展示同一 `current_research_combo_candidate`，并明确标注 `RESEARCH_PAPER_ONLY`、不可交易、不计正式前向、不创建 thesis/position/order。
+- 展示内容：主选 `trend_ex_cyclical_combo_primary_150_90_v1` 与备选 `trend_ex_cyclical_combo_mitigation_157_90_v1` 同屏保留，包含样本/信号日、胜率、均收、日均、最差日、最差 MAE、年度集中、同日 TREND、blockers、审计文件、复盘日和失败/切换条件。
+- 边界：这只是 Daily Plan usability / audit surface 改善，不解除集中度、左尾或纸面复核 blocker；若后续组合级 review 无改善或集中度/左尾/收益胜率恶化，仍按原规则切换到备选或更强替代组合。
+
+## 2026-06-30 TREND ex-cyclical 150/90 research-paper Daily Plan decision
+- 研究问题：当前最强 3 槽 150/90 组合是否已经可以进入 Daily Plan 可见、可审计、可回滚的 `RESEARCH_PAPER_ONLY` 研究面，同时保留 4 槽 157/90 风险缓解备选。
+- 决策：可以进入 Daily Plan research preview/audit surface，但只作为 historical replay / simulated combo audit 支撑的 `RESEARCH_PAPER_ONLY` 组合，不 production、不 formal forward、不真实持仓、不自动交易。
+- 主选：`trend_ex_cyclical_combo_primary_150_90_v1`，3 槽，150 selected / 90 signal dates，trade win 61.33%，trade avg +7.03，date win 64.44%，date avg +3.91，worst date -5.87，worst trade -17.61，worst MAE -21.75。
+- 主阻断：集中度仍需审计，2025 年占比 48.67%，2025Q3 33 笔 / 22.00%，同日双 TREND 13 天；因此保留 `CONCENTRATION_REVIEW_REQUIRED`、`MAX_YEAR_SHARE_GE_45`、`PAPER_COMBO_REVIEW_REQUIRED`。
+- 备选：`trend_ex_cyclical_combo_mitigation_157_90_v1`，4 槽，157 selected / 90 signal dates，trade win 64.33%，trade avg +7.33，date avg +3.20，worst date -4.40；2025 年占比降到 45.22%，同日双 TREND 降到 5，但仍没有完全清除集中度 blocker。
+- 实跑证据：`logs\daily_plan_research_surface_trend_ex_cyclical_combo_20260630.json` 显示信号日 `2026-06-26` / 计划日 `2026-06-29` 的正式 Daily Plan 仍为 selected_stock_slots=0 / cash_reserve_slots=4；研究候选列表中主选 150/90 排第 1，备选 157/90 排第 2。
+- 失败条件：若集中度无法被新证据稀释、左尾跌破 research floor、组合级收益/胜率退化，或连续两轮组合级 review 没有改善，则降级该方向并切换到备选或更强替代组合。
+
 本文件只保留当前推进窗口的有效研究决策、否决方案、证据缺口和接力事实。完整历史见：
 
 - `docs/archive/research_decision_archive_2026-06-full.md`

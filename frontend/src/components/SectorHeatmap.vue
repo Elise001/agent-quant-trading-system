@@ -2,15 +2,359 @@
 import * as echarts from 'echarts';
 import { Aim, Minus, Plus } from '@element-plus/icons-vue';
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+
 const props = defineProps<{ sectors: any[]; selected?: string }>();
 const emit = defineEmits<{ select: [sector: string] }>();
-const host = ref<HTMLElement>(); let chart: echarts.ECharts | null = null; let observer: ResizeObserver | null = null;
-function color(item:any){return item.state==='SECTOR_DATA_INSUFFICIENT'?'#718096':item.strength>=.65?'#ff4d6d':item.strength<=.35?'#18c99a':'#4f7cff'}
-function groupedData(){const groups=new Map<string,any[]>();for(const item of props.sectors){const group=item.group||'综合行业';groups.set(group,[...(groups.get(group)||[]),item])}return [...groups.entries()].map(([group,items])=>({name:group,value:items.reduce((sum,item)=>sum+Math.max(item.sample_size||1,1),0),children:items.map((item:any)=>({name:item.sector,value:Math.max(item.sample_size||1,1),strength:item.strength,breadth:item.breadth,coverage:item.coverage,state:item.state,itemStyle:{color:color(item),borderColor:item.sector===props.selected?'#111827':'rgba(255,255,255,.78)',borderWidth:item.sector===props.selected?5:2}}))}))}
-function render(){if(!host.value)return;chart ||= echarts.init(host.value);chart.setOption({tooltip:{formatter:(p:any)=>p.data.children?`${p.name}<br/>${p.data.children.length} 个行业板块`:p.data.state==='SECTOR_DATA_INSUFFICIENT'?`${p.name}<br/>样本不足<br/>覆盖率 ${((p.data.coverage||0)*100).toFixed(0)}%`:`${p.name}<br/>强度 ${(p.data.strength*100).toFixed(0)}<br/>上涨占比 ${((p.data.breadth||0)*100).toFixed(0)}%`},series:[{id:'sector-treemap',type:'treemap',roam:true,nodeClick:'zoomToNode',zoomToNodeRatio:.45,breadcrumb:{show:true,height:24,bottom:4,itemStyle:{color:'#eef3fb',borderColor:'#d8e1ec'},emphasis:{itemStyle:{color:'#e1e9f8'}},label:{color:'#344256'}},label:{show:true,formatter:'{b}',fontWeight:700},upperLabel:{show:true,height:28,color:'#111827',fontWeight:800,backgroundColor:'rgba(255,255,255,.88)',padding:[4,7]},levels:[{itemStyle:{borderColor:'#d8e1ec',borderWidth:0,gapWidth:5}},{colorSaturation:[.35,.75],itemStyle:{borderColor:'#fff',borderWidth:4,gapWidth:2},upperLabel:{show:true}},{itemStyle:{borderColor:'rgba(255,255,255,.78)',borderWidth:2,gapWidth:1}}],data:groupedData()}]},true);chart.off('click');chart.on('click',(p:any)=>{if(!p.data?.children)emit('select',p.name)})}
-function zoom(delta:number){if(!chart)return;const zr:any=chart.getZr();zr.handler.dispatch('mousewheel',{zrX:zr.getWidth()/2,zrY:zr.getHeight()/2,wheelDelta:delta,preventDefault:()=>{},stopPropagation:()=>{}})}
-function reset(){render();chart?.dispatchAction({type:'treemapRootToNode',seriesId:'sector-treemap',targetNode:null} as any)}
-watch(()=>[props.sectors,props.selected],()=>nextTick(render),{deep:true});onMounted(()=>{render();if(host.value){observer=new ResizeObserver(()=>chart?.resize());observer.observe(host.value)}});onBeforeUnmount(()=>{observer?.disconnect();chart?.dispose()});
+
+const host = ref<HTMLElement>();
+let chart: echarts.ECharts | null = null;
+let observer: ResizeObserver | null = null;
+
+function color(item: any) {
+  if (item.state === 'SECTOR_DATA_INSUFFICIENT') return '#F7F7F8';
+  const breadth = Number(item.breadth || 0);
+  const meanReturn = Number(item.mean_return || 0);
+  if (item.strength >= 0.72 || breadth >= 0.72) return '#E4002B';
+  if (item.strength >= 0.6 || meanReturn > 1.2) return '#FF4F00';
+  if (item.strength >= 0.52) return '#F04A55';
+  if (item.strength <= 0.28 || breadth <= 0.28) return '#056E4F';
+  if (item.strength <= 0.4 || meanReturn < -1.2) return '#2F8A6B';
+  return '#8FA3BF';
+}
+
+function labelColor(item: any) {
+  return item.state === 'SECTOR_DATA_INSUFFICIENT' ? '#647085' : '#FFFFFF';
+}
+
+function interactionState(item: any, selected = false) {
+  const baseColor = selected ? '#002FA7' : color(item);
+  const opacity = item.state === 'SECTOR_DATA_INSUFFICIENT' && !selected ? 0.54 : 1;
+  return {
+    itemStyle: {
+      color: baseColor,
+      opacity
+    },
+    label: {
+      color: selected ? '#FFFFFF' : labelColor(item),
+      opacity: 1
+    },
+    upperLabel: {
+      opacity: 1
+    }
+  };
+}
+
+function shouldShowLabel(item: any, selected: boolean) {
+  if (selected) return true;
+  if (item.state === 'SECTOR_DATA_INSUFFICIENT') return false;
+  const sample = Number(item.sample_size || 0);
+  const strength = Number(item.strength || 0);
+  return sample >= 70 || strength >= 0.64 || strength <= 0.36;
+}
+
+function groupedData() {
+  const groups = new Map<string, any[]>();
+  for (const item of props.sectors) {
+    const group = item.group || '综合行业';
+    groups.set(group, [...(groups.get(group) || []), item]);
+  }
+  return [...groups.entries()].map(([group, items]) => ({
+    name: group,
+    value: items.reduce((sum, item) => sum + Math.max(item.sample_size || 1, 1), 0),
+    itemStyle: { borderColor: '#FFFFFF', borderWidth: 0, gapWidth: 5 },
+    children: items.map((item: any) => {
+      const selected = item.sector === props.selected;
+      return {
+        name: item.sector,
+        value: Math.max(item.sample_size || 1, 1),
+        strength: item.strength,
+        breadth: item.breadth,
+        coverage: item.coverage,
+        mean_return: item.mean_return,
+        state: item.state,
+        showLabel: shouldShowLabel(item, selected),
+        itemStyle: {
+          color: selected ? '#002FA7' : color(item),
+          borderColor: selected ? '#002FA7' : '#FFFFFF',
+          borderWidth: selected ? 4 : 2,
+          opacity: item.state === 'SECTOR_DATA_INSUFFICIENT' && !selected ? 0.54 : 1
+        },
+        label: {
+          color: selected ? '#FFFFFF' : labelColor(item),
+          fontWeight: selected ? 900 : 800,
+          textBorderColor: 'rgba(0,0,0,.18)',
+          textBorderWidth: selected ? 2 : 1
+        },
+        blur: interactionState(item, selected),
+        emphasis: {
+          disabled: true,
+          focus: 'none',
+          ...interactionState(item, selected)
+        },
+        select: {
+          disabled: true,
+          ...interactionState(item, selected)
+        }
+      };
+    })
+  }));
+}
+
+function render() {
+  if (!host.value) return;
+  chart ||= echarts.init(host.value, undefined, { renderer: 'canvas' });
+  chart.setOption({
+    animationDuration: 280,
+    backgroundColor: '#FFFFFF',
+    tooltip: {
+      confine: true,
+      backgroundColor: '#FFFFFF',
+      borderColor: '#D7DCE2',
+      borderWidth: 1,
+      padding: [9, 11],
+      textStyle: {
+        color: '#111827',
+        fontFamily: 'Helvetica Neue, Arial, sans-serif',
+        fontSize: 12
+      },
+      extraCssText: 'box-shadow:none;border-radius:0;',
+      formatter: (p: any) => {
+        if (p.data.children) return `${p.name}<br/>${p.data.children.length} 个行业板块`;
+        if (p.data.state === 'SECTOR_DATA_INSUFFICIENT') {
+          return `${p.name}<br/>样本不足<br/>覆盖 ${((p.data.coverage || 0) * 100).toFixed(0)}%`;
+        }
+        return [
+          p.name,
+          `强度 ${(p.data.strength * 100).toFixed(0)}%`,
+          `上涨占比 ${((p.data.breadth || 0) * 100).toFixed(0)}%`,
+          `平均涨跌 ${((p.data.mean_return || 0) * 100).toFixed(2)}%`,
+          `覆盖 ${((p.data.coverage || 0) * 100).toFixed(0)}%`
+        ].join('<br/>');
+      }
+    },
+    series: [
+      {
+        id: 'sector-treemap',
+        type: 'treemap',
+        roam: true,
+        nodeClick: false,
+        zoomToNodeRatio: 0.48,
+        left: 8,
+        right: 8,
+        top: 12,
+        bottom: 28,
+        leafDepth: 2,
+        breadcrumb: {
+          show: true,
+          height: 22,
+          bottom: 0,
+          itemStyle: {
+            color: '#FFFFFF',
+            borderColor: '#D7DCE2',
+            borderWidth: 1,
+            shadowBlur: 0,
+            textStyle: { color: '#58657A' }
+          },
+          emphasis: { itemStyle: { color: '#F7F7F8' } }
+        },
+        blur: {
+          disabled: true,
+          itemStyle: { opacity: 1 },
+          label: { opacity: 1 },
+          upperLabel: { opacity: 1 }
+        },
+        emphasis: {
+          disabled: true,
+          focus: 'none',
+          itemStyle: { opacity: 1 }
+        },
+        select: {
+          disabled: true
+        },
+        selectedMode: false,
+        label: {
+          show: true,
+          formatter: (p: any) => p.data?.showLabel ? p.name : '',
+          overflow: 'truncate',
+          minMargin: 4,
+          fontSize: 11,
+          lineHeight: 14,
+          fontFamily: 'Helvetica Neue, Arial, sans-serif'
+        },
+        upperLabel: {
+          show: true,
+          height: 26,
+          color: '#111827',
+          fontSize: 12,
+          fontWeight: 900,
+          backgroundColor: '#FFFFFF',
+          borderColor: '#D7DCE2',
+          borderWidth: 1,
+          padding: [4, 7]
+        },
+        itemStyle: {
+          borderColor: '#FFFFFF',
+          borderWidth: 1,
+          gapWidth: 2
+        },
+        levels: [
+          {
+            itemStyle: {
+              borderColor: '#FFFFFF',
+              borderWidth: 0,
+              gapWidth: 6
+            },
+            upperLabel: { show: false }
+          },
+          {
+            itemStyle: {
+              borderColor: '#FFFFFF',
+              borderWidth: 2,
+              gapWidth: 5
+            },
+            upperLabel: { show: true }
+          },
+          {
+            itemStyle: {
+              borderColor: '#FFFFFF',
+              borderWidth: 2,
+              gapWidth: 3
+            }
+          }
+        ],
+        data: groupedData()
+      }
+    ]
+  }, true);
+  chart.off('click');
+  chart.on('click', (p: any) => {
+    chart?.dispatchAction({ type: 'downplay', seriesId: 'sector-treemap' } as any);
+    if (!p.data?.children) emit('select', p.name);
+  });
+}
+
+function zoom(delta: number) {
+  if (!chart) return;
+  const zr: any = chart.getZr();
+  zr.handler.dispatch('mousewheel', {
+    zrX: zr.getWidth() / 2,
+    zrY: zr.getHeight() / 2,
+    wheelDelta: delta,
+    preventDefault: () => {},
+    stopPropagation: () => {}
+  });
+}
+
+function reset() {
+  render();
+  chart?.dispatchAction({ type: 'treemapRootToNode', seriesId: 'sector-treemap', targetNode: undefined } as any);
+}
+
+watch(() => [props.sectors, props.selected], () => nextTick(render), { deep: true });
+onMounted(() => {
+  render();
+  if (host.value) {
+    observer = new ResizeObserver(() => chart?.resize());
+    observer.observe(host.value);
+  }
+});
+onBeforeUnmount(() => {
+  observer?.disconnect();
+  chart?.dispose();
+});
 </script>
-<template><div v-if="sectors.length" class="map-shell"><div class="map-tools"><el-tooltip content="放大"><el-button aria-label="放大热力图" circle size="small" :icon="Plus" @click="zoom(1)"/></el-tooltip><el-tooltip content="缩小"><el-button aria-label="缩小热力图" circle size="small" :icon="Minus" @click="zoom(-1)"/></el-tooltip><el-tooltip content="重置视图"><el-button aria-label="重置热力图" circle size="small" :icon="Aim" @click="reset"/></el-tooltip></div><div ref="host" class="sector-map"/></div><el-empty v-else description="暂无板块事实数据" :image-size="72"/></template>
-<style scoped>.map-shell{position:relative}.map-tools{position:absolute;top:10px;right:10px;z-index:3;display:flex;gap:6px;padding:5px;border:1px solid var(--aq-border);border-radius:12px;background:color-mix(in srgb,var(--aq-surface) 92%,transparent);box-shadow:var(--aq-shadow-sm)}.sector-map{width:100%;height:420px}</style>
+
+<template>
+  <div v-if="sectors.length" class="map-shell">
+    <div class="map-tools">
+      <el-tooltip content="放大">
+        <el-button aria-label="放大热力图" text :icon="Plus" @click="zoom(1)" />
+      </el-tooltip>
+      <el-tooltip content="缩小">
+        <el-button aria-label="缩小热力图" text :icon="Minus" @click="zoom(-1)" />
+      </el-tooltip>
+      <el-tooltip content="重置视图">
+        <el-button aria-label="重置热力图" text :icon="Aim" @click="reset" />
+      </el-tooltip>
+    </div>
+    <div class="map-scale" aria-hidden="true">
+      <span>弱</span>
+      <i></i>
+      <span>强</span>
+    </div>
+    <div ref="host" class="sector-map" />
+  </div>
+  <el-empty v-else description="暂无板块事实数据" :image-size="72" />
+</template>
+
+<style scoped>
+.map-shell {
+  position: relative;
+  min-height: 448px;
+  background: #FFFFFF;
+}
+
+.map-tools {
+  position: absolute;
+  z-index: 3;
+  top: 12px;
+  right: 12px;
+  display: grid;
+  grid-template-columns: repeat(3, 28px);
+  overflow: hidden;
+  border: 1px solid #D7DCE2;
+  background: #FFFFFF;
+}
+
+.map-tools :deep(.el-button) {
+  width: 28px;
+  min-height: 28px;
+  padding: 0;
+  color: #002FA7;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.map-tools :deep(.el-button + .el-button) {
+  margin-left: 0;
+  border-left: 1px solid #D7DCE2;
+}
+
+.map-scale {
+  position: absolute;
+  z-index: 2;
+  right: 13px;
+  bottom: 34px;
+  display: grid;
+  grid-template-columns: auto 86px auto;
+  align-items: center;
+  gap: 7px;
+  color: #647085;
+  font-size: 10px;
+}
+
+.map-scale i {
+  height: 6px;
+  background: linear-gradient(90deg, #056E4F, #7B8794, #E4002B);
+}
+
+.sector-map {
+  width: 100%;
+  height: 448px;
+}
+
+@media (max-width: 760px) {
+  .map-shell {
+    min-height: 420px;
+  }
+
+  .sector-map {
+    height: 420px;
+  }
+
+  .map-scale {
+    left: 12px;
+    right: auto;
+  }
+}
+</style>

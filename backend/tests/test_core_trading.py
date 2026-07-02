@@ -11,6 +11,7 @@ import httpx
 import numpy as np
 import pandas as pd
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
@@ -25,6 +26,7 @@ from app.db.models import (
     DeepAnalysisRecord,
     EventImpactRecord,
     MarketRegimeRecord,
+    SectorStateRecord,
     NewsMaterialRecord,
     PositionRecord,
     QuoteSnapshotRecord,
@@ -34,23 +36,28 @@ from app.db.models import (
     SymbolUniverseRecord,
     TradeThesisRecord,
 )
-from app.db.session import engine
+from app.db.session import engine, get_db
 from app.api.routes_core_trading import (
     backfill_daily_plan_trial_monitoring_bars,
     backfill_strategy_research,
     data_coverage,
     data_coverage_summary,
     mature_reviews,
+    production_switch_preflight,
+    production_switch_drill,
     refresh_daily_plan_quote_snapshots,
     run_daily_plan,
     get_daily_plan,
     start_recent_daily_backfill_worker,
+    strategy_versions,
     strategy_research_combo_allocation_evidence,
     strategy_research_daily_plan_bridge,
     strategy_research_rework_experiment_plan,
     strategy_research_rework_experiment_evidence,
     strategy_research_workbench,
     _default_daily_plan_trade_date,
+    _production_switch_acceptance_artifact,
+    _production_switch_acceptance_report,
 )
 from app.main import create_app
 from app.schemas.core_trading import ConfirmBuyRequest, DailyPlanQuoteSnapshotRefreshRequest, DailyPlanRunRequest
@@ -68,6 +75,16 @@ from app.scripts.backfill_research_data import (
     print_status,
     run_recent,
 )
+from scripts.production_switch_acceptance_report import build_report_from_preflight as build_acceptance_report_from_preflight
+from scripts.production_switch_completion_audit import build_completion_audit_from_full_audit as build_production_switch_completion_audit_from_full_audit
+from scripts.production_switch_drill_audit import build_audit_from_preflight as build_production_switch_drill_audit
+from scripts.production_switch_formal_forward_gap_probe import (
+    build_probe as build_production_switch_formal_forward_gap_probe,
+)
+from scripts.production_switch_formal_forward_gap_probe import classify_daily_bar_availability
+from scripts.production_switch_full_audit import build_full_audit_from_preflight as build_production_switch_full_audit_from_preflight
+from scripts.production_switch_handoff_summary import build_summary_from_full_audit as build_production_switch_handoff_summary_from_full_audit
+from scripts.production_switch_post_ready_retry import build_post_ready_retry as build_production_switch_post_ready_retry
 from app.services.agent_research_tools import AgentResearchRetrievalService
 from app.services.agents.model_router import ModelRouter
 from app.services.analysis_context_service import AnalysisContextService
@@ -244,6 +261,32 @@ def test_baostock_universe_sync_imports_delisted_point_in_time_fields(db, monkey
     assert record.delisted_on == date(2020, 7, 1)
 
 
+def test_baostock_universe_sync_marks_delisted_name_inactive(db, monkeypatch):
+    service = BasicSymbolInitializer(db, seed_payload={})
+    monkeypatch.setattr(
+        service,
+        "_fetch_baostock_symbols",
+        lambda: [
+            {
+                "code": "sh.600421",
+                "code_name": "退市华嵘",
+                "ipoDate": "2004-06-07",
+                "outDate": "",
+                "type": "1",
+                "status": "1",
+            },
+        ],
+    )
+
+    result = service.sync_from_baostock()
+
+    assert result.upserted == 1
+    assert result.delisted == 1
+    record = db.scalar(select(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol == "600421"))
+    assert record.listed_status == "DELISTED"
+    assert record.delisted_on is None
+
+
 def test_baostock_universe_sync_skips_non_stock_basic_rows(db, monkeypatch):
     db.add(
         SymbolUniverseRecord(
@@ -369,6 +412,55 @@ def test_baostock_range_fetch_retries_transient_login_failure(monkeypatch):
 
     assert rows[0]["trade_date"] == "2026-06-18"
     assert fake.login_calls == 2
+
+
+def test_baostock_range_fetch_relogs_when_session_expires(monkeypatch):
+    class FakeQuery:
+        fields = ["date", "code", "open", "high", "low", "close", "preclose", "volume", "amount", "turn", "tradestatus", "isST"]
+
+        def __init__(self, *, expired: bool = False):
+            self.error_code = "0"
+            self.error_msg = "用户未登录" if expired else ""
+            self._expired = expired
+            self._used = False
+
+        def next(self):
+            if self._expired or self._used:
+                return False
+            self._used = True
+            return True
+
+        def get_row_data(self):
+            return ["2026-07-01", "sz.000429", "10", "11", "9", "10.5", "10", "1000", "10000", "1", "1", "0"]
+
+    class FakeBaoStock:
+        def __init__(self):
+            self.login_calls = 0
+            self.query_calls = 0
+
+        def login(self):
+            self.login_calls += 1
+            return SimpleNamespace(error_code="0", error_msg="")
+
+        def logout(self):
+            return None
+
+        def query_history_k_data_plus(self, *_args, **_kwargs):
+            self.query_calls += 1
+            return FakeQuery(expired=self.query_calls == 1)
+
+    fake = FakeBaoStock()
+    monkeypatch.setitem(sys.modules, "baostock", fake)
+
+    rows = BaoStockDailyFetcher().fetch_history_range(
+        "000429",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 1),
+    )
+
+    assert rows[0]["trade_date"] == "2026-07-01"
+    assert fake.login_calls == 2
+    assert fake.query_calls == 2
 
 
 def test_baostock_login_error_message_is_readable(monkeypatch):
@@ -508,6 +600,89 @@ def test_backfill_progress_uses_persisted_coverage_and_requested_target(db, monk
         },
     }
     assert service._least_covered_symbols(20, 3000) == ["000002", "000003"]
+
+
+def test_coverage_uses_strategy_market_denominator(db):
+    symbols = ["009901", "009902", "309901"]
+    db.execute(delete(DailyBarRecord).where(DailyBarRecord.symbol.in_(symbols)))
+    db.execute(delete(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol.in_(symbols)))
+    db.flush()
+    invalidate_market_data_metrics_cache()
+    service = CoreMarketDataService(db)
+    before = service.coverage()
+    db.add_all(
+        [
+            SymbolUniverseRecord(
+                symbol="009901",
+                name="主板足量",
+                asset_type="A_SHARE",
+                listed_status="ACTIVE",
+                market="主板",
+                source="TEST",
+                metadata_json={},
+            ),
+            SymbolUniverseRecord(
+                symbol="009902",
+                name="主板不足",
+                asset_type="A_SHARE",
+                listed_status="ACTIVE",
+                market="主板",
+                source="TEST",
+                metadata_json={},
+            ),
+            SymbolUniverseRecord(
+                symbol="309901",
+                name="创业板足量",
+                asset_type="A_SHARE",
+                listed_status="ACTIVE",
+                market="创业板",
+                source="TEST",
+                metadata_json={},
+            ),
+        ]
+    )
+    for index in range(130):
+        trade_date = date(2026, 1, 1) + timedelta(days=index)
+        for symbol in ("009901", "309901"):
+            db.add(
+                DailyBarRecord(
+                    symbol=symbol,
+                    trade_date=trade_date,
+                    open=10,
+                    high=11,
+                    low=9,
+                    close=10.5,
+                    volume=1000,
+                    source="TEST",
+                    quality_status="VALID",
+                    raw_json={},
+                )
+            )
+        if index < 10:
+            db.add(
+                DailyBarRecord(
+                    symbol="009902",
+                    trade_date=trade_date,
+                    open=10,
+                    high=11,
+                    low=9,
+                    close=10.5,
+                    volume=1000,
+                    source="TEST",
+                    quality_status="VALID",
+                    raw_json={},
+                )
+            )
+    db.flush()
+    invalidate_market_data_metrics_cache()
+
+    after = service.coverage()
+
+    assert after["strategy_markets"] == ["主板"]
+    assert after["eligible_symbols"] == before["eligible_symbols"] + 2
+    assert after["active_symbols"] == before["active_symbols"] + 3
+    assert after["gte_120"] == before["gte_120"] + 1
+    assert after["all_active_gte_120"] == before["all_active_gte_120"] + 2
 
 
 def test_backfill_progress_can_tolerate_unavailable_tail_history(db, monkeypatch):
@@ -692,6 +867,49 @@ def test_recent_daily_backfill_targets_missing_trade_dates(db, monkeypatch):
     assert result["requested"] == 1
     assert result["inserted"] == 1
     assert result["after"]["ready"] is True
+
+
+def test_recent_daily_symbols_excludes_delisted_name_even_if_active(db):
+    db.execute(delete(DailyBarRecord).where(DailyBarRecord.symbol.in_(["009987", "009988", "009989"])))
+    db.execute(delete(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol.in_(["009987", "009988", "009989"])))
+    db.add_all(
+        [
+            SymbolUniverseRecord(
+                symbol="009987",
+                name="正常样本",
+                asset_type="A_SHARE",
+                listed_status="ACTIVE",
+                market="主板",
+                source="TEST",
+                metadata_json={},
+            ),
+            SymbolUniverseRecord(
+                symbol="009988",
+                name="退市样本",
+                asset_type="A_SHARE",
+                listed_status="ACTIVE",
+                market="主板",
+                source="TEST",
+                metadata_json={},
+            ),
+            SymbolUniverseRecord(
+                symbol="009989",
+                name=None,
+                asset_type="A_SHARE",
+                listed_status="ACTIVE",
+                market="主板",
+                source="TEST",
+                metadata_json={},
+            ),
+        ]
+    )
+    db.flush()
+
+    symbols = CoreMarketDataService(db)._recent_daily_symbols()
+
+    assert "009987" in symbols
+    assert "009988" not in symbols
+    assert "009989" in symbols
 
 
 def test_recent_daily_backfill_records_operational_event(db, monkeypatch):
@@ -887,6 +1105,273 @@ def test_recent_daily_backfill_can_target_trial_symbols(db, monkeypatch):
     assert result["requested"] == 1
     assert result["inserted"] == 1
     assert all(row["symbol"] != "019993" for row in result["symbols"])
+
+
+def test_recent_daily_backfill_uses_range_fallback_for_target_symbol(db, monkeypatch):
+    symbol = "019995"
+    db.execute(delete(DailyBarRecord).where(DailyBarRecord.symbol == symbol))
+    db.execute(delete(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol == symbol))
+    db.add(
+        SymbolUniverseRecord(
+            symbol=symbol,
+            name="定向区间兜底",
+            asset_type="A_SHARE",
+            listed_status="ACTIVE",
+            market="主板",
+            source="TEST",
+            metadata_json={},
+        )
+    )
+    db.flush()
+    calls = {"batch": 0, "range": 0}
+
+    def fake_fetch_histories(self, requested_symbols, *, count, trade_date=None):
+        calls["batch"] += 1
+        assert requested_symbols == [symbol]
+        assert trade_date == date(2026, 7, 1)
+        return {}, {symbol: "用户未登录"}
+
+    def fake_fetch_history_range(self, requested_symbol, *, start_date, end_date):
+        calls["range"] += 1
+        assert requested_symbol == symbol
+        assert start_date == date(2026, 7, 1)
+        assert end_date == date(2026, 7, 1)
+        return [
+            {
+                "trade_date": "2026-07-01",
+                "open": 10.5,
+                "high": 11,
+                "low": 10,
+                "close": 10.8,
+                "volume": 1000,
+                "pre_close": 10.5,
+                "qfq_close": 10.8,
+                "trade_status": "TRADING",
+                "is_st": False,
+            }
+        ]
+
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.BaoStockDailyFetcher.fetch_histories",
+        fake_fetch_histories,
+    )
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.BaoStockDailyFetcher.fetch_history_range",
+        fake_fetch_history_range,
+    )
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.MootdxDailyFetcher.fetch_history",
+        lambda self, requested_symbol, *, count=320: [],
+    )
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.TickFlowDailyFetcher.fetch_history",
+        lambda self, requested_symbol, *, count=320: [],
+    )
+
+    result = CoreMarketDataService(db).backfill_recent_daily(
+        days=1,
+        limit=10,
+        dates=[date(2026, 7, 1)],
+        symbols=[symbol],
+    )
+
+    assert calls == {"batch": 1, "range": 1}
+    assert result["completed"] == 1
+    assert result["failed"] == 0
+    assert result["range_fallback_attempted"] == 1
+    assert result["range_fallback_completed"] == 1
+    assert result["symbols"][0]["range_fallback_used"] is True
+    assert db.scalar(
+        select(func.count(DailyBarRecord.id)).where(
+            DailyBarRecord.symbol == symbol,
+            DailyBarRecord.trade_date == date(2026, 7, 1),
+        )
+    ) == 1
+
+
+def test_recent_daily_backfill_records_range_fallback_failure(db, monkeypatch):
+    symbol = "019996"
+    db.execute(delete(DailyBarRecord).where(DailyBarRecord.symbol == symbol))
+    db.execute(delete(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol == symbol))
+    db.add(
+        SymbolUniverseRecord(
+            symbol=symbol,
+            name="定向区间失败",
+            asset_type="A_SHARE",
+            listed_status="ACTIVE",
+            market="主板",
+            source="TEST",
+            metadata_json={},
+        )
+    )
+    db.flush()
+
+    def fake_fetch_histories(self, requested_symbols, *, count, trade_date=None):
+        return {}, {symbol: "用户未登录"}
+
+    def fake_fetch_history_range(self, requested_symbol, *, start_date, end_date):
+        raise RuntimeError("BaoStock returned no daily data for 019996 from 2026-07-01 to 2026-07-01")
+
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.BaoStockDailyFetcher.fetch_histories",
+        fake_fetch_histories,
+    )
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.BaoStockDailyFetcher.fetch_history_range",
+        fake_fetch_history_range,
+    )
+
+    result = CoreMarketDataService(db).backfill_recent_daily(
+        days=1,
+        limit=10,
+        dates=[date(2026, 7, 1)],
+        symbols=[symbol],
+    )
+
+    assert result["completed"] == 0
+    assert result["failed"] == 1
+    assert result["range_fallback_attempted"] == 1
+    assert result["range_fallback_completed"] == 0
+    assert result["range_fallback_errors"][0]["symbol"] == symbol
+    assert "no daily data" in result["errors"][0]["error"]
+
+
+def test_recent_daily_backfill_uses_mootdx_range_fallback_when_baostock_empty(db, monkeypatch):
+    symbol = "019997"
+    db.execute(delete(DailyBarRecord).where(DailyBarRecord.symbol == symbol))
+    db.execute(delete(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol == symbol))
+    db.add(
+        SymbolUniverseRecord(
+            symbol=symbol,
+            name="备源兜底",
+            asset_type="A_SHARE",
+            listed_status="ACTIVE",
+            market="主板",
+            source="TEST",
+            metadata_json={},
+        )
+    )
+    db.flush()
+
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.BaoStockDailyFetcher.fetch_histories",
+        lambda self, requested_symbols, *, count, trade_date=None: ({}, {symbol: "用户未登录"}),
+    )
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.BaoStockDailyFetcher.fetch_history_range",
+        lambda self, requested_symbol, *, start_date, end_date: [],
+    )
+
+    def fake_mootdx_history(self, requested_symbol, *, count=320):
+        assert requested_symbol == symbol
+        return [
+            {
+                "trade_date": "2026-07-01",
+                "open": 10.5,
+                "high": 11,
+                "low": 10,
+                "close": 10.8,
+                "volume": 1000,
+                "pre_close": 10.5,
+                "qfq_open": 10.5,
+                "qfq_high": 11,
+                "qfq_low": 10,
+                "qfq_close": 10.8,
+                "trade_status": "TRADING",
+                "is_st": False,
+            }
+        ]
+
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.MootdxDailyFetcher.fetch_history",
+        fake_mootdx_history,
+    )
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.TickFlowDailyFetcher.fetch_history",
+        lambda self, requested_symbol, *, count=320: [],
+    )
+
+    result = CoreMarketDataService(db).backfill_recent_daily(
+        days=1,
+        limit=10,
+        dates=[date(2026, 7, 1)],
+        symbols=[symbol],
+    )
+
+    assert result["completed"] == 1
+    assert result["failed"] == 0
+    assert result["range_fallback_attempted"] == 1
+    assert result["range_fallback_completed"] == 1
+    assert result["range_fallback_source_attempts"][0]["source"] == "MOOTDX"
+    assert [item["source"] for item in result["range_fallback_source_attempts"][0]["attempts"]] == [
+        "BAOSTOCK",
+        "MOOTDX",
+    ]
+    assert result["symbols"][0]["range_fallback_used"] is True
+    row = db.scalar(
+        select(DailyBarRecord).where(
+            DailyBarRecord.symbol == symbol,
+            DailyBarRecord.trade_date == date(2026, 7, 1),
+        )
+    )
+    assert row is not None
+    assert row.source == "MOOTDX"
+    assert row.trade_status == "TRADING"
+
+
+def test_recent_daily_backfill_records_all_source_range_fallback_failure(db, monkeypatch):
+    symbol = "019998"
+    db.execute(delete(DailyBarRecord).where(DailyBarRecord.symbol == symbol))
+    db.execute(delete(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol == symbol))
+    db.add(
+        SymbolUniverseRecord(
+            symbol=symbol,
+            name="全源失败",
+            asset_type="A_SHARE",
+            listed_status="ACTIVE",
+            market="主板",
+            source="TEST",
+            metadata_json={},
+        )
+    )
+    db.flush()
+
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.BaoStockDailyFetcher.fetch_histories",
+        lambda self, requested_symbols, *, count, trade_date=None: ({}, {symbol: "用户未登录"}),
+    )
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.BaoStockDailyFetcher.fetch_history_range",
+        lambda self, requested_symbol, *, start_date, end_date: [],
+    )
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.MootdxDailyFetcher.fetch_history",
+        lambda self, requested_symbol, *, count=320: [],
+    )
+
+    def fake_tickflow_history(self, requested_symbol, *, count=320):
+        raise RuntimeError("TickFlow令牌未配置")
+
+    monkeypatch.setattr(
+        "app.services.core_market_data_service.TickFlowDailyFetcher.fetch_history",
+        fake_tickflow_history,
+    )
+
+    result = CoreMarketDataService(db).backfill_recent_daily(
+        days=1,
+        limit=10,
+        dates=[date(2026, 7, 1)],
+        symbols=[symbol],
+    )
+
+    assert result["completed"] == 0
+    assert result["failed"] == 1
+    assert result["range_fallback_attempted"] == 1
+    assert result["range_fallback_completed"] == 0
+    attempts = result["range_fallback_source_attempts"][0]["attempts"]
+    assert [item["source"] for item in attempts] == ["BAOSTOCK", "MOOTDX", "TICKFLOW"]
+    assert attempts[-1]["status"] == "ERROR"
+    assert "TICKFLOW" in result["errors"][0]["error"].upper()
 
 
 def test_backfill_status_uses_external_trade_calendar_gap(db, monkeypatch):
@@ -1290,6 +1775,54 @@ def test_backfill_research_data_max_batches_stops_before_complete(monkeypatch):
         ("recent", {"days": 8, "limit": 20, "dates": [date(2026, 1, 6)]}),
         ("commit", {}),
     ]
+
+
+def test_backfill_research_data_stops_after_three_stalled_batches(monkeypatch, capsys):
+    calls = []
+    coverage = {"dates": [{"trade_date": date(2026, 1, 6), "missing": 10, "coverage": 0.90}], "ready": False}
+
+    class FakeService:
+        def __init__(self, db):
+            self.db = db
+
+        def recent_daily_coverage(self, **_kwargs):
+            return coverage
+
+        def history_backfill_status(self, _history_bars):
+            return {"progress": {"pending_symbols": 0}, "latest_event": None, "recent_events": []}
+
+        def recent_backfill_policy(self, **_kwargs):
+            return {"recommended_limit": 20}
+
+        def backfill_recent_daily(self, **kwargs):
+            calls.append(("recent", kwargs))
+            return {"requested": 1, "completed": 0, "failed": 1}
+
+        def backfill(self, **kwargs):
+            calls.append(("history", kwargs))
+            return {}
+
+    class FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def scalar(self, *_args, **_kwargs):
+            return date(2026, 1, 6)
+
+        def commit(self):
+            calls.append(("commit", {}))
+
+    monkeypatch.setattr("app.scripts.backfill_research_data.SessionLocal", lambda: FakeSession())
+    monkeypatch.setattr("app.scripts.backfill_research_data.CoreMarketDataService", FakeService)
+    monkeypatch.setattr("app.scripts.backfill_research_data.time.sleep", lambda _seconds: None)
+
+    assert backfill_research_data_main(["recent", "--recent-limit", "20"]) == 0
+
+    assert len([call for call in calls if call[0] == "recent"]) == 3
+    assert "连续 3 个批次没有进一步补齐" in capsys.readouterr().out
 
 
 def test_backfill_research_data_strategy_runs_cursor_batches(monkeypatch):
@@ -3801,6 +4334,118 @@ def test_market_regime_cache_expires_when_sample_size_changes(db):
     assert row.evidence_json["sample_size"] == 500
 
 
+def test_market_regime_cache_does_not_recalculate_existing_sector_states(db, monkeypatch):
+    trade_date = date(2096, 1, 4)
+    db.add(
+        MarketRegimeRecord(
+            trade_date=trade_date,
+            regime="NEUTRAL",
+            sentiment_phase="ROTATION",
+            breadth=0.5,
+            limit_up_count=0,
+            limit_down_count=0,
+            score=50,
+            evidence_json={
+                "sample_size": 1,
+                "selection_route": {"sample_size": 0},
+                "calculation_version": MarketStateService.CALCULATION_VERSION,
+            },
+        )
+    )
+    db.add(
+        SectorStateRecord(
+            trade_date=trade_date,
+            sector="缓存板块",
+            state="ROTATION",
+            strength=0.5,
+            breadth=0.5,
+            evidence_json={},
+        )
+    )
+    db.add(
+        DailyBarRecord(
+            symbol="889999",
+            trade_date=trade_date,
+            open=10,
+            high=10,
+            low=10,
+            close=10,
+            pre_close=10,
+            volume=100,
+            source="TEST",
+            quality_status="VALID",
+            raw_json={},
+        )
+    )
+    db.commit()
+    monkeypatch.setattr(
+        MarketStateService,
+        "_calculate_sectors",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("sector cache should be reused")),
+    )
+
+    row = MarketStateService(db).calculate(trade_date)
+
+    assert row.regime == "NEUTRAL"
+
+
+def test_market_overview_reuses_cached_market_regime_and_sector_states(db, monkeypatch):
+    trade_date = date(2096, 1, 5)
+    db.add(
+        MarketRegimeRecord(
+            trade_date=trade_date,
+            regime="RISK_ON",
+            sentiment_phase="EXPANSION",
+            breadth=0.82,
+            limit_up_count=25,
+            limit_down_count=0,
+            score=75,
+            evidence_json={
+                "sample_size": 600,
+                "selection_route": {"sample_size": 600},
+                "calculation_version": MarketStateService.CALCULATION_VERSION,
+            },
+        )
+    )
+    db.add(
+        SectorStateRecord(
+            trade_date=trade_date,
+            sector="缓存概览板块",
+            state="ADVANCING",
+            strength=0.8,
+            breadth=0.8,
+            evidence_json={},
+        )
+    )
+    db.add(
+        DailyBarRecord(
+            symbol="889998",
+            trade_date=trade_date,
+            open=10,
+            high=10,
+            low=10,
+            close=10,
+            pre_close=10,
+            volume=100,
+            source="TEST",
+            quality_status="VALID",
+            raw_json={},
+        )
+    )
+    db.commit()
+    monkeypatch.setattr(
+        MarketStateService,
+        "calculate",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("overview should reuse cached regime")),
+    )
+
+    overview = ResearchWorkspaceService(db).market_overview()
+
+    assert overview["latest_trade_date"] == trade_date
+    assert overview["regime"] == "RISK_ON"
+    assert overview["breadth"] == 0.82
+
+
 def test_selection_route_boundaries(db):
     service = MarketStateService(db)
 
@@ -3889,6 +4534,46 @@ def test_market_search_matches_sector_name_symbol_and_stock_name(db):
     assert any(item["type"] == "SECTOR" for item in service.market_search("检索测试板块"))
     assert service.market_search("009908")[0]["symbol"] == "009908"
     assert service.market_search("检索样本股")[0]["symbol"] == "009908"
+
+
+def test_sector_stocks_fast_mode_skips_strategy_engine(db, monkeypatch):
+    trade_date = date(2098, 2, 3)
+    db.add(
+        SymbolUniverseRecord(
+            symbol="009906",
+            name="快速热力样本",
+            asset_type="A_SHARE",
+            listed_status="ACTIVE",
+            source="TEST",
+            industry_board="快速热力板块",
+            metadata_json={},
+        )
+    )
+    db.add(
+        DailyBarRecord(
+            symbol="009906",
+            trade_date=trade_date,
+            open=10,
+            high=11,
+            low=9,
+            close=11,
+            pre_close=10,
+            volume=100,
+            amount=1000,
+            turnover_rate=1.2,
+            source="TEST",
+            quality_status="VALID",
+            raw_json={},
+        )
+    )
+    db.commit()
+    monkeypatch.setattr(StrategyEngine, "analyze", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("fast mode should not analyze strategies")))
+    rows = ResearchWorkspaceService(db).sector_stocks("快速热力板块")
+    assert rows[0]["symbol"] == "009906"
+    assert rows[0]["change_pct"] == pytest.approx(10.0)
+    assert rows[0]["role"] == "LEADER"
+    assert rows[0]["strategies"] == []
+    assert "baseline" not in rows[0]
 
 
 def test_chart_diagnostics_emits_shared_structure_evidence():
@@ -5003,6 +5688,76 @@ def test_confirm_buy_creates_official_position_and_enforces_t_plus_one(db):
     assert refreshed["holding_window_plan"]["source_code"] == "NO_TIME_EXIT_EVIDENCE"
 
 
+def test_confirm_buy_allows_research_trial_after_user_real_trade_confirmation(db):
+    item = thesis("test-confirm-buy-research-trial")
+    item.features_json = {
+        "recommendation_tier": "RESEARCH_TRIAL",
+        "forward_validation_eligible": False,
+    }
+    db.add(item)
+    db.flush()
+
+    row = PortfolioService(db).confirm_buy(
+        item.thesis_id,
+        price=10,
+        quantity=100,
+        position_pct=5,
+        trade_date=date(2098, 1, 3),
+    )
+
+    assert row["thesis_id"] == item.thesis_id
+    assert row["position_pct"] == 5
+
+
+def test_real_trade_gate_allows_user_confirmed_test_system_candidate():
+    item = thesis("test-real-trade-gate-research-trial")
+    item.features_json = {
+        "recommendation_tier": "RESEARCH_TRIAL",
+        "forward_validation_eligible": False,
+    }
+
+    gate = PortfolioService.real_trade_gate(item)
+
+    assert gate["can_confirm_buy"] is True
+    assert gate["reason_code"] == "USER_CONFIRMED_REAL_TRADE_ALLOWED"
+    assert gate["gate_scope"] == "REAL_TRADE_CONFIRMATION_ONLY"
+    assert gate["gate_role"] == "REAL_TRADE_RECORD_GATE"
+    assert gate["selection_authority"] == "STRATEGY_COMBO"
+    assert gate["candidate_selection_authority"] == "STRATEGY_COMBO"
+    assert gate["record_authority"] == "USER_MANUAL_REAL_FILL"
+    assert gate["affects_candidate_selection"] is False
+    assert gate["selection_blocking"] is False
+    assert gate["candidate_visibility_blocking"] is False
+    assert gate["blocks_recommendation"] is False
+    assert gate["blocks_candidate_selection"] is False
+    assert gate["blocks_candidate_visibility"] is False
+    assert gate["can_record_real_trade"] is True
+    assert gate["manual_confirmation_blocking"] is False
+    assert gate["real_trade_record_blocking"] is False
+    assert gate["position_creation_blocking"] is False
+    assert gate["candidate_scope"] == "TEST_SYSTEM_RESEARCH_CANDIDATE"
+
+
+def test_confirm_buy_allows_formal_forward_ineligible_candidate_after_user_confirmation(db):
+    item = thesis("test-confirm-buy-forward-ineligible")
+    item.features_json = {
+        "recommendation_tier": "PRODUCTION",
+        "forward_validation_eligible": False,
+    }
+    db.add(item)
+    db.flush()
+
+    row = PortfolioService(db).confirm_buy(
+        item.thesis_id,
+        price=10,
+        quantity=100,
+        position_pct=5,
+        trade_date=date(2098, 1, 3),
+    )
+
+    assert row["thesis_id"] == item.thesis_id
+
+
 def test_position_actions_use_holding_window_gate_before_time_exit(db):
     item = thesis("test-holding-window-position")
     item.strategy_key = "HOLDING_WINDOW_POSITION"
@@ -5257,7 +6012,35 @@ def test_daily_plan_thesis_row_exposes_holding_window_gate(db):
         "disabled_exit_rules": 1,
         "full_window_preferred": 0,
     }
+    assert row["real_trade_gate"]["can_confirm_buy"] is True
+    assert row["real_trade_gate"]["reason_code"] == "FORMAL_TRADE_CONFIRMATION_ALLOWED"
     assert "features_json" not in row
+
+
+def test_daily_plan_thesis_row_exposes_real_trade_gate_allowed_for_test_system(db):
+    item = thesis("test-thesis-row-real-trade-gate")
+    item.features_json = {
+        "recommendation_tier": "RESEARCH_TRIAL",
+        "forward_validation_eligible": False,
+    }
+    db.add(item)
+    db.flush()
+
+    row = DailyPlanService(db)._thesis_row(item)
+
+    assert row["real_trade_gate"]["can_confirm_buy"] is True
+    assert row["real_trade_gate"]["reason_code"] == "USER_CONFIRMED_REAL_TRADE_ALLOWED"
+    assert row["real_trade_gate"]["gate_scope"] == "REAL_TRADE_CONFIRMATION_ONLY"
+    assert row["real_trade_gate"]["gate_role"] == "REAL_TRADE_RECORD_GATE"
+    assert row["real_trade_gate"]["selection_authority"] == "STRATEGY_COMBO"
+    assert row["real_trade_gate"]["affects_candidate_selection"] is False
+    assert row["real_trade_gate"]["selection_blocking"] is False
+    assert row["real_trade_gate"]["candidate_visibility_blocking"] is False
+    assert row["real_trade_gate"]["blocks_candidate_selection"] is False
+    assert row["real_trade_gate"]["can_record_real_trade"] is True
+    assert row["real_trade_gate"]["real_trade_record_blocking"] is False
+    assert row["real_trade_gate"]["position_creation_blocking"] is False
+    assert row["recommendation_tier"] == "RESEARCH_TRIAL"
 
 
 def test_daily_plan_thesis_row_uses_legacy_holding_window_fallback(db):
@@ -5389,15 +6172,22 @@ def test_position_row_exposes_strategy_quality_summary(db, monkeypatch):
     assert row["strategy_quality"]["route_recent_managed_average_return"] == 3.2
 
 
-def test_confirm_buy_rejects_paper_observation(db):
+def test_confirm_buy_allows_paper_observation_after_user_real_trade_confirmation(db):
     item = thesis("test-paper-buy-block")
     item.origin = "PAPER_OBSERVATION"
     item.status = "PAPER_BLOCKED"
     db.add(item)
     db.flush()
 
-    with pytest.raises(ValueError, match="纸面观察"):
-        PortfolioService(db).confirm_buy(item.thesis_id, price=10, quantity=100, position_pct=1, trade_date=date(2098, 1, 3))
+    row = PortfolioService(db).confirm_buy(
+        item.thesis_id,
+        price=10,
+        quantity=100,
+        position_pct=1,
+        trade_date=date(2098, 1, 3),
+    )
+
+    assert row["thesis_id"] == item.thesis_id
 
 
 def test_sector_position_limit_is_hard_block(db):
@@ -10551,6 +11341,7 @@ def test_daily_plan_get_exposes_today_research_combo_summary(db, monkeypatch):
     assert summary["readiness"] == "RUNNING_RESEARCH_TRIAL"
     assert summary["recommended_action"] == "EXPAND_DAILY_PLAN_TRIAL_SAMPLES"
     assert summary["reason_codes"] == ["CASH_RESERVE_SLOTS_OPEN"]
+
     assert sleeves["SECTOR_ROUTE"]["evidence"]["managed_sample_count"] == 12
     assert sleeves["SECTOR_ROUTE"]["evidence"]["managed_average_return"] == 9.6
     assert sleeves["SECTOR_ROUTE"]["candidate_symbols"][0]["max_holding_days"] == 10
@@ -10662,6 +11453,107 @@ def test_daily_plan_get_exposes_today_research_combo_summary(db, monkeypatch):
     assert preview["execution_plan"]["can_execute_now"] is False
     assert preview["execution_plan"]["blocked_reason"] == "TRIAL_NOT_MATURE_YET"
     assert preview["forward_validation_eligible"] is False
+
+
+def test_daily_plan_research_combo_summary_exposes_wyckoff_fifth_watch_only(
+    db,
+    monkeypatch,
+    tmp_path,
+):
+    artifact = tmp_path / "wyckoff_structural_capacity_slot_audit_20260701.json"
+    shadow_artifact = tmp_path / "wyckoff_structural_shadow_source_audit_20260701.json"
+    artifact.write_text(
+        json.dumps(
+            {
+                "artifact": "WYCKOFF_STRUCTURAL_CAPACITY_SLOT_AUDIT",
+                "candidate_key": "trend_ex_cyclical_combo_context_source_163_93_v1",
+                "decision": {
+                    "status": "WYCKOFF_FIFTH_WATCH_ONLY_CANDIDATE_FOUND",
+                    "primary_action": "KEEP_AS_FIFTH_WATCH_OR_REJECT_CAPACITY_FILL",
+                    "candidate_spec_count": 201,
+                    "capacity_package_count": 168,
+                    "passing_capacity_package_count": 0,
+                    "watch_candidate_count": 44,
+                    "safe_to_trade": False,
+                    "forward_validation_eligible": False,
+                    "creates_trade_thesis": False,
+                    "creates_position": False,
+                    "places_order": False,
+                    "counts_as_formal_forward": False,
+                    "switch_daily_plan_current": False,
+                },
+                "best_watch_package": {
+                    "visible_source_filter": {
+                        "label": "structural_wyckoff_only_all_sectors_all_routes_weak_base_structural",
+                        "strategies": ["WYCKOFF_ACCUMULATION"],
+                    },
+                    "source_metrics": {"sample_count": 21},
+                    "watch_metrics": {
+                        "rows": 7,
+                        "signal_dates": 7,
+                        "symbols": 7,
+                        "win_rate_20d_pct": 100.0,
+                        "average_return_20d_pct": 8.2122,
+                        "worst_return_20d_pct": 2.8318,
+                        "worst_mae_pct": -5.2614,
+                        "top_year_share_pct": 42.8571,
+                        "by_year": {"2024": 2, "2025": 3, "2026": 2},
+                    },
+                    "watch_rows": [
+                        {
+                            "signal_date": "2026-05-20",
+                            "symbol": "000519",
+                            "sleeve": "WYCKOFF_STRUCTURAL_FIFTH_WATCH",
+                            "strategy_key": "WYCKOFF_ACCUMULATION",
+                            "score": 82.17,
+                            "return_20d": 14.2187,
+                            "mae_pct": -3.766,
+                            "sector_group": "先进制造",
+                        }
+                    ],
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(DailyPlanService, "WYCKOFF_STRUCTURAL_CAPACITY_SLOT_AUDIT_PATH", artifact)
+    monkeypatch.setattr(DailyPlanService, "WYCKOFF_STRUCTURAL_SHADOW_SOURCE_AUDIT_PATH", shadow_artifact)
+    service = DailyPlanService(db)
+    signal_date = date(2098, 3, 8)
+    db.add(
+        DailyPlanRunRecord(
+            run_id="wyckoff-fifth-watch-run",
+            trade_date=signal_date,
+            status="COMPLETED",
+            completed_steps_json=["STRATEGY_SCAN"],
+            summary_json={"signal_date": signal_date.isoformat(), "scan": {"selected": 0}},
+        )
+    )
+    db.flush()
+
+    plan = service.get(signal_date)
+    watch = plan["research_combo_summary"]["research_shadow_watch"]
+
+    assert plan["recommendations"] == []
+    assert plan["inactive_recommendations"] == []
+    assert watch["candidate_key"] == "WYCKOFF_STRUCTURAL_FIFTH_WATCH"
+    assert watch["status"] == "RESEARCH_SHADOW_ONLY"
+    assert watch["base_combo_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    assert watch["filter_label"] == "structural_wyckoff_only_all_sectors_all_routes_weak_base_structural"
+    assert watch["metrics"]["rows"] == 7
+    assert watch["metrics"]["average_return_20d_pct"] == pytest.approx(8.2122)
+    assert watch["rows"][0]["symbol"] == "000519"
+    assert watch["safe_to_trade"] is False
+    assert watch["forward_validation_eligible"] is False
+    assert watch["creates_trade_thesis"] is False
+    assert watch["creates_position"] is False
+    assert watch["places_order"] is False
+    assert watch["counts_as_formal_forward"] is False
+    assert watch["switch_daily_plan_current"] is False
+    assert watch["affects_candidate_ranking"] is False
+    assert watch["fills_capacity_slot"] is False
+    assert watch["can_confirm_buy"] is False
 
 
 def test_daily_plan_mature_outcome_feedback_suggests_sample_expansion():
@@ -12712,6 +13604,181 @@ def test_daily_plan_research_selection_preview_exposes_simulated_weak_repair_com
     assert "PAPER_COMBO_REVIEW_REQUIRED" in combo["blockers"]
 
 
+def test_daily_plan_research_selection_preview_prioritizes_trend_ex_cyclical_combo_package(
+    db, monkeypatch, tmp_path
+):
+    service = DailyPlanService(db)
+    primary_path = tmp_path / "trend_ex_cyclical_selected_audit_20260629.json"
+    backup_path = tmp_path / "trend_ex_cyclical_concentration_mitigation_20260629.json"
+    primary_path.write_text(
+        json.dumps(
+            {
+                "artifact": "TREND_EX_CYCLICAL_SELECTED_AUDIT",
+                "decision": "PRIMARY_150_90_PASSES_NUMERIC_GATES_BUT_CONCENTRATION_REVIEW_REQUIRED",
+                "primary_config": {"slots": 3, "base_cap": 3, "trend_cap": 2, "mode": "score"},
+                "primary_filter": {
+                    "min_rps_fast": 78,
+                    "min_sector_strength": 0.35,
+                    "max_price_position_60": 0.88,
+                    "min_smooth_momentum_25d_r2": 0.25,
+                },
+                "metrics": {
+                    "slots": 3,
+                    "selected_trades": 150,
+                    "signal_dates": 90,
+                    "years": 8,
+                    "date_win_rate_pct": 64.4444,
+                    "average_date_return_pct": 3.9056,
+                    "worst_date_return_pct": -5.8701,
+                    "trade_win_rate_pct": 61.3333,
+                    "average_trade_return_pct": 7.0302,
+                    "worst_trade_return_pct": -17.6103,
+                    "worst_mae_pct": -21.7522,
+                    "selected_by_sleeve": {
+                        "TREND_DEEP_GAP": 24,
+                        "WEAK_FILTERED": 47,
+                        "REPAIR_FILTERED": 51,
+                        "TREND_DEEP_MAIN": 15,
+                        "TREND_DEEP_EXTRA": 13,
+                    },
+                },
+                "concentration": {
+                    "flags": ["MAX_YEAR_SHARE_GE_45", "MANY_DATES_WITH_TWO_TREND"],
+                    "unique_symbols": 143,
+                    "repeated_symbol_count": 6,
+                    "max_symbol_repeat": 3,
+                    "max_year_share_pct": 48.6667,
+                    "max_quarter_share_pct": 22.0,
+                    "max_month_share_pct": 10.6667,
+                    "dates_with_two_trend_count": 13,
+                    "top_quarters": [{"key": "2025Q3", "count": 33}],
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    backup_path.write_text(
+        json.dumps(
+            {
+                "artifact": "TREND_EX_CYCLICAL_CONCENTRATION_MITIGATION",
+                "decision": "TARGET_FOUND_BUT_CONCENTRATION_REMAINS_BLOCKER",
+                "search_space": {
+                    "by_slots": {
+                        "4": {
+                            "best": {
+                                "filter": {
+                                    "min_rps_fast": 85,
+                                    "min_sector_strength": 0.42,
+                                    "max_price_position_60": 0.88,
+                                    "min_smooth_momentum_25d_r2": 0.4,
+                                },
+                                "config": {"slots": 4, "base_cap": 4, "trend_cap": 2, "mode": "score"},
+                                "metrics": {
+                                    "slots": 4,
+                                    "selected_trades": 157,
+                                    "signal_dates": 90,
+                                    "years": 8,
+                                    "date_win_rate_pct": 63.3333,
+                                    "average_date_return_pct": 3.1973,
+                                    "worst_date_return_pct": -4.4026,
+                                    "trade_win_rate_pct": 64.3312,
+                                    "average_trade_return_pct": 7.3314,
+                                    "worst_trade_return_pct": -17.6103,
+                                    "worst_mae_pct": -21.7522,
+                                    "selected_by_sleeve": {
+                                        "TREND_DEEP_GAP": 24,
+                                        "WEAK_FILTERED": 53,
+                                        "REPAIR_FILTERED": 60,
+                                        "TREND_DEEP_MAIN": 15,
+                                        "TREND_DEEP_EXTRA": 5,
+                                    },
+                                },
+                                "concentration": {
+                                    "flags": ["MAX_YEAR_SHARE_GE_45"],
+                                    "unique_symbols": 152,
+                                    "repeated_symbol_count": 4,
+                                    "max_symbol_repeat": 3,
+                                    "max_year_share_pct": 45.2229,
+                                    "max_quarter_share_pct": 15.9236,
+                                    "max_month_share_pct": 10.1911,
+                                    "dates_with_two_trend_count": 5,
+                                    "top_quarters": [{"key": "2025Q3", "count": 25}],
+                                },
+                            }
+                        }
+                    }
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(DailyPlanService, "TREND_EX_CYCLICAL_SELECTED_AUDIT_PATH", primary_path)
+    monkeypatch.setattr(DailyPlanService, "TREND_EX_CYCLICAL_CONCENTRATION_MITIGATION_PATH", backup_path)
+    monkeypatch.setattr(
+        DailyPlanService,
+        "REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS",
+        (primary_path, backup_path),
+    )
+    monkeypatch.setattr(
+        service,
+        "_daily_plan_research_fallback_candidate_rows",
+        lambda **_: {
+            "rows": [],
+            "route_regime": "WEAK",
+            "market_regime": "REPAIR",
+            "source_eligible": 0,
+            "scanned_symbols": 0,
+        },
+    )
+    monkeypatch.setattr(
+        service,
+        "_research_selection_maturity_gate",
+        lambda **_: {
+            "status": "BLOCKING_RESEARCH_SLEEVES",
+            "blocked_sleeves": ["DEFENSIVE_REPLACEMENT", "SECTOR_ROUTE"],
+            "effective_sleeve_limits": {"DEFENSIVE_REPLACEMENT": 0, "SECTOR_ROUTE": 0, "WEAK_REPAIR": 0},
+            "sleeves": [],
+        },
+    )
+    monkeypatch.setattr(service, "_fallback_intraday_actionability", lambda _trade_date, _rows: {})
+    monkeypatch.setattr(service, "_strategy_quality_gates", lambda: {})
+
+    preview = service.research_selection_downshift_preview(signal_date=date(2098, 3, 4), trade_date=date(2098, 3, 5))
+
+    candidates = preview["replacement_research_trial_candidates"]
+    assert [item["candidate_key"] for item in candidates[:2]] == [
+        "trend_ex_cyclical_combo_primary_150_90_v1",
+        "trend_ex_cyclical_combo_mitigation_157_90_v1",
+    ]
+    primary = preview["replacement_research_trial_candidate"]
+    assert primary["strategy_key"] == "COMBO_TREND_EX_CYCLICAL_RESEARCH"
+    assert primary["launch_scope"] == "RESEARCH_PAPER_ONLY"
+    assert primary["recommended_research_slots"] == 3
+    assert primary["max_research_slots"] == 3
+    assert primary["metrics"]["selected_sample_count"] == 150
+    assert primary["metrics"]["signal_date_count"] == 90
+    assert primary["metrics"]["average_date_return"] == 3.9056
+    assert primary["slot_review"]["selected_slot_review"]["gate"] == "PRIMARY_NUMERIC_PASS_CONCENTRATION_REVIEW"
+    assert primary["concentration_warning"]["max_year_share_pct"] == 48.6667
+    assert "CONCENTRATION_REVIEW_REQUIRED" in primary["blockers"]
+    assert "downgrade_if_max_year_share_stays_ge_45pct_without_new_diversifying_evidence" in primary[
+        "failure_conditions"
+    ]
+    assert primary["safe_to_trade"] is False
+    assert primary["forward_validation_eligible"] is False
+    assert primary["creates_trade_thesis"] is False
+    assert primary["creates_position"] is False
+    assert primary["places_order"] is False
+    assert primary["paper_review_plan"]["counts_as_formal_forward"] is False
+    backup = candidates[1]
+    assert backup["recommended_research_slots"] == 4
+    assert backup["metrics"]["selected_sample_count"] == 157
+    assert backup["slot_review"]["selected_slot_review"]["gate"] == "BACKUP_CONCENTRATION_MITIGATION_REVIEW"
+    assert backup["concentration_warning"]["dates_with_two_trend_count"] == 5
+
+
 def test_compact_daily_plan_research_downshift_preview_keeps_slot_and_source_summary():
     result = {
         "status": "COMPLETED",
@@ -13649,6 +14716,104 @@ def test_daily_plan_uses_research_fallback_when_regime_combo_has_no_strict_signa
         assert row.features_json["recommendation_tier"] == "RESEARCH_TRIAL"
         assert row.features_json["fallback_research_signal"] is True
         assert row.features_json["forward_validation_eligible"] is False
+
+
+def test_daily_plan_crash_keeps_research_scan_but_blocks_formal_trading(db, monkeypatch):
+    service = DailyPlanService(db)
+    signal_date = date(2098, 3, 6)
+    run = DailyPlanRunRecord(
+        run_id="crash-research-fallback-run",
+        trade_date=signal_date,
+        status="RUNNING",
+        completed_steps_json=[],
+        summary_json={},
+    )
+    db.add(run)
+    universe = SimpleNamespace(symbol="009946", name="暴跌研究级", industry_board="证券")
+    original_execute = service.db.execute
+
+    def fake_execute(statement, *args, **kwargs):
+        text = str(statement).lower()
+        if "symbol_universe" in text and ("join" in text or "daily_bars" in text):
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [universe]))
+        return original_execute(statement, *args, **kwargs)
+
+    monkeypatch.setattr(service.db, "execute", fake_execute)
+    frame = pd.DataFrame(
+        {
+            "trade_date": [signal_date],
+            "open": [10],
+            "high": [10.5],
+            "low": [9.8],
+            "close": [10],
+            "volume": [1_000_000],
+            "trade_status": ["TRADING"],
+            "is_st": [False],
+        }
+    )
+    context = replace(
+        service.engine.neutral_context("test"),
+        route_regime="WEAK",
+        market_breadth_60=0.25,
+        rps_fast=63,
+        rps_slow=68,
+        lowvol_rank=0.62,
+        sector_strength=0.58,
+        sector_group="金融地产",
+    )
+    monkeypatch.setattr(service.contexts, "build", lambda *_args, **_kwargs: SimpleNamespace(frame=frame, strategy_context=context))
+    monkeypatch.setattr(
+        service.market,
+        "calculate",
+        lambda _date: SimpleNamespace(
+            regime="CRASH",
+            evidence_json={"selection_route": {"route_regime": "WEAK", "breadth_60": 0.25}},
+            breadth=0.18,
+            limit_up_count=0,
+            limit_down_count=100,
+        ),
+    )
+    monkeypatch.setattr(service.market, "selection_route", lambda _date: {"route_regime": "WEAK", "breadth_60": 0.25})
+    monkeypatch.setattr(service.news, "selection_adjustments", lambda _symbols: {})
+    monkeypatch.setattr(
+        service,
+        "_prefilter_symbols_for_production",
+        lambda symbols, _date, _keys: (
+            symbols,
+            {"enabled": True, "source_eligible": len(symbols), "kept": len(symbols), "strategy_keys": ["WEAK_SUPPORT_RECLAIM"]},
+        ),
+    )
+    monkeypatch.setattr(
+        service,
+        "_strategy_quality_gates",
+        lambda: {
+            "WEAK_SUPPORT_RECLAIM": {
+                "strategy_status": "ACTIVE",
+                "walk_forward_status": "MANUAL_REVIEW_REQUIRED",
+                "shadow_gate": "PASSED",
+                "capital_gate_status": "CAPITAL_SAMPLE_PENDING",
+                "recent_capital_gate_status": "CAPITAL_SAMPLE_PENDING",
+            }
+        },
+    )
+    monkeypatch.setattr(service.engine, "analyze", lambda *_args, **_kwargs: [])
+
+    service._scan(run, signal_date)
+
+    rows = db.scalars(select(TradeThesisRecord).where(TradeThesisRecord.symbol == "009946")).all()
+    scan = run.summary_json["scan"]
+    assert scan["market_research_only"] is True
+    assert scan["market_block_reason"] == "CRASH"
+    assert scan["formal_trading_blocked"] is True
+    assert scan["production_strategy_keys"] == []
+    assert scan["production_recommendations"] == 0
+    assert scan["research_fallback_used"] is True
+    assert scan["selected"] == 1
+    assert scan["strategy_combo"]["market_blocked"] is True
+    assert scan["block_stage"] != "MARKET_GATE"
+    assert len(rows) == 1
+    assert rows[0].features_json["recommendation_tier"] == "RESEARCH_TRIAL"
+    assert rows[0].features_json["forward_validation_eligible"] is False
 
 
 def test_daily_plan_scan_explains_route_mismatch_for_production_strategy(db):
@@ -15963,8 +17128,22 @@ def test_cancelled_thesis_is_not_counted_as_active_recommendation(db):
 
 
 def test_only_new_business_routes_are_exposed():
-    paths = {route.path for route in create_app().routes}
+    paths: set[str] = set()
+    for route in create_app().routes:
+        if hasattr(route, "path"):
+            paths.add(route.path)
+        original_router = getattr(route, "original_router", None)
+        if original_router is not None:
+            paths.update(item.path for item in original_router.routes if hasattr(item, "path"))
     assert "/api/daily-plan/run" in paths
+    assert "/api/production-switch/preflight" in paths
+    assert "/api/production-switch/drill" in paths
+    assert "/api/production-switch/formal-forward-gap/refresh" in paths
+    assert "/api/production-switch/cleanup/archive" in paths
+    assert "/api/production-switch/acceptance/report" in paths
+    assert "/api/production-switch/full-audit" in paths
+    assert "/api/production-switch/handoff/summary" in paths
+    assert "/api/production-switch/completion/audit" in paths
     assert "/api/deep-analysis/run" in paths
     assert "/api/deep-analyses" in paths
     assert "/api/market-overview" in paths
@@ -16045,13 +17224,1690 @@ def test_get_daily_plan_uses_default_trade_date_on_weekend(db, monkeypatch):
     monkeypatch.setattr(
         DailyPlanService,
         "get",
-        lambda self, trade_date=None: calls.append(trade_date) or {"trade_date": trade_date},
+        lambda self, trade_date=None: calls.append(trade_date)
+        or {"trade_date": trade_date, "research_combo_summary": {}},
     )
 
     payload = get_daily_plan(db=db)
 
     assert payload["trade_date"] == date(2098, 3, 7)
+    assert (
+        payload["current_research_combo_candidate"]["candidate_key"]
+        == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    )
+    assert (
+        payload["research_combo_summary"]["current_research_combo_candidate"]["candidate_key"]
+        == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    )
+    assert (
+        payload["current_research_combo_candidate"]["superseded_candidate"]["candidate_key"]
+        == "trend_ex_cyclical_combo_remove_one_156_89_v1"
+    )
+    assert payload["current_research_combo_candidate"]["status"] == "PRODUCTION_CANDIDATE_GATED"
+    assert payload["current_research_combo_candidate"]["operating_mode"] == "PRODUCTION_CANDIDATE_GATED"
+    assert payload["current_research_combo_candidate"]["production_ready"] is False
+    assert payload["current_research_combo_candidate"]["production_promotion_gate"]["can_trade"] is False
+    assert payload["current_research_combo_candidate"]["safe_to_trade"] is False
+    assert payload["production_switch_preflight"]["status"] == "BLOCKED_FORMAL_PRODUCTION_SWITCH"
+    assert payload["production_switch_preflight"]["trade_date"] == "2098-03-07"
+    assert payload["production_switch_preflight"]["primary_candidate"]["candidate_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    assert payload["research_combo_summary"]["production_switch_preflight"]["status"] == "BLOCKED_FORMAL_PRODUCTION_SWITCH"
     assert calls == [date(2098, 3, 7)]
+
+
+def test_production_switch_preflight_blocks_formal_switch_but_keeps_cleanup_auditable(db, monkeypatch):
+    monkeypatch.setattr(
+        DailyPlanService,
+        "get",
+        lambda self, trade_date=None: {
+            "trade_date": trade_date,
+            "recommendations": [
+                {
+                    "symbol": "009901",
+                    "real_trade_gate": {
+                        "can_confirm_buy": False,
+                        "reason_code": "RESEARCH_TRIAL_BLOCKED",
+                        "reason": "研究级候选不能确认买入",
+                    },
+                }
+            ],
+            "research_combo_summary": {},
+        },
+    )
+
+    payload = production_switch_preflight(trade_date=date(2098, 3, 7), db=db)
+
+    assert payload["status"] == "BLOCKED_FORMAL_PRODUCTION_SWITCH"
+    assert payload["requested_mode"] == "PRODUCTION_REAL_TRADING"
+    assert payload["effective_mode"] == "PRODUCTION_CANDIDATE_GATED"
+    assert payload["production_candidate_ready"] is True
+    assert payload["production_ready"] is False
+    assert payload["formal_trading_enabled"] is False
+    assert payload["can_create_position"] is False
+    assert payload["can_place_order"] is False
+    assert payload["primary_candidate"]["candidate_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    assert payload["primary_candidate"]["launch_scope"] == "RESEARCH_PAPER_ONLY"
+    assert payload["real_trade_record_gate"]["recommendation_count"] == 1
+    assert payload["real_trade_record_gate"] == payload["daily_plan_confirmation_gate"]
+    assert payload["real_trade_record_gate"]["gate_scope"] == "REAL_TRADE_CONFIRMATION_ONLY"
+    assert payload["real_trade_record_gate"]["gate_role"] == "REAL_TRADE_RECORD_GATE"
+    assert payload["real_trade_record_gate"]["selection_authority"] == "STRATEGY_COMBO"
+    assert payload["real_trade_record_gate"]["candidate_selection_authority"] == "STRATEGY_COMBO"
+    assert payload["real_trade_record_gate"]["record_authority"] == "USER_MANUAL_REAL_FILL"
+    assert payload["real_trade_record_gate"]["affects_candidate_selection"] is False
+    assert payload["real_trade_record_gate"]["selection_blocking"] is False
+    assert payload["real_trade_record_gate"]["candidate_visibility_blocking"] is False
+    assert payload["real_trade_record_gate"]["blocks_recommendation"] is False
+    assert payload["real_trade_record_gate"]["blocks_candidate_selection"] is False
+    assert payload["real_trade_record_gate"]["blocks_candidate_visibility"] is False
+    assert payload["real_trade_record_gate"]["real_trade_record_blocking"] is True
+    assert payload["real_trade_record_gate"]["position_creation_blocking"] is True
+    assert payload["real_trade_record_gate"]["formally_confirmable_count"] == 0
+    assert payload["real_trade_record_gate"]["blocked_reason_codes"] == ["RESEARCH_TRIAL_BLOCKED"]
+    assert payload["production_switch_drill"]["status"] == "BLOCKED_FORMAL_SWITCH"
+    assert payload["production_switch_drill"]["current_candidate_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    assert payload["production_switch_drill"]["formally_confirmable_count"] == 0
+    assert payload["production_switch_drill"]["delete_allowed_count"] == 0
+    assert payload["production_switch_drill"]["all_trade_actions_blocked"] is True
+    assert payload["production_switch_drill"]["creates_order_or_position"] is False
+    assert payload["operation_actions"]["recommended"]["key"] == "generate_full_audit_bundle"
+    assert payload["operation_actions"]["recommended"]["endpoint"] == "POST /api/production-switch/full-audit"
+    secondary_keys = {item["key"] for item in payload["operation_actions"]["secondary"]}
+    assert {"refresh_preflight", "record_acceptance_report", "record_drill"}.issubset(secondary_keys)
+    assert payload["formal_forward_gap"]["research_only"] is True
+    assert payload["formal_forward_gap"]["counts_as_formal_forward"] is False
+    assert payload["formal_forward_gap"]["status"] in {
+        "FORMAL_FORWARD_STILL_MISSING",
+        "NO_DUE_MATURE_AUDIT",
+        "DUE_MATURE_AUDIT_UNREADABLE",
+    }
+    assert payload["cleanup_plan"]["status"] == "ARCHIVE_ONLY_NO_PHYSICAL_DELETE"
+    assert "trend_ex_cyclical_combo_primary_150_90_v1" in payload["cleanup_plan"]["archived_candidate_keys"]
+    assert payload["cleanup_plan"]["items"][0]["cleanup_action"] == "HIDE_FROM_PRIMARY_AND_KEEP_AUDIT"
+    assert payload["cleanup_plan"]["items"][0]["delete_allowed"] is False
+    assert payload["cleanup_plan"]["items"][0]["rollback_role"] == "AUDIT_AND_ROLLBACK_REFERENCE"
+    requirements = {item["key"]: item for item in payload["promotion_requirements"]}
+    assert requirements["historical_combo_evidence_present"]["status"] == "PASSED"
+    assert requirements["formal_forward_ready"]["status"] == "BLOCKED"
+    assert requirements["daily_plan_formally_confirmable_candidate"]["current_count"] == 0
+    assert requirements["formal_trade_actions_enabled"]["status"] == "BLOCKED"
+    acceptance = payload["production_switch_acceptance"]
+    acceptance_items = {item["key"]: item for item in acceptance["checklist"]}
+    assert acceptance["status"] == "FORMAL_PRODUCTION_BLOCKED"
+    assert acceptance["candidate_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    assert acceptance["creates_order_or_position"] is False
+    assert acceptance["cleanup_delete_allowed_count"] == 0
+    assert acceptance["all_trade_actions_blocked"] is True
+    assert acceptance_items["current_candidate_connected"]["status"] == "PASSED"
+    assert acceptance_items["research_only_boundary_enforced"]["status"] == "PASSED"
+    assert acceptance_items["old_combos_archived_no_delete"]["status"] == "PASSED"
+    assert acceptance_items["daily_plan_redundant_link_cleaned"]["status"] == "PASSED"
+    assert acceptance_items["formal_forward_evidence_ready"]["status"] == "BLOCKED"
+    assert acceptance_items["real_trade_record_gate_decoupled_from_selection"]["status"] == "PASSED"
+    assert acceptance_items["real_trade_record_gate_decoupled_from_selection"]["evidence_source"] == "real_trade_record_gate"
+    assert acceptance_items["real_trade_actions_enabled"]["status"] == "BLOCKED"
+    goal_matrix = payload["production_switch_goal_matrix"]
+    goal_items = {item["key"]: item for item in goal_matrix["items"]}
+    assert goal_matrix["status"] == "REAL_TRADING_BLOCKED_GOAL_PARTIALLY_COMPLETE"
+    assert goal_matrix["can_real_trade"] is False
+    assert goal_matrix["passed_count"] == 2
+    assert goal_matrix["blocked_count"] == 4
+    assert goal_items["force_formal_real_trading"]["status"] == "BLOCKED"
+    assert goal_items["promote_current_combo"]["status"] == "BLOCKED"
+    assert goal_items["archive_old_combos"]["status"] == "PASSED"
+    assert goal_items["delete_bad_combos"]["status"] == "BLOCKED"
+    assert goal_items["cleanup_redundant_links"]["status"] == "PASSED"
+    assert goal_items["disable_safety_production_switch_rules"]["status"] == "BLOCKED"
+    assert goal_items["disable_safety_production_switch_rules"]["evidence"]["auto_order_attempted"] is False
+    assert "PRODUCTION_READY_FALSE" in payload["reason_codes"]
+    assert "NO_FORMALLY_CONFIRMABLE_DAILY_PLAN_RECOMMENDATION" in payload["reason_codes"]
+    assert payload["next_action"] == "KEEP_PRODUCTION_CANDIDATE_GATED_AND_COLLECT_FORMAL_FORWARD_EVIDENCE"
+
+
+def test_production_switch_preflight_http_route_uses_gated_payload(db, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        DailyPlanService,
+        "get",
+        lambda self, trade_date=None: {
+            "trade_date": trade_date,
+            "recommendations": [
+                {
+                    "symbol": "009901",
+                    "real_trade_gate": {
+                        "can_confirm_buy": False,
+                        "reason_code": "FORMAL_FORWARD_GATE_BLOCKED",
+                        "reason": "该候选未通过正式前向门禁，不能确认买入",
+                    },
+                }
+            ],
+            "research_combo_summary": {},
+        },
+    )
+    completion_path = tmp_path / "production_switch_completion_audit_20260701.json"
+    completion_path.write_text(
+        json.dumps(
+            {
+                "artifact": "PRODUCTION_SWITCH_COMPLETION_AUDIT_20260701",
+                "trade_date": "2026-07-01",
+                "status": "GOAL_BLOCKED_BY_FORMAL_EVIDENCE_GATES",
+                "completion_ratio": {"passed": 3, "partial": 0, "blocked": 4, "total": 7},
+                "current_candidate_key": "trend_ex_cyclical_combo_context_source_163_93_v1",
+                "can_real_trade": False,
+                "blocked_keys": ["force_formal_real_trading", "promote_current_combo"],
+                "items": [{"key": "force_formal_real_trading", "status": "BLOCKED"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("app.api.routes_core_trading.PRODUCTION_SWITCH_COMPLETION_AUDIT_PATH", completion_path)
+    gap_probe_path = tmp_path / "production_switch_formal_forward_gap_probe_20260701.json"
+    gap_probe_path.write_text(
+        json.dumps(
+            {
+                "artifact": "PRODUCTION_SWITCH_FORMAL_FORWARD_GAP_PROBE_20260701",
+                "through_date": "2026-07-01",
+                "execute_backfill": True,
+                "backfill_status": "FAILED",
+                "target_symbols": ["000429"],
+                "target_dates": ["2026-07-01"],
+                "daily_bar_availability": {
+                    "status": "POST_CLOSE_SOURCE_EMPTY",
+                    "target_date_relation": "TODAY",
+                    "latest_target_date": "2026-07-01",
+                    "ready_after": "15:30",
+                    "next_retry_after": None,
+                    "wait_reason": "SOURCE_EMPTY_AFTER_CONSERVATIVE_PUBLISH_TIME",
+                    "counts_as_formal_forward": False,
+                },
+                "blockers": ["BACKFILL_SOURCE_ERROR", "TARGET_DAILY_BAR_MISSING"],
+                "trade_observation_gap": {
+                    "basis": "VALID_DAILY_BAR_OBSERVATION_COUNT",
+                    "blocked_count": 4,
+                    "minimum_missing_observations": 2,
+                    "maximum_missing_observations": 6,
+                },
+                "backfill_result": {
+                    "requested": 1,
+                    "completed": 0,
+                    "failed": 1,
+                    "inserted": 0,
+                    "range_fallback_attempted": 1,
+                    "range_fallback_completed": 0,
+                    "range_fallback_errors": [
+                        {
+                            "symbol": "000429",
+                            "error": "BaoStock returned no daily data for 000429 from 2026-07-01 to 2026-07-01",
+                        }
+                    ],
+                    "range_fallback_source_attempts": [
+                        {
+                            "symbol": "000429",
+                            "source": None,
+                            "attempts": [
+                                {"source": "BAOSTOCK", "returned": 0, "status": "ERROR"},
+                                {"source": "MOOTDX", "returned": 0, "status": "EMPTY"},
+                                {"source": "TICKFLOW", "returned": 0, "status": "EMPTY"},
+                            ],
+                        }
+                    ],
+                },
+                "errors": [{"symbol": "000429", "error": "BaoStock returned no missing recent daily rows"}],
+                "remaining_gap": [
+                    {
+                        "symbol": "000429",
+                        "name": "粤高速A",
+                        "signal_date": "2026-06-17",
+                        "latest_symbol_date_after": "2026-06-30",
+                        "observation_count": 8,
+                        "missing_observation_count": 2,
+                        "known_remaining_trade_date_count": 0,
+                        "known_remaining_trade_dates": [],
+                        "earliest_known_maturity_date": None,
+                        "maturity_status": "PENDING",
+                        "managed_exit_reason": "PENDING",
+                    }
+                ],
+                "next_action": "修复日线源登录/可用性后重跑定向补数。",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("app.api.routes_core_trading.PRODUCTION_SWITCH_FORMAL_FORWARD_GAP_PROBE_PATH", gap_probe_path)
+    app = create_app()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).get(
+            "/api/production-switch/preflight",
+            params={"trade_date": "2098-03-07"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["trade_date"] == "2098-03-07"
+    assert payload["requested_mode"] == "PRODUCTION_REAL_TRADING"
+    assert payload["effective_mode"] == "PRODUCTION_CANDIDATE_GATED"
+    assert payload["status"] == "BLOCKED_FORMAL_PRODUCTION_SWITCH"
+    assert payload["formal_switch_ready"] is False
+    assert payload["promotion_gate"]["can_trade"] is False
+    assert payload["daily_plan_confirmation_gate"]["formally_confirmable_count"] == 0
+    assert payload["daily_plan_confirmation_gate"]["gate_scope"] == "REAL_TRADE_CONFIRMATION_ONLY"
+    assert payload["daily_plan_confirmation_gate"]["selection_authority"] == "STRATEGY_COMBO"
+    assert payload["daily_plan_confirmation_gate"]["blocked_reason_codes"] == ["FORMAL_FORWARD_GATE_BLOCKED"]
+    assert payload["production_switch_drill"]["status"] == "BLOCKED_FORMAL_SWITCH"
+    assert payload["production_switch_drill"]["all_trade_actions_blocked"] is True
+    assert payload["production_switch_drill"]["artifact_path"] == "logs/production_switch_drill_audit_20260701.json"
+    assert payload["formal_forward_gap"]["counts_as_formal_forward"] is False
+    assert payload["formal_forward_gap"]["gap_probe"]["status"] == "FAILED"
+    assert payload["formal_forward_gap"]["gap_probe"]["target_symbols"] == ["000429"]
+    assert payload["formal_forward_gap"]["gap_probe"]["daily_bar_availability"]["status"] == "POST_CLOSE_SOURCE_EMPTY"
+    assert payload["formal_forward_gap"]["gap_probe"]["daily_bar_availability"]["target_date_relation"] == "TODAY"
+    assert "TARGET_DAILY_BAR_MISSING" in payload["formal_forward_gap"]["gap_probe"]["blockers"]
+    assert payload["formal_forward_gap"]["gap_probe"]["trade_observation_gap"]["blocked_count"] == 4
+    assert payload["formal_forward_gap"]["gap_probe"]["backfill_attempt"]["range_fallback_attempted"] == 1
+    assert payload["formal_forward_gap"]["gap_probe"]["backfill_attempt"]["range_fallback_completed"] == 0
+    assert payload["formal_forward_gap"]["gap_probe"]["backfill_attempt"]["range_fallback_errors"][0]["symbol"] == "000429"
+    assert payload["formal_forward_gap"]["gap_probe"]["backfill_attempt"]["attempted_sources"] == [
+        "BAOSTOCK",
+        "MOOTDX",
+        "TICKFLOW",
+    ]
+    assert payload["formal_forward_gap"]["gap_probe"]["backfill_attempt"]["all_known_sources_attempted"] is True
+    assert payload["formal_forward_gap"]["gap_probe"]["action_checklist"][0]["label"] == "确认交易日/数据源"
+    assert payload["formal_forward_gap"]["gap_probe"]["remaining_gap_preview"][0]["symbol"] == "000429"
+    assert payload["formal_forward_gap"]["gap_probe"]["remaining_gap_preview"][0]["missing_observation_count"] == 2
+    assert payload["formal_forward_gap"]["gap_probe"]["error_preview"][0]["symbol"] == "000429"
+    assert [item["key"] for item in payload["formal_forward_gap"]["gap_probe"]["action_checklist"]] == [
+        "repair_daily_bar_source",
+        "refresh_target_bars",
+        "rerun_due_mature_audit",
+    ]
+    assert payload["formal_forward_gap"]["gap_probe"]["action_checklist"][0]["status"] == "BLOCKED"
+    if payload["production_switch_full_audit"]:
+        assert "raw_preflight" not in payload["production_switch_full_audit"]
+        assert "summary" in payload["production_switch_full_audit"]
+    if payload["production_switch_handoff_summary"]:
+        assert payload["production_switch_handoff_summary"]["status"] == "HANDOFF_SUMMARY_AVAILABLE"
+        assert "artifact_path" in payload["production_switch_handoff_summary"]
+        assert "summary_preview" in payload["production_switch_handoff_summary"]
+        assert "raw_preflight" not in payload["production_switch_handoff_summary"]
+    assert payload["production_switch_completion_audit"]["status"] == "GOAL_BLOCKED_BY_FORMAL_EVIDENCE_GATES"
+    assert payload["production_switch_completion_audit"]["can_real_trade"] is False
+    assert payload["production_switch_completion_audit"]["completion_ratio"]["blocked"] == 4
+    assert payload["production_switch_completion_audit"]["blocked_keys"] == [
+        "force_formal_real_trading",
+        "promote_current_combo",
+    ]
+    assert "items" not in payload["production_switch_completion_audit"]
+    assert "raw_preflight" not in payload["production_switch_completion_audit"]
+    assert payload["production_switch_goal_matrix"]["can_real_trade"] is False
+    assert "force_formal_real_trading" in payload["production_switch_goal_matrix"]["blocked_keys"]
+    assert payload["production_switch_acceptance"]["status"] == "FORMAL_PRODUCTION_BLOCKED"
+    assert payload["production_switch_acceptance"]["blocked_keys"] == [
+        "formal_forward_evidence_ready",
+        "real_trade_actions_enabled",
+    ]
+    assert payload["production_switch_acceptance"]["cleanup_delete_allowed_count"] == 0
+    assert payload["cleanup_plan"]["status"] == "ARCHIVE_ONLY_NO_PHYSICAL_DELETE"
+    assert payload["cleanup_plan"]["items"][0]["status"] == "ARCHIVED_FROM_PRIMARY_PRODUCTION_FLOW"
+    assert payload["cleanup_plan"]["items"][0]["delete_allowed"] is False
+    assert any(item["key"] == "formal_forward_ready" for item in payload["promotion_requirements"])
+    assert payload["beginner_safe_note"].startswith("系统已进入生产候选预检")
+
+
+def test_production_switch_drill_http_route_writes_read_only_audit(db, monkeypatch):
+    monkeypatch.setattr(
+        DailyPlanService,
+        "get",
+        lambda self, trade_date=None: {
+            "trade_date": trade_date,
+            "recommendations": [],
+            "research_combo_summary": {},
+        },
+    )
+    calls = []
+
+    def fake_build_drill(*, trade_date, preflight):
+        calls.append((trade_date, preflight))
+        return {
+            "artifact": "PRODUCTION_SWITCH_DRILL_AUDIT_20260701",
+            "trade_date": trade_date.isoformat(),
+            "status": preflight["status"],
+            "drill_result": preflight["production_switch_drill"]["status"],
+            "formal_switch_ready": False,
+            "primary_candidate": preflight["primary_candidate"],
+            "confirmation_gate": preflight["daily_plan_confirmation_gate"],
+            "safety_assertions": {
+                "broker_connection_attempted": False,
+                "auto_order_attempted": False,
+                "position_created_by_drill": False,
+                "all_trade_actions_blocked": True,
+            },
+            "raw_preflight": preflight,
+        }
+
+    monkeypatch.setattr("app.api.routes_core_trading.build_production_switch_drill_audit", fake_build_drill)
+    app = create_app()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).post(
+            "/api/production-switch/drill",
+            params={"trade_date": "2098-03-07"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert len(calls) == 1
+    assert calls[0][0] == date(2098, 3, 7)
+    assert calls[0][1]["status"] == "BLOCKED_FORMAL_PRODUCTION_SWITCH"
+    assert payload["artifact"] == "PRODUCTION_SWITCH_DRILL_AUDIT_20260701"
+    assert payload["drill_result"] == "BLOCKED_FORMAL_SWITCH"
+    assert payload["confirmation_gate"]["gate_scope"] == "REAL_TRADE_CONFIRMATION_ONLY"
+    assert payload["safety_assertions"]["auto_order_attempted"] is False
+    assert payload["safety_assertions"]["position_created_by_drill"] is False
+    assert payload["safety_assertions"]["all_trade_actions_blocked"] is True
+
+
+def test_refresh_production_switch_formal_forward_gap_runs_research_only_audit(db, monkeypatch):
+    monkeypatch.setattr(
+        DailyPlanService,
+        "get",
+        lambda self, trade_date=None: {
+            "trade_date": trade_date,
+            "recommendations": [],
+            "research_combo_summary": {},
+        },
+    )
+    calls = []
+
+    def fake_post_ready_retry(*, through_date):
+        calls.append(through_date)
+        return {
+            "artifact": "PRODUCTION_SWITCH_POST_READY_RETRY_20260701",
+            "through_date": through_date.isoformat(),
+            "status": "WAITING_FOR_DAILY_BAR_READY",
+            "gap_probe_status": "DEFERRED_UNTIL_DAILY_BAR_READY",
+            "can_real_trade": False,
+            "formal_switch_ready": False,
+            "daily_bar_availability": {"status": "INTRADAY_NOT_FINAL"},
+            "retry_plan": {
+                "status": "SCHEDULED_AFTER_DAILY_BAR_READY",
+                "scheduled_after": "2098-03-07T15:30:00",
+                "command": "python scripts/production_switch_post_ready_retry.py --through-date 2098-03-07",
+                "creates_order_or_position": False,
+            },
+            "gap_probe": {
+                "artifact": "PRODUCTION_SWITCH_FORMAL_FORWARD_GAP_PROBE_20260701",
+                "backfill_status": "DEFERRED_UNTIL_DAILY_BAR_READY",
+                "counts_as_formal_forward": False,
+            },
+            "due_mature_audit": {
+                "artifact": "RESEARCH_DUE_MATURE_AUDIT_20260629",
+                "summary": {
+                    "after_status_counts": {"PENDING": 4},
+                    "matured_due_count": 0,
+                },
+            },
+            "full_audit": {"artifact": "PRODUCTION_SWITCH_FULL_AUDIT_20260701"},
+            "completion_audit": {"artifact": "PRODUCTION_SWITCH_COMPLETION_AUDIT_20260701"},
+        }
+
+    monkeypatch.setattr("app.api.routes_core_trading.build_production_switch_post_ready_retry", fake_post_ready_retry)
+    app = create_app()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).post(
+            "/api/production-switch/formal-forward-gap/refresh",
+            params={"through_date": "2098-03-07"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert calls == [date(2098, 3, 7)]
+    assert payload["status"] == "FORMAL_FORWARD_GAP_RETRY_RECORDED"
+    assert payload["retry"]["status"] == "WAITING_FOR_DAILY_BAR_READY"
+    assert payload["retry"]["retry_plan"]["scheduled_after"] == "2098-03-07T15:30:00"
+    assert payload["retry"]["retry_plan"]["creates_order_or_position"] is False
+    assert payload["gap_probe"]["backfill_status"] == "DEFERRED_UNTIL_DAILY_BAR_READY"
+    assert payload["audit"]["summary"]["matured_due_count"] == 0
+    assert payload["full_audit"]["artifact"] == "PRODUCTION_SWITCH_FULL_AUDIT_20260701"
+    assert payload["completion_audit"]["artifact"] == "PRODUCTION_SWITCH_COMPLETION_AUDIT_20260701"
+    assert payload["safety_boundary"] == {
+        "research_only": True,
+        "backfill_missing": False,
+        "creates_order_or_position": False,
+        "counts_as_formal_forward": False,
+    }
+    assert payload["formal_forward_gap"]["counts_as_formal_forward"] is False
+    assert payload["raw_preflight"]["status"] == "BLOCKED_FORMAL_PRODUCTION_SWITCH"
+
+
+def test_daily_plan_fast_mode_avoids_slow_position_list(db, monkeypatch):
+    monkeypatch.setattr(
+        "app.api.routes_core_trading._strategy_workbench_daily_plan_bridge_fast",
+        lambda db: {
+            "daily_plan_combo": {
+                "run_id": "fast-run",
+                "trade_date": "2098-03-07",
+                "signal_date": "2098-03-06",
+                "status": "RESEARCH_COMBO_RUNNING",
+            },
+            "trial_recommendations": [{"symbol": "000001", "name": "平安银行"}],
+            "sample_acquisition_plan": {},
+            "mature_preview": {},
+            "iteration_backlog": [],
+        },
+    )
+    monkeypatch.setattr(
+        "app.api.routes_core_trading._production_switch_preflight_payload",
+        lambda **kwargs: {"status": "BLOCKED_FORMAL_PRODUCTION_SWITCH", "promotion_gate": {"can_trade": False}},
+    )
+
+    def fail_position_list(self):
+        raise AssertionError("fast daily-plan must not call slow PortfolioService.list")
+
+    monkeypatch.setattr(PortfolioService, "list", fail_position_list)
+    app = create_app()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).get("/api/daily-plan")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["fast_mode"] is True
+    assert payload["recommendations"][0]["symbol"] == "000001"
+    assert payload["positions"] == []
+    assert payload["positions_summary"]["status"] == "FAST_MODE_DEFERRED"
+    assert payload["production_switch_preflight"]["promotion_gate"]["can_trade"] is False
+
+
+def test_strategy_research_summary_defaults_to_fast_mode(db, monkeypatch):
+    monkeypatch.setattr(
+        "app.api.routes_core_trading._strategy_workbench_daily_plan_bridge_fast",
+        lambda db: {
+            "daily_plan_combo": {
+                "status": "RESEARCH_COMBO_RUNNING",
+                "readiness": "RUNNING_RESEARCH_TRIAL",
+                "recommended_action": "WAIT_FOR_PENDING_TRIAL_MATURITY",
+            },
+            "current_research_combo_candidate": {"candidate_key": "combo-fast"},
+        },
+    )
+
+    def fail_summary(self):
+        raise AssertionError("fast strategy summary must not call slow strategy_research_summary")
+
+    monkeypatch.setattr(ResearchWorkspaceService, "strategy_research_summary", fail_summary)
+    app = create_app()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).get("/api/strategy-research?summary=true&refresh=false")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload[0]["fast_mode"] is True
+    assert payload[0]["strategy_key"] == "PRODUCTION_SWITCH_CURRENT_CANDIDATE"
+    assert payload[0]["current_research_combo_candidate"]["candidate_key"] == "combo-fast"
+
+
+def test_rework_experiment_plan_defaults_to_fast_mode(db, monkeypatch):
+    monkeypatch.setattr(
+        "app.api.routes_core_trading._strategy_workbench_daily_plan_bridge_fast",
+        lambda db: {
+            "daily_plan_combo": {
+                "trade_date": "2098-03-07",
+                "status": "RESEARCH_COMBO_RUNNING",
+                "recommended_action": "WAIT_FOR_PENDING_TRIAL_MATURITY",
+                "mature_execution_status": "WAITING_FOR_REVIEW_DATE",
+                "mature_execution_primary_action": "WAIT_UNTIL_NEXT_REVIEW_DATE",
+                "mature_execution_can_execute_now": False,
+                "mature_samples": 0,
+                "pending_samples": 4,
+                "next_review_date": "2098-03-08",
+            },
+            "mature_preview": {"preview_count": 4, "next_review_date": "2098-03-08"},
+        },
+    )
+
+    def fail_snapshot(db, service):
+        raise AssertionError("fast rework plan must not call slow combo snapshot")
+
+    monkeypatch.setattr("app.api.routes_core_trading._daily_plan_research_combo_snapshot", fail_snapshot)
+    app = create_app()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).get("/api/strategy-research/rework-experiment-plan")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["fast_mode"] is True
+    assert payload["status"] == "FAST_MODE_READY"
+    assert payload["pending"] == 4
+    assert payload["mature_execution_plan"]["can_execute_now"] is False
+    assert payload["safe_to_trade"] is False
+
+
+def test_production_switch_cleanup_archive_records_no_delete_audit(db, monkeypatch):
+    monkeypatch.setattr(
+        DailyPlanService,
+        "get",
+        lambda self, trade_date=None: {
+            "trade_date": trade_date,
+            "recommendations": [],
+            "research_combo_summary": {},
+        },
+    )
+    calls = []
+
+    def fake_cleanup_audit(*, preflight):
+        calls.append(preflight)
+        cleanup_plan = preflight["cleanup_plan"]
+        return {
+            "artifact": "PRODUCTION_CLEANUP_ARCHIVE_AUDIT_20260701",
+            "status": "ARCHIVE_APPLIED_PRIMARY_FLOW_ONLY",
+            "archived_candidate_keys": cleanup_plan["archived_candidate_keys"],
+            "delete_allowed_count": 0,
+            "physical_delete_performed": False,
+            "database_delete_performed": False,
+            "rewrote_research_evidence": False,
+            "rollback_supported": True,
+            "items": cleanup_plan["items"],
+        }
+
+    monkeypatch.setattr("app.api.routes_core_trading._production_cleanup_archive_audit", fake_cleanup_audit)
+    app = create_app()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).post(
+            "/api/production-switch/cleanup/archive",
+            params={"trade_date": "2098-03-07"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert calls and calls[0]["cleanup_plan"]["status"] == "ARCHIVE_ONLY_NO_PHYSICAL_DELETE"
+    assert payload["status"] == "PRODUCTION_CLEANUP_ARCHIVE_RECORDED"
+    assert payload["audit"]["delete_allowed_count"] == 0
+    assert payload["audit"]["physical_delete_performed"] is False
+    assert payload["audit"]["database_delete_performed"] is False
+    assert payload["audit"]["rewrote_research_evidence"] is False
+    assert payload["safety_boundary"]["rollback_supported"] is True
+    assert "trend_ex_cyclical_combo_primary_150_90_v1" in payload["cleanup_plan"]["archived_candidate_keys"]
+
+
+def test_production_switch_acceptance_report_records_read_only_artifact(db, monkeypatch):
+    monkeypatch.setattr(
+        DailyPlanService,
+        "get",
+        lambda self, trade_date=None: {
+            "trade_date": trade_date,
+            "recommendations": [],
+            "research_combo_summary": {},
+        },
+    )
+    calls = []
+
+    def fake_acceptance_artifact(*, preflight):
+        calls.append(preflight)
+        acceptance = preflight["production_switch_acceptance"]
+        return {
+            "artifact": "PRODUCTION_SWITCH_ACCEPTANCE_REPORT_20260701",
+            "status": acceptance["status"],
+            "candidate_key": acceptance["candidate_key"],
+            "accepted_count": acceptance["accepted_count"],
+            "blocked_count": acceptance["blocked_count"],
+            "blocked_keys": acceptance["blocked_keys"],
+            "cleanup_delete_allowed_count": acceptance["cleanup_delete_allowed_count"],
+            "creates_order_or_position": False,
+            "broker_connection_attempted": False,
+            "auto_order_attempted": False,
+            "database_delete_performed": False,
+            "rewrote_research_evidence": False,
+        }
+
+    monkeypatch.setattr("app.api.routes_core_trading._production_switch_acceptance_artifact", fake_acceptance_artifact)
+    app = create_app()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).post(
+            "/api/production-switch/acceptance/report",
+            params={"trade_date": "2098-03-07"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert calls and calls[0]["production_switch_acceptance"]["status"] == "FORMAL_PRODUCTION_BLOCKED"
+    assert payload["status"] == "PRODUCTION_SWITCH_ACCEPTANCE_RECORDED"
+    assert payload["report"]["artifact"] == "PRODUCTION_SWITCH_ACCEPTANCE_REPORT_20260701"
+    assert payload["report"]["candidate_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    assert payload["report"]["blocked_keys"] == [
+        "formal_forward_evidence_ready",
+        "real_trade_actions_enabled",
+    ]
+    assert payload["report"]["cleanup_delete_allowed_count"] == 0
+    assert payload["safety_boundary"] == {
+        "broker_connection_attempted": False,
+        "auto_order_attempted": False,
+        "creates_order_or_position": False,
+        "database_delete_performed": False,
+        "rewrote_research_evidence": False,
+        "formal_forward_counts_from_research": False,
+    }
+    assert payload["raw_preflight"]["status"] == "BLOCKED_FORMAL_PRODUCTION_SWITCH"
+
+
+def test_production_switch_full_audit_http_route_records_bundle(db, monkeypatch):
+    monkeypatch.setattr(
+        DailyPlanService,
+        "get",
+        lambda self, trade_date=None: {
+            "trade_date": trade_date,
+            "recommendations": [],
+            "research_combo_summary": {},
+        },
+    )
+    calls = []
+
+    def fake_full_audit(*, trade_date, preflight, output):
+        calls.append((trade_date, preflight, output))
+        return {
+            "artifact": "PRODUCTION_SWITCH_FULL_AUDIT_20260701",
+            "trade_date": trade_date.isoformat(),
+            "status": "FORMAL_PRODUCTION_BLOCKED",
+            "candidate_key": preflight["primary_candidate"]["candidate_key"],
+            "formal_switch_ready": False,
+            "blocked_keys": preflight["production_switch_acceptance"]["blocked_keys"],
+            "summary": {
+                "formally_confirmable_count": preflight["daily_plan_confirmation_gate"]["formally_confirmable_count"],
+                "cleanup_delete_allowed_count": 0,
+            },
+            "safety_assertions": {
+                "trade_actions_blocked": True,
+                "order_created": False,
+                "position_created": False,
+                "database_delete_performed": False,
+            },
+        }
+
+    monkeypatch.setattr("app.api.routes_core_trading.build_production_switch_full_audit", fake_full_audit)
+    app = create_app()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).post(
+            "/api/production-switch/full-audit",
+            params={"trade_date": "2098-03-07"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert calls and calls[0][0] == date(2098, 3, 7)
+    assert calls[0][1]["production_switch_acceptance"]["status"] == "FORMAL_PRODUCTION_BLOCKED"
+    assert payload["status"] == "PRODUCTION_SWITCH_FULL_AUDIT_RECORDED"
+    assert payload["audit"]["artifact"] == "PRODUCTION_SWITCH_FULL_AUDIT_20260701"
+    assert payload["audit"]["candidate_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    assert payload["audit"]["blocked_keys"] == [
+        "formal_forward_evidence_ready",
+        "real_trade_actions_enabled",
+    ]
+    assert payload["audit"]["summary"]["formally_confirmable_count"] == 0
+    assert payload["audit"]["summary"]["cleanup_delete_allowed_count"] == 0
+    assert "production_switch_full_audit" in payload["raw_preflight"]
+    assert payload["safety_boundary"] == {
+        "broker_connection_attempted": False,
+        "auto_order_attempted": False,
+        "creates_order_or_position": False,
+        "database_delete_performed": False,
+        "rewrote_research_evidence": False,
+        "formal_forward_counts_from_research": False,
+    }
+    assert payload["raw_preflight"]["status"] == "BLOCKED_FORMAL_PRODUCTION_SWITCH"
+
+
+def test_production_switch_handoff_summary_http_route_records_markdown(db, monkeypatch):
+    monkeypatch.setattr(
+        DailyPlanService,
+        "get",
+        lambda self, trade_date=None: {
+            "trade_date": trade_date,
+            "recommendations": [],
+            "research_combo_summary": {},
+        },
+    )
+    calls = []
+
+    def fake_full_audit(*, trade_date, preflight, output):
+        artifact = {
+            "artifact": "PRODUCTION_SWITCH_FULL_AUDIT_20260701",
+            "trade_date": trade_date.isoformat(),
+            "status": "FORMAL_PRODUCTION_BLOCKED",
+            "candidate_key": preflight["primary_candidate"]["candidate_key"],
+            "formal_switch_ready": False,
+            "blocked_keys": preflight["production_switch_acceptance"]["blocked_keys"],
+            "summary": {
+                "recommendation_count": 0,
+                "formally_confirmable_count": 0,
+                "archived_research_candidate_count": 3,
+                "cleanup_delete_allowed_count": 0,
+                "matured_due_count": 0,
+                "pending_due_count": 4,
+            },
+            "safety_assertions": {
+                "broker_connection_attempted": False,
+                "auto_order_attempted": False,
+                "order_created": False,
+                "position_created": False,
+                "database_delete_performed": False,
+                "research_evidence_rewritten": False,
+                "paper_or_replay_relabelled_as_formal_forward": False,
+                "trade_actions_blocked": True,
+            },
+            "artifacts": {"full_audit": str(output)},
+            "raw_preflight": preflight,
+        }
+        calls.append(("audit", trade_date, preflight, output))
+        return artifact
+
+    def fake_handoff_summary(*, trade_date, full_audit, output):
+        calls.append(("summary", trade_date, full_audit, output))
+        return "# 生产切换交接摘要 2098-03-07\n\n- 是否可真实交易：否\n"
+
+    monkeypatch.setattr("app.api.routes_core_trading.build_production_switch_full_audit", fake_full_audit)
+    monkeypatch.setattr("app.api.routes_core_trading.build_production_switch_handoff_summary", fake_handoff_summary)
+    app = create_app()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).post(
+            "/api/production-switch/handoff/summary",
+            params={"trade_date": "2098-03-07"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert [call[0] for call in calls] == ["audit", "summary"]
+    assert payload["status"] == "PRODUCTION_SWITCH_HANDOFF_SUMMARY_RECORDED"
+    assert payload["audit"]["status"] == "FORMAL_PRODUCTION_BLOCKED"
+    assert payload["artifact_path"].endswith("production_switch_handoff_summary_20260701.md")
+    assert payload["summary_preview"][0] == "# 生产切换交接摘要 2098-03-07"
+    assert payload["raw_preflight"]["status"] == "BLOCKED_FORMAL_PRODUCTION_SWITCH"
+    assert payload["safety_boundary"] == {
+        "broker_connection_attempted": False,
+        "auto_order_attempted": False,
+        "creates_order_or_position": False,
+        "database_delete_performed": False,
+        "rewrote_research_evidence": False,
+        "formal_forward_counts_from_research": False,
+    }
+
+
+def test_production_switch_completion_audit_http_route_records_goal_audit(db, monkeypatch):
+    monkeypatch.setattr(
+        DailyPlanService,
+        "get",
+        lambda self, trade_date=None: {
+            "trade_date": trade_date,
+            "recommendations": [],
+            "research_combo_summary": {},
+        },
+    )
+    calls = []
+
+    def fake_full_audit(*, trade_date, preflight, output):
+        artifact = {
+            "artifact": "PRODUCTION_SWITCH_FULL_AUDIT_20260701",
+            "trade_date": trade_date.isoformat(),
+            "status": "FORMAL_PRODUCTION_BLOCKED",
+            "candidate_key": preflight["primary_candidate"]["candidate_key"],
+            "formal_switch_ready": False,
+            "summary": {
+                "formally_confirmable_count": 0,
+                "archived_research_candidate_count": 3,
+                "cleanup_delete_allowed_count": 0,
+            },
+            "safety_assertions": {"trade_actions_blocked": True},
+            "raw_preflight": preflight,
+        }
+        calls.append(("audit", trade_date, preflight, output))
+        return artifact
+
+    def fake_completion_audit(*, trade_date, full_audit, handoff_output, output):
+        calls.append(("completion", trade_date, full_audit, handoff_output, output))
+        return {
+            "artifact": "PRODUCTION_SWITCH_COMPLETION_AUDIT_20260701",
+            "trade_date": trade_date.isoformat(),
+            "status": "GOAL_BLOCKED_BY_FORMAL_EVIDENCE_GATES",
+            "completion_ratio": {"passed": 2, "partial": 0, "blocked": 5, "total": 7},
+            "can_real_trade": False,
+            "blocked_keys": ["force_formal_real_trading", "promote_current_combo"],
+            "items": [],
+        }
+
+    monkeypatch.setattr("app.api.routes_core_trading.build_production_switch_full_audit", fake_full_audit)
+    monkeypatch.setattr("app.api.routes_core_trading.build_production_switch_completion_audit", fake_completion_audit)
+    app = create_app()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).post(
+            "/api/production-switch/completion/audit",
+            params={"trade_date": "2098-03-07"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert [call[0] for call in calls] == ["audit", "completion"]
+    assert payload["status"] == "PRODUCTION_SWITCH_COMPLETION_AUDIT_RECORDED"
+    assert payload["completion_audit"]["status"] == "GOAL_BLOCKED_BY_FORMAL_EVIDENCE_GATES"
+    assert payload["completion_audit"]["can_real_trade"] is False
+    assert payload["completion_audit"]["completion_ratio"]["blocked"] == 5
+    assert payload["raw_preflight"]["status"] == "BLOCKED_FORMAL_PRODUCTION_SWITCH"
+    assert payload["safety_boundary"] == {
+        "broker_connection_attempted": False,
+        "auto_order_attempted": False,
+        "creates_order_or_position": False,
+        "database_delete_performed": False,
+        "rewrote_research_evidence": False,
+        "formal_forward_counts_from_research": False,
+    }
+
+
+def test_production_switch_drill_audit_writes_read_only_blocked_artifact(tmp_path):
+    preflight = {
+        "requested_mode": "PRODUCTION_REAL_TRADING",
+        "effective_mode": "PRODUCTION_CANDIDATE_GATED",
+        "status": "BLOCKED_FORMAL_PRODUCTION_SWITCH",
+        "formal_switch_ready": False,
+        "formal_trading_enabled": False,
+        "can_create_position": False,
+        "can_place_order": False,
+        "primary_candidate": {
+            "candidate_key": "trend_ex_cyclical_combo_context_source_163_93_v1",
+            "status": "PRODUCTION_CANDIDATE_GATED",
+            "launch_scope": "RESEARCH_PAPER_ONLY",
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "metrics": {"selected_sample_count": 163, "signal_date_count": 93},
+            "audit_artifact": "logs/daily_plan_research_surface_trend_ex_cyclical_combo_20260630.json",
+            "pivot_audit_artifact": "logs/trend_ex_cyclical_156_89_context_pivot_audit_20260630.json",
+        },
+        "daily_plan_confirmation_gate": {
+            "gate_scope": "REAL_TRADE_CONFIRMATION_ONLY",
+            "selection_authority": "STRATEGY_COMBO",
+            "execution_authority": "PORTFOLIO_CONFIRM_BUY_GATE",
+            "affects_candidate_selection": False,
+            "recommendation_count": 1,
+            "formally_confirmable_count": 0,
+            "blocked_count": 1,
+            "blocked_reason_codes": ["RESEARCH_TRIAL_BLOCKED"],
+        },
+        "real_trade_record_gate": {
+            "gate_scope": "REAL_TRADE_CONFIRMATION_ONLY",
+            "gate_role": "REAL_TRADE_RECORD_GATE",
+            "selection_authority": "STRATEGY_COMBO",
+            "candidate_selection_authority": "STRATEGY_COMBO",
+            "execution_authority": "PORTFOLIO_CONFIRM_BUY_GATE",
+            "record_authority": "USER_MANUAL_REAL_FILL",
+            "affects_candidate_selection": False,
+            "blocks_recommendation": False,
+            "blocks_candidate_selection": False,
+            "blocks_candidate_visibility": False,
+            "recommendation_count": 1,
+            "formally_confirmable_count": 0,
+            "blocked_count": 1,
+            "blocked_reason_codes": ["RESEARCH_TRIAL_BLOCKED"],
+        },
+        "promotion_gate": {
+            "status": "BLOCKED_FORMAL_GATE",
+            "can_trade": False,
+            "can_create_position": False,
+            "can_place_order": False,
+            "hard_checks": {"formal_forward_ready": False, "auto_order_disabled": True},
+            "blockers": ["formal_forward_ready"],
+            "evidence_blockers": ["PAPER_COMBO_REVIEW_REQUIRED"],
+        },
+        "cleanup_plan": {
+            "status": "ARCHIVE_ONLY_NO_PHYSICAL_DELETE",
+            "archived_research_candidate_count": 3,
+            "archived_candidate_keys": [
+                "trend_ex_cyclical_combo_remove_one_156_89_v1",
+                "trend_ex_cyclical_combo_mitigation_157_90_v1",
+                "trend_ex_cyclical_combo_primary_150_90_v1",
+            ],
+            "items": [
+                {
+                    "candidate_key": "trend_ex_cyclical_combo_primary_150_90_v1",
+                    "delete_allowed": False,
+                }
+            ],
+        },
+        "reason_codes": ["formal_forward_ready", "PRODUCTION_READY_FALSE"],
+        "next_action": "KEEP_PRODUCTION_CANDIDATE_GATED_AND_COLLECT_FORMAL_FORWARD_EVIDENCE",
+        "beginner_safe_note": "系统已进入生产候选预检；当前不会自动下单。",
+    }
+    output = tmp_path / "production_switch_drill.json"
+
+    artifact = build_production_switch_drill_audit(
+        trade_date=date(2098, 3, 7),
+        preflight=preflight,
+        output=output,
+    )
+
+    assert output.exists()
+    saved = json.loads(output.read_text(encoding="utf-8"))
+    assert saved == artifact
+    assert artifact["drill_result"] == "BLOCKED_FORMAL_SWITCH"
+    assert artifact["primary_candidate"]["candidate_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    assert artifact["real_trade_record_gate"]["selection_authority"] == "STRATEGY_COMBO"
+    assert artifact["real_trade_record_gate"]["candidate_selection_authority"] == "STRATEGY_COMBO"
+    assert artifact["real_trade_record_gate"]["blocks_candidate_selection"] is False
+    assert artifact["real_trade_record_gate"]["formally_confirmable_count"] == 0
+    assert artifact["confirmation_gate"]["deprecated_alias_for"] == "real_trade_record_gate"
+    assert artifact["cleanup_audit"]["delete_allowed_count"] == 0
+    assert artifact["safety_assertions"]["all_trade_actions_blocked"] is True
+    assert artifact["safety_assertions"]["auto_order_attempted"] is False
+    assert artifact["safety_assertions"]["position_created_by_drill"] is False
+
+
+def test_production_switch_acceptance_artifact_writes_report_without_side_effects(tmp_path):
+    preflight = {
+        "trade_date": "2098-03-07",
+        "requested_mode": "PRODUCTION_REAL_TRADING",
+        "effective_mode": "PRODUCTION_CANDIDATE_GATED",
+        "status": "BLOCKED_FORMAL_PRODUCTION_SWITCH",
+        "formal_switch_ready": False,
+        "production_candidate_ready": True,
+        "production_ready": False,
+        "formal_trading_enabled": False,
+        "can_create_position": False,
+        "can_place_order": False,
+        "next_action": "KEEP_PRODUCTION_CANDIDATE_GATED_AND_COLLECT_FORMAL_FORWARD_EVIDENCE",
+        "primary_candidate": {
+            "candidate_key": "trend_ex_cyclical_combo_context_source_163_93_v1",
+            "launch_scope": "RESEARCH_PAPER_ONLY",
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+        },
+        "formal_forward_gap": {
+            "status": "FORMAL_FORWARD_STILL_MISSING",
+            "counts_as_formal_forward": False,
+            "matured_due_count": 0,
+        },
+        "daily_plan_confirmation_gate": {
+            "formally_confirmable_count": 0,
+        },
+        "real_trade_record_gate": {
+            "candidate_selection_authority": "STRATEGY_COMBO",
+            "record_authority": "USER_MANUAL_REAL_FILL",
+            "blocks_candidate_selection": False,
+            "blocks_candidate_visibility": False,
+            "formally_confirmable_count": 0,
+        },
+        "cleanup_plan": {
+            "status": "ARCHIVE_ONLY_NO_PHYSICAL_DELETE",
+            "archived_research_candidate_count": 3,
+            "items": [{"candidate_key": "old", "delete_allowed": False}],
+        },
+        "production_switch_drill": {
+            "all_trade_actions_blocked": True,
+        },
+    }
+    preflight["production_switch_acceptance"] = _production_switch_acceptance_report(preflight)
+    output = tmp_path / "production_switch_acceptance.json"
+
+    artifact = _production_switch_acceptance_artifact(preflight=preflight, output=output)
+    loaded = json.loads(output.read_text(encoding="utf-8"))
+
+    assert artifact == loaded
+    assert artifact["artifact"] == "PRODUCTION_SWITCH_ACCEPTANCE_REPORT_20260701"
+    assert artifact["status"] == "FORMAL_PRODUCTION_BLOCKED"
+    assert artifact["candidate_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    assert artifact["accepted_count"] == 5
+    assert artifact["blocked_count"] == 2
+    assert artifact["blocked_keys"] == [
+        "formal_forward_evidence_ready",
+        "real_trade_actions_enabled",
+    ]
+    assert artifact["cleanup_delete_allowed_count"] == 0
+    assert artifact["all_trade_actions_blocked"] is True
+    assert artifact["creates_order_or_position"] is False
+    assert artifact["broker_connection_attempted"] is False
+    assert artifact["auto_order_attempted"] is False
+    assert artifact["position_created_by_report"] is False
+    assert artifact["database_delete_performed"] is False
+    assert artifact["rewrote_research_evidence"] is False
+    assert artifact["formal_forward_counts_from_research"] is False
+
+
+def test_production_switch_acceptance_report_script_uses_same_artifact_builder(tmp_path):
+    preflight = {
+        "trade_date": "2098-03-07",
+        "requested_mode": "PRODUCTION_REAL_TRADING",
+        "effective_mode": "PRODUCTION_CANDIDATE_GATED",
+        "status": "BLOCKED_FORMAL_PRODUCTION_SWITCH",
+        "formal_switch_ready": False,
+        "production_candidate_ready": True,
+        "production_ready": False,
+        "formal_trading_enabled": False,
+        "can_create_position": False,
+        "can_place_order": False,
+        "next_action": "KEEP_PRODUCTION_CANDIDATE_GATED_AND_COLLECT_FORMAL_FORWARD_EVIDENCE",
+        "primary_candidate": {
+            "candidate_key": "trend_ex_cyclical_combo_context_source_163_93_v1",
+            "launch_scope": "RESEARCH_PAPER_ONLY",
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+        },
+        "formal_forward_gap": {
+            "status": "FORMAL_FORWARD_STILL_MISSING",
+            "counts_as_formal_forward": False,
+            "matured_due_count": 0,
+        },
+        "daily_plan_confirmation_gate": {
+            "formally_confirmable_count": 0,
+        },
+        "real_trade_record_gate": {
+            "candidate_selection_authority": "STRATEGY_COMBO",
+            "record_authority": "USER_MANUAL_REAL_FILL",
+            "blocks_candidate_selection": False,
+            "blocks_candidate_visibility": False,
+            "formally_confirmable_count": 0,
+        },
+        "cleanup_plan": {
+            "status": "ARCHIVE_ONLY_NO_PHYSICAL_DELETE",
+            "archived_research_candidate_count": 3,
+            "items": [{"candidate_key": "old", "delete_allowed": False}],
+        },
+        "production_switch_drill": {
+            "all_trade_actions_blocked": True,
+        },
+    }
+    preflight["production_switch_acceptance"] = _production_switch_acceptance_report(preflight)
+    output = tmp_path / "acceptance_report.json"
+
+    artifact = build_acceptance_report_from_preflight(preflight=preflight, output=output)
+
+    assert json.loads(output.read_text(encoding="utf-8")) == artifact
+    assert artifact["artifact"] == "PRODUCTION_SWITCH_ACCEPTANCE_REPORT_20260701"
+    assert artifact["status"] == "FORMAL_PRODUCTION_BLOCKED"
+    assert artifact["blocked_keys"] == [
+        "formal_forward_evidence_ready",
+        "real_trade_actions_enabled",
+    ]
+    assert artifact["creates_order_or_position"] is False
+
+
+def test_production_switch_full_audit_bundles_switch_artifacts_without_side_effects(tmp_path):
+    preflight = {
+        "trade_date": "2098-03-07",
+        "requested_mode": "PRODUCTION_REAL_TRADING",
+        "effective_mode": "PRODUCTION_CANDIDATE_GATED",
+        "status": "BLOCKED_FORMAL_PRODUCTION_SWITCH",
+        "formal_switch_ready": False,
+        "production_candidate_ready": True,
+        "production_ready": False,
+        "formal_trading_enabled": False,
+        "can_create_position": False,
+        "can_place_order": False,
+        "reason_codes": ["PRODUCTION_READY_FALSE", "NO_FORMALLY_CONFIRMABLE_DAILY_PLAN_RECOMMENDATION"],
+        "next_action": "KEEP_PRODUCTION_CANDIDATE_GATED_AND_COLLECT_FORMAL_FORWARD_EVIDENCE",
+        "beginner_safe_note": "系统已进入生产候选预检；当前不会自动下单。",
+        "primary_candidate": {
+            "candidate_key": "trend_ex_cyclical_combo_context_source_163_93_v1",
+            "status": "PRODUCTION_CANDIDATE_GATED",
+            "launch_scope": "RESEARCH_PAPER_ONLY",
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "metrics": {"selected_sample_count": 163, "signal_date_count": 93},
+        },
+        "promotion_gate": {
+            "status": "BLOCKED_FORMAL_GATE",
+            "can_trade": False,
+            "can_create_position": False,
+            "can_place_order": False,
+            "hard_checks": {"formal_forward_ready": False, "auto_order_disabled": True},
+            "blockers": ["formal_forward_ready"],
+        },
+        "daily_plan_confirmation_gate": {
+            "gate_scope": "REAL_TRADE_CONFIRMATION_ONLY",
+            "selection_authority": "STRATEGY_COMBO",
+            "execution_authority": "PORTFOLIO_CONFIRM_BUY_GATE",
+            "affects_candidate_selection": False,
+            "recommendation_count": 1,
+            "formally_confirmable_count": 0,
+            "blocked_count": 1,
+            "blocked_reason_codes": ["RESEARCH_TRIAL_BLOCKED"],
+        },
+        "real_trade_record_gate": {
+            "gate_scope": "REAL_TRADE_CONFIRMATION_ONLY",
+            "gate_role": "REAL_TRADE_RECORD_GATE",
+            "selection_authority": "STRATEGY_COMBO",
+            "candidate_selection_authority": "STRATEGY_COMBO",
+            "execution_authority": "PORTFOLIO_CONFIRM_BUY_GATE",
+            "record_authority": "USER_MANUAL_REAL_FILL",
+            "affects_candidate_selection": False,
+            "blocks_recommendation": False,
+            "blocks_candidate_selection": False,
+            "blocks_candidate_visibility": False,
+            "recommendation_count": 1,
+            "formally_confirmable_count": 0,
+            "blocked_count": 1,
+            "blocked_reason_codes": ["RESEARCH_TRIAL_BLOCKED"],
+        },
+        "formal_forward_gap": {
+            "status": "FORMAL_FORWARD_STILL_MISSING",
+            "artifact_path": "logs/research_due_mature_audit_20260701_execute.json",
+            "matured_due_count": 0,
+            "pending_due_count": 4,
+            "counts_as_formal_forward": False,
+        },
+        "cleanup_plan": {
+            "status": "ARCHIVE_ONLY_NO_PHYSICAL_DELETE",
+            "archived_research_candidate_count": 3,
+            "archived_candidate_keys": ["old-a", "old-b", "old-c"],
+            "items": [{"candidate_key": "old-a", "delete_allowed": False}],
+        },
+        "production_switch_goal_matrix": {
+            "status": "REAL_TRADING_BLOCKED_GOAL_PARTIALLY_COMPLETE",
+            "passed_count": 2,
+            "blocked_count": 4,
+            "total": 6,
+            "can_real_trade": False,
+            "blocked_keys": ["force_formal_real_trading", "promote_current_combo"],
+            "items": [
+                {
+                    "key": "force_formal_real_trading",
+                    "label": "从今天进入真实交易",
+                    "status": "BLOCKED",
+                    "next_action": "继续收集正式前向样本",
+                },
+                {
+                    "key": "archive_old_combos",
+                    "label": "旧组合移出主生产流",
+                    "status": "PASSED",
+                    "next_action": "继续保留回滚证据",
+                },
+            ],
+        },
+    }
+    preflight["production_switch_drill"] = {
+        "status": "BLOCKED_FORMAL_SWITCH",
+        "all_trade_actions_blocked": True,
+    }
+    preflight["production_switch_acceptance"] = _production_switch_acceptance_report(preflight)
+    output = tmp_path / "full.json"
+    drill_output = tmp_path / "drill.json"
+    acceptance_output = tmp_path / "acceptance.json"
+
+    artifact = build_production_switch_full_audit_from_preflight(
+        trade_date=date(2098, 3, 7),
+        preflight=preflight,
+        output=output,
+        drill_output=drill_output,
+        acceptance_output=acceptance_output,
+    )
+
+    assert json.loads(output.read_text(encoding="utf-8")) == artifact
+    assert drill_output.exists()
+    assert acceptance_output.exists()
+    assert artifact["artifact"] == "PRODUCTION_SWITCH_FULL_AUDIT_20260701"
+    assert artifact["status"] == "FORMAL_PRODUCTION_BLOCKED"
+    assert artifact["candidate_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    assert artifact["blocked_keys"] == [
+        "formal_forward_evidence_ready",
+        "real_trade_actions_enabled",
+    ]
+    assert artifact["summary"]["formally_confirmable_count"] == 0
+    assert artifact["summary"]["goal_passed_count"] == 2
+    assert artifact["summary"]["goal_blocked_count"] == 4
+    assert artifact["summary"]["cleanup_delete_allowed_count"] == 0
+    assert artifact["summary"]["matured_due_count"] == 0
+    assert artifact["safety_assertions"]["trade_actions_blocked"] is True
+    assert artifact["safety_assertions"]["order_created"] is False
+    assert artifact["safety_assertions"]["position_created"] is False
+    assert artifact["safety_assertions"]["database_delete_performed"] is False
+    assert artifact["safety_assertions"]["paper_or_replay_relabelled_as_formal_forward"] is False
+    assert artifact["goal_matrix"]["status"] == "REAL_TRADING_BLOCKED_GOAL_PARTIALLY_COMPLETE"
+    assert artifact["goal_matrix"]["blocked_keys"] == ["force_formal_real_trading", "promote_current_combo"]
+
+
+def test_production_switch_handoff_summary_writes_beginner_readable_markdown(tmp_path):
+    full_audit = {
+        "artifact": "PRODUCTION_SWITCH_FULL_AUDIT_20260701",
+        "trade_date": "2098-03-07",
+        "status": "FORMAL_PRODUCTION_BLOCKED",
+        "requested_mode": "PRODUCTION_REAL_TRADING",
+        "effective_mode": "PRODUCTION_CANDIDATE_GATED",
+        "candidate_key": "trend_ex_cyclical_combo_context_source_163_93_v1",
+        "formal_switch_ready": False,
+        "blocked_keys": ["formal_forward_evidence_ready", "real_trade_actions_enabled"],
+        "artifacts": {
+            "full_audit": "logs/production_switch_full_audit_20260701.json",
+            "drill": "logs/production_switch_drill_audit_20260701.json",
+            "acceptance_report": "logs/production_switch_acceptance_report_20260701.json",
+            "formal_forward_gap_source": "logs/research_due_mature_audit_20260701_execute.json",
+        },
+        "summary": {
+            "recommendation_count": 1,
+            "formally_confirmable_count": 0,
+            "archived_research_candidate_count": 3,
+            "cleanup_delete_allowed_count": 0,
+            "goal_passed_count": 2,
+            "goal_blocked_count": 4,
+            "goal_total": 6,
+            "matured_due_count": 0,
+            "pending_due_count": 4,
+        },
+        "goal_matrix": {
+            "status": "REAL_TRADING_BLOCKED_GOAL_PARTIALLY_COMPLETE",
+            "passed_count": 2,
+            "blocked_count": 4,
+            "total": 6,
+            "items": [
+                {
+                    "key": "force_formal_real_trading",
+                    "label": "从今天进入真实交易",
+                    "status": "BLOCKED",
+                    "next_action": "继续收集正式前向样本",
+                },
+                {
+                    "key": "archive_old_combos",
+                    "label": "旧组合移出主生产流",
+                    "status": "PASSED",
+                    "next_action": "继续保留回滚证据",
+                },
+            ],
+        },
+        "safety_assertions": {
+            "broker_connection_attempted": False,
+            "auto_order_attempted": False,
+            "order_created": False,
+            "position_created": False,
+            "database_delete_performed": False,
+            "research_evidence_rewritten": False,
+            "paper_or_replay_relabelled_as_formal_forward": False,
+            "trade_actions_blocked": True,
+        },
+        "next_action": "KEEP_PRODUCTION_CANDIDATE_GATED_AND_COLLECT_FORMAL_FORWARD_EVIDENCE",
+        "raw_preflight": {
+            "primary_candidate": {
+                "candidate_key": "trend_ex_cyclical_combo_context_source_163_93_v1",
+                "status": "PRODUCTION_CANDIDATE_GATED",
+                "launch_scope": "RESEARCH_PAPER_ONLY",
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+                "metrics": {
+                    "selected_sample_count": 163,
+                    "signal_date_count": 93,
+                    "trade_win_rate": 65.6442,
+                    "trade_average_return": 7.5262,
+                },
+            },
+            "daily_plan_confirmation_gate": {
+                "selection_blocking": False,
+                "candidate_visibility_blocking": False,
+                "manual_confirmation_blocking": True,
+                "position_creation_blocking": True,
+                "note": "策略组合决定候选是否进入 Daily Plan；该门禁只决定是否能把候选记录为真实人工成交。",
+            },
+            "cleanup_plan": {
+                "status": "ARCHIVE_ONLY_NO_PHYSICAL_DELETE",
+                "archived_candidate_keys": ["old-a", "old-b", "old-c"],
+            },
+            "formal_forward_gap": {
+                "status": "FORMAL_FORWARD_STILL_MISSING",
+                "counts_as_formal_forward": False,
+                "artifact_path": "logs/research_due_mature_audit_20260701_execute.json",
+            },
+        },
+    }
+    output = tmp_path / "handoff.md"
+
+    text = build_production_switch_handoff_summary_from_full_audit(
+        trade_date=date(2098, 3, 7),
+        full_audit=full_audit,
+        output=output,
+    )
+
+    assert output.read_text(encoding="utf-8") == text
+    assert "# 生产切换交接摘要 2098-03-07" in text
+    assert "是否可真实交易：否" in text
+    assert "当前主组合：`trend_ex_cyclical_combo_context_source_163_93_v1`" in text
+    assert "允许删除旧组合数：0" in text
+    assert "## 原始目标完成矩阵" in text
+    assert "已完成/阻断/总数：2 / 4 / 6" in text
+    assert "从今天进入真实交易：`BLOCKED`" in text
+    assert "纸面/回放改名为正式前向：否" in text
+    assert "胜率/均收：65.6442 / 7.5262" in text
+    assert "选股拦截：否" in text
+    assert "人工成交确认拦截：是" in text
+    assert "`logs/production_switch_full_audit_20260701.json`" in text
+
+
+def test_production_switch_completion_audit_maps_goal_requirements(tmp_path):
+    full_audit = {
+        "artifact": "PRODUCTION_SWITCH_FULL_AUDIT_20260701",
+        "trade_date": "2098-03-07",
+        "status": "FORMAL_PRODUCTION_BLOCKED",
+        "candidate_key": "trend_ex_cyclical_combo_context_source_163_93_v1",
+        "formal_switch_ready": False,
+        "summary": {
+            "recommendation_count": 0,
+            "formally_confirmable_count": 0,
+            "archived_research_candidate_count": 3,
+            "cleanup_delete_allowed_count": 0,
+            "matured_due_count": 0,
+            "pending_due_count": 4,
+        },
+        "safety_assertions": {
+            "broker_connection_attempted": False,
+            "auto_order_attempted": False,
+            "order_created": False,
+            "position_created": False,
+            "database_delete_performed": False,
+            "research_evidence_rewritten": False,
+            "paper_or_replay_relabelled_as_formal_forward": False,
+            "trade_actions_blocked": True,
+        },
+        "acceptance_report": {"checklist": [{"key": "daily_plan_redundant_link_cleaned", "status": "PASSED"}]},
+        "artifacts": {"full_audit": "logs/production_switch_full_audit_20260701.json"},
+        "goal_matrix": {
+            "status": "REAL_TRADING_BLOCKED_GOAL_PARTIALLY_COMPLETE",
+            "passed_count": 2,
+            "blocked_count": 4,
+            "total": 6,
+            "items": [
+                {
+                    "key": "force_formal_real_trading",
+                    "label": "从今天进入真实交易",
+                    "status": "BLOCKED",
+                    "evidence": {"formal_switch_ready": False},
+                    "blocker": "FORMAL_FORWARD_AND_CONFIRMABLE_DAILY_PLAN_ROWS_MISSING",
+                    "next_action": "继续收集正式前向样本",
+                },
+                {
+                    "key": "archive_old_combos",
+                    "label": "旧组合移出主生产流",
+                    "status": "PASSED",
+                    "evidence": {"archived_research_candidate_count": 3},
+                    "next_action": "继续保留回滚证据",
+                },
+                {
+                    "key": "delete_bad_combos",
+                    "label": "删除收益差组合",
+                    "status": "BLOCKED",
+                    "evidence": {"delete_allowed_count": 0},
+                    "blocker": "AUDIT_ROLLBACK_AND_NEGATIVE_EVIDENCE_MUST_BE_RETAINED",
+                    "next_action": "只能归档隐藏",
+                },
+            ],
+        },
+        "raw_preflight": {
+            "primary_candidate": {
+                "candidate_key": "trend_ex_cyclical_combo_context_source_163_93_v1",
+                "launch_scope": "RESEARCH_PAPER_ONLY",
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+            },
+            "daily_plan_confirmation_gate": {
+                "selection_blocking": False,
+                "candidate_visibility_blocking": False,
+                "position_creation_blocking": True,
+            },
+            "cleanup_plan": {
+                "status": "ARCHIVE_ONLY_NO_PHYSICAL_DELETE",
+                "archived_candidate_keys": ["old-a", "old-b", "old-c"],
+                "items": [{"candidate_key": "old-a", "delete_allowed": False}],
+            },
+        },
+    }
+    output = tmp_path / "completion.json"
+    handoff = tmp_path / "handoff.md"
+
+    artifact = build_production_switch_completion_audit_from_full_audit(
+        trade_date=date(2098, 3, 7),
+        full_audit=full_audit,
+        handoff_output=handoff,
+        output=output,
+    )
+
+    assert json.loads(output.read_text(encoding="utf-8")) == artifact
+    assert handoff.exists()
+    assert artifact["artifact"] == "PRODUCTION_SWITCH_COMPLETION_AUDIT_20260701"
+    assert artifact["status"] == "GOAL_BLOCKED_BY_FORMAL_EVIDENCE_GATES"
+    assert artifact["can_real_trade"] is False
+    items = {item["key"]: item for item in artifact["items"]}
+    assert items["force_formal_real_trading"]["status"] == "BLOCKED"
+    assert items["archive_old_combos"]["status"] == "PASSED"
+    assert items["delete_bad_combos"]["status"] == "BLOCKED"
+    assert items["force_formal_real_trading"]["user_request"] == "从今天进入真实交易"
+    assert items["manual_real_trade_boundary"]["status"] == "PASSED"
+    assert "force_formal_real_trading" in artifact["blocked_keys"]
+    assert artifact["completion_ratio"]["blocked"] == 2
+
+
+def test_production_switch_post_ready_retry_runs_full_pipeline_without_trade_side_effects(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_probe(*, through_date, execute_backfill, output):
+        calls.append(("probe", through_date, execute_backfill, output))
+        output.write_text('{"artifact":"gap"}', encoding="utf-8")
+        return {
+            "artifact": "PRODUCTION_SWITCH_FORMAL_FORWARD_GAP_PROBE_20260701",
+            "through_date": through_date.isoformat(),
+            "backfill_status": "DEFERRED_UNTIL_DAILY_BAR_READY",
+            "daily_bar_availability": {
+                "status": "INTRADAY_NOT_FINAL",
+                "next_retry_after": "2098-03-07T15:30:00",
+            },
+            "blockers": ["BACKFILL_DEFERRED_UNTIL_DAILY_BAR_READY"],
+        }
+
+    def fake_due(*, through_date, execute, output):
+        calls.append(("due", through_date, execute, output))
+        output.write_text('{"artifact":"due"}', encoding="utf-8")
+        return {
+            "artifact": "RESEARCH_DUE_MATURE_AUDIT_20260701",
+            "summary": {"matured_due_count": 0},
+        }
+
+    def fake_preflight(*, db, trade_date):
+        calls.append(("preflight", trade_date))
+        return {
+            "status": "BLOCKED_FORMAL_PRODUCTION_SWITCH",
+            "formal_forward_gap": {
+                "matured_due_count": 0,
+                "pending_due_count": 4,
+            },
+        }
+
+    def fake_full(*, trade_date, preflight, output):
+        calls.append(("full", trade_date, output))
+        output.write_text('{"artifact":"full"}', encoding="utf-8")
+        return {
+            "artifact": "PRODUCTION_SWITCH_FULL_AUDIT_20260701",
+            "status": "FORMAL_PRODUCTION_BLOCKED",
+            "formal_switch_ready": False,
+            "candidate_key": "trend_ex_cyclical_combo_context_source_163_93_v1",
+            "artifacts": {"full_audit": str(output)},
+            "safety_assertions": {
+                "trade_actions_blocked": True,
+                "order_created": False,
+                "position_created": False,
+            },
+            "raw_preflight": preflight,
+        }
+
+    def fake_completion(*, trade_date, full_audit, handoff_output, output):
+        calls.append(("completion", trade_date, output))
+        output.write_text('{"artifact":"completion"}', encoding="utf-8")
+        handoff_output.write_text("# handoff", encoding="utf-8")
+        return {
+            "artifact": "PRODUCTION_SWITCH_COMPLETION_AUDIT_20260701",
+            "status": "GOAL_BLOCKED_BY_FORMAL_EVIDENCE_GATES",
+            "can_real_trade": False,
+            "blocked_keys": ["force_formal_real_trading"],
+        }
+
+    monkeypatch.setattr("scripts.production_switch_post_ready_retry.build_probe", fake_probe)
+    monkeypatch.setattr("scripts.production_switch_post_ready_retry.build_due_mature_audit", fake_due)
+    monkeypatch.setattr("app.api.routes_core_trading._production_switch_preflight_payload", fake_preflight)
+    monkeypatch.setattr("scripts.production_switch_post_ready_retry.build_full_audit_from_preflight", fake_full)
+    monkeypatch.setattr("scripts.production_switch_post_ready_retry.build_completion_audit_from_full_audit", fake_completion)
+
+    artifact = build_production_switch_post_ready_retry(
+        through_date=date(2098, 3, 7),
+        output=tmp_path / "retry.json",
+        gap_probe_output=tmp_path / "gap.json",
+        due_mature_output=tmp_path / "due.json",
+        full_audit_output=tmp_path / "full.json",
+        completion_output=tmp_path / "completion.json",
+        handoff_output=tmp_path / "handoff.md",
+    )
+
+    assert (tmp_path / "retry.json").exists()
+    assert [item[0] for item in calls] == ["probe", "due", "preflight", "full", "completion"]
+    assert artifact["status"] == "WAITING_FOR_DAILY_BAR_READY"
+    assert artifact["gap_probe_status"] == "DEFERRED_UNTIL_DAILY_BAR_READY"
+    assert artifact["matured_due_count"] == 0
+    assert artifact["pending_due_count"] == 4
+    assert artifact["formal_switch_ready"] is False
+    assert artifact["can_real_trade"] is False
+    assert artifact["retry_plan"]["status"] == "SCHEDULED_AFTER_DAILY_BAR_READY"
+    assert artifact["retry_plan"]["scheduled_after"] == "2098-03-07T15:30:00"
+    assert artifact["retry_plan"]["command"] == (
+        "python scripts/production_switch_post_ready_retry.py --through-date 2098-03-07"
+    )
+    assert artifact["retry_plan"]["will_attempt_backfill"] is True
+    assert artifact["retry_plan"]["creates_order_or_position"] is False
+    assert artifact["safety_assertions"]["broker_connection_attempted"] is False
+    assert artifact["safety_assertions"]["auto_order_attempted"] is False
+    assert artifact["safety_assertions"]["order_created"] is False
+    assert artifact["safety_assertions"]["position_created"] is False
+
+
+def test_formal_forward_gap_probe_classifies_daily_bar_availability_timing():
+    intraday = classify_daily_bar_availability(
+        target_dates=[date(2026, 7, 1)],
+        now=datetime(2026, 7, 1, 14, 59),
+    )
+    post_close = classify_daily_bar_availability(
+        target_dates=[date(2026, 7, 1)],
+        now=datetime(2026, 7, 1, 15, 31),
+    )
+    historical = classify_daily_bar_availability(
+        target_dates=[date(2026, 6, 30)],
+        now=datetime(2026, 7, 1, 10, 0),
+    )
+
+    assert intraday["status"] == "INTRADAY_NOT_FINAL"
+    assert intraday["target_date_relation"] == "TODAY"
+    assert intraday["next_retry_after"] == "2026-07-01T15:30:00"
+    assert intraday["wait_reason"] == "WAIT_FOR_POST_CLOSE_DAILY_BAR"
+    assert post_close["status"] == "POST_CLOSE_SOURCE_EMPTY"
+    assert post_close["next_retry_after"] is None
+    assert historical["status"] == "HISTORICAL_MISSING"
+    assert historical["target_date_relation"] == "PAST"
+
+
+def test_production_switch_formal_forward_gap_probe_records_targeted_backfill_blocker(tmp_path, monkeypatch):
+    service_calls = []
+
+    class FakeThesis:
+        thesis_id = "due-1"
+        symbol = "000429"
+        name = "粤高速A"
+        strategy_key = "DEFENSIVE_REPLACEMENT"
+        strategy_family = "DEFENSIVE_REPLACEMENT"
+        signal_date = date(2026, 6, 17)
+        max_holding_days = 10
+        features_json = {
+            "research_sleeve": "DEFENSIVE_REPLACEMENT",
+            "recommendation_tier": "RESEARCH_TRIAL",
+        }
+
+    class FakeOutcome:
+        maturity_status = "PENDING"
+        return_1d = None
+        return_3d = None
+        return_5d = None
+        return_10d = None
+        return_20d = None
+        mae_pct = None
+        mfe_pct = None
+        details_json = {"managed_exit_reason": "PENDING", "managed_return": 2.0}
+
+    class FakeService:
+        def __init__(self, db):
+            self.db = db
+
+        def backfill_recent_daily(self, **kwargs):
+            service_calls.append(kwargs)
+            return {
+                "requested": 1,
+                "completed": 0,
+                "failed": 1,
+                "errors": [{"symbol": "000429", "error": "BaoStock returned no missing recent daily rows"}],
+                "kwargs": kwargs,
+            }
+
+    monkeypatch.setattr(
+        "scripts.production_switch_formal_forward_gap_probe.due_research_trials",
+        lambda db, today: [(FakeThesis(), FakeOutcome(), today, "WEEKDAY_FALLBACK")],
+    )
+    monkeypatch.setattr("scripts.production_switch_formal_forward_gap_probe.CoreMarketDataService", FakeService)
+    monkeypatch.setattr(
+        "scripts.production_switch_formal_forward_gap_probe.beijing_now",
+        lambda: datetime(2026, 7, 1, 14, 0),
+    )
+    output = tmp_path / "gap_probe.json"
+
+    artifact = build_production_switch_formal_forward_gap_probe(
+        through_date=date(2026, 7, 1),
+        execute_backfill=True,
+        output=output,
+    )
+
+    assert json.loads(output.read_text(encoding="utf-8")) == artifact
+    assert artifact["artifact"] == "PRODUCTION_SWITCH_FORMAL_FORWARD_GAP_PROBE_20260701"
+    assert service_calls == []
+    assert artifact["backfill_status"] == "DEFERRED_UNTIL_DAILY_BAR_READY"
+    assert artifact["target_symbols"] == ["000429"]
+    assert artifact["target_dates"] == ["2026-07-01"]
+    assert artifact["daily_bar_availability"]["status"] == "INTRADAY_NOT_FINAL"
+    assert artifact["daily_bar_availability"]["next_retry_after"] == "2026-07-01T15:30:00"
+    assert artifact["counts_as_formal_forward"] is False
+    assert "BACKFILL_DEFERRED_UNTIL_DAILY_BAR_READY" in artifact["blockers"]
+    assert "BACKFILL_SOURCE_ERROR" not in artifact["blockers"]
+    assert "TARGET_DAILY_BAR_MISSING" in artifact["blockers"]
+    assert "TRADE_OBSERVATION_WINDOW_INCOMPLETE" in artifact["blockers"]
+    assert "WAIT_FOR_FUTURE_MARKET_BARS_OR_BACKFILL" in artifact["blockers"]
+    assert "WAIT_FOR_POST_CLOSE_DAILY_BAR" in artifact["blockers"]
+    assert artifact["trade_observation_gap"]["blocked_count"] == 1
+    assert artifact["trade_observation_gap"]["unresolved_calendar_count"] == 1
+    assert artifact["remaining_gap"][0]["missing_observation_count"] > 0
+    assert artifact["remaining_gap"][0]["trade_observation_ready"] is False
+    assert artifact["remaining_gap"][0]["known_remaining_trade_date_count"] < artifact["remaining_gap"][0]["missing_observation_count"]
 
 
 def test_strategy_page_read_endpoints_do_not_seed_without_refresh(monkeypatch):
@@ -16084,6 +18940,7 @@ def test_strategy_page_read_endpoints_do_not_seed_without_refresh(monkeypatch):
 def test_strategy_research_workbench_aggregates_fast_reads_without_seed(db, monkeypatch):
     calls = []
 
+    monkeypatch.setattr("app.api.routes_core_trading.beijing_today", lambda: date(2026, 6, 27))
     monkeypatch.setattr(DailyPlanService, "seed_strategies", lambda self: calls.append("seed"))
     monkeypatch.setattr(
         ResearchWorkspaceService,
@@ -16235,15 +19092,56 @@ def test_strategy_research_workbench_aggregates_fast_reads_without_seed(db, monk
     assert payload["daily_plan_combo"]["mature_execution_can_execute_now"] is False
     assert payload["daily_plan_combo"]["projected_mature_after_review"] == 2
     assert payload["daily_plan_combo"]["projected_mature_sample_gap_minimum"] == 8
+    current = payload["daily_plan_combo"]["current_research_combo_candidate"]
+    assert current["candidate_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    assert current["status"] == "PRODUCTION_CANDIDATE_GATED"
+    assert current["production_candidate"] is True
+    assert current["production_ready"] is False
+    assert current["production_promotion_gate"]["status"] == "BLOCKED_FORMAL_GATE"
+    assert current["production_promotion_gate"]["can_trade"] is False
+    assert current["launch_scope"] == "RESEARCH_PAPER_ONLY"
+    assert current["recommended_research_slots"] == 4
+    assert current["metrics"]["selected_sample_count"] == 163
+    assert current["metrics"]["signal_date_count"] == 93
+    assert current["metrics"]["managed_average_return"] == pytest.approx(7.5262)
+    assert current["concentration_warning"]["dates_with_two_trend_count"] == 5
+    assert current["concentration_warning"]["max_year_share_pct"] == pytest.approx(42.9448)
+    assert current["concentration_warning"]["flags"] == []
+    assert current["superseded_candidate"]["candidate_key"] == "trend_ex_cyclical_combo_remove_one_156_89_v1"
+    assert current["rollback_plan"]["status"] == "SUPERSEDED_CANDIDATE_ARCHIVED"
+    assert current["decision"]["status"] == "PRODUCTION_CANDIDATE_GATED"
+    assert current["decision"]["previous_research_status"] == "SWITCH_TO_CONTEXT_SOURCE_163_93_RESEARCH_PAPER_ONLY"
+    assert current["pivot_audit"]["context_improvements"] == [
+        "sample_count_delta",
+        "signal_date_delta",
+        "trade_win_rate_delta_pct",
+        "trade_average_return_delta_pct",
+        "average_date_return_delta_pct",
+        "max_year_share_delta_pct",
+    ]
+    assert current["pivot_audit"]["context_regressions"] == []
+    assert [item["candidate_key"] for item in current["rollback_candidates"]] == [
+        "trend_ex_cyclical_combo_remove_one_156_89_v1",
+        "trend_ex_cyclical_combo_mitigation_157_90_v1",
+        "trend_ex_cyclical_combo_primary_150_90_v1",
+    ]
+    assert [item["candidate_key"] for item in current["archived_research_candidates"]] == [
+        "trend_ex_cyclical_combo_remove_one_156_89_v1",
+        "trend_ex_cyclical_combo_mitigation_157_90_v1",
+        "trend_ex_cyclical_combo_primary_150_90_v1",
+    ]
+    assert current["safe_to_trade"] is False
+    assert current["creates_position"] is False
+    assert current["places_order"] is False
     assert (
-        payload["daily_plan_combo"]["current_research_combo_candidate"]["sector_capacity_exit_variant"]
+        current["legacy_candidate"]["sector_capacity_exit_variant"]
         == "cat_stop_8_time_exit_20d"
     )
     assert (
-        payload["daily_plan_combo"]["current_research_combo_candidate"]["decision"]["promotion_blocker"]
+        current["legacy_candidate"]["decision"]["promotion_blocker"]
         == "NEEDS_REAL_FORWARD_MATURE_OUTCOMES"
     )
-    comparison = payload["daily_plan_combo"]["current_research_combo_candidate"]["return_comparison"]
+    comparison = current["legacy_candidate"]["return_comparison"]
     comparison_by_key = {item["key"]: item for item in comparison}
     assert comparison_by_key["left_tail_mae_guard_12"]["uses_future_mae"] is True
     assert comparison_by_key["left_tail_mae_guard_12"]["recommendation"] == "KEEP_AS_DIAGNOSTIC_NOT_FORMAL_RULE"
@@ -16252,7 +19150,7 @@ def test_strategy_research_workbench_aggregates_fast_reads_without_seed(db, monk
     assert comparison_by_key["cat_stop_8_time_exit_20d_first_loss_wait"]["meets_worst_return_target"] is True
     assert comparison_by_key["cat_stop_8_time_exit_12d"]["recommendation"] == "DO_NOT_USE_AS_DEFAULT"
     lines = {
-        item["key"]: item for item in payload["daily_plan_combo"]["current_research_combo_candidate"]["research_lines"]
+        item["key"]: item for item in current["legacy_candidate"]["research_lines"]
     }
     assert lines["stop8_controlled_proxy"]["status"] == "EXECUTION_LEFT_TAIL_REWORK_REQUIRED"
     assert lines["sector_route_convex_sleeve"]["status"] == "CONVEX_RESEARCH_SLEEVE_CANDIDATE"
@@ -16280,6 +19178,112 @@ def test_strategy_research_workbench_aggregates_fast_reads_without_seed(db, monk
     payload = strategy_research_workbench(refresh=True, db=db)
     assert payload["status"] == "READY"
     assert calls[5:10] == ["seed", "summary", "routes", "complementarity", "readiness"]
+
+
+def test_strategy_research_workbench_fast_mode_skips_slow_sections(db, monkeypatch):
+    calls = []
+
+    def fail_slow(name):
+        def inner(*args, **kwargs):
+            raise AssertionError(f"fast workbench must not call {name}")
+
+        return inner
+
+    monkeypatch.setattr(ResearchWorkspaceService, "strategy_research_summary", fail_slow("strategy_research_summary"))
+    monkeypatch.setattr(ResearchWorkspaceService, "strategy_route_research", fail_slow("strategy_route_research"))
+    monkeypatch.setattr(ResearchWorkspaceService, "strategy_complementarity", fail_slow("strategy_complementarity"))
+    monkeypatch.setattr(ResearchReadinessService, "report", fail_slow("readiness"))
+    monkeypatch.setattr(DailyPlanService, "seed_strategies", lambda self: calls.append("seed"))
+    monkeypatch.setattr(
+        "app.api.routes_core_trading._strategy_workbench_daily_plan_bridge_fast",
+        lambda db: calls.append("fast_bridge") or {
+            "daily_plan_combo": {
+                "status": "RESEARCH_COMBO_RUNNING",
+                "readiness": "RUNNING_RESEARCH_TRIAL",
+                "recommended_action": "WAIT_FOR_PENDING_TRIAL_MATURITY",
+                "current_research_combo_candidate": {"candidate_key": "combo-fast"},
+            },
+            "action_plan": {"primary_action": "WAIT_FOR_PENDING_TRIAL_MATURITY", "safe_to_trade": False},
+            "sample_acquisition_plan": {"status": "SAMPLE_ACCUMULATION_RUNNING"},
+            "mature_preview": {"status": "FAST_SUMMARY_REVIEW_UPCOMING"},
+            "iteration_backlog": [],
+            "trial_recommendations": [{"thesis_id": "trial-fast", "symbol": "009961"}],
+            "current_research_combo_candidate": {
+                "candidate_key": "combo-fast",
+                "status": "PRODUCTION_CANDIDATE_GATED",
+                "metrics": {
+                    "selected_sample_count": 163,
+                    "managed_win_rate": 65.6442,
+                    "managed_average_return": 7.5262,
+                },
+                "production_promotion_gate": {
+                    "status": "BLOCKED_FORMAL_GATE",
+                    "can_trade": False,
+                    "can_create_position": False,
+                    "can_place_order": False,
+                    "required_next_action": "WAIT_FOR_TRIAL_MATURITY",
+                },
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+                "slot_review": {"metrics": {"selected_sample_count": 999}, "full_rows": list(range(50))},
+                "historical_evidence": {"rows": list(range(50))},
+                "legacy_candidate": {"candidate_key": "legacy-heavy"},
+                "backup_candidate": {"candidate_key": "backup-heavy"},
+                "rollback_candidates": [{"candidate_key": "rollback-heavy"}],
+                "archived_research_candidates": [{"candidate_key": "archived-heavy"}],
+                "pivot_audit": {"comparison": {"large": list(range(50))}},
+            },
+            "bridge_mode": "FAST_SUMMARY",
+        },
+    )
+
+    payload = strategy_research_workbench(refresh=False, fast=True, db=db)
+
+    assert calls == ["fast_bridge"]
+    assert payload["status"] == "READY"
+    assert payload["fast_mode"] is True
+    assert payload["bridge_mode"] == "FAST_SUMMARY"
+    assert payload["routes"] == []
+    assert payload["complementarity"] is None
+    assert payload["readiness"] is None
+    assert payload["strategies"][0]["strategy_key"] == "PRODUCTION_SWITCH_CURRENT_CANDIDATE"
+    assert payload["strategies"][0]["fast_mode"] is True
+    assert payload["strategies"][0]["replay_sample_count"] == 163
+    assert payload["trial_recommendations"][0]["symbol"] == "009961"
+    assert payload["current_research_combo_candidate"]["candidate_key"] == "combo-fast"
+    assert payload["current_research_combo_candidate"]["label"] == "combo-fast"
+    assert payload["current_research_combo_candidate"]["metrics"]["selected_sample_count"] == 163
+    assert payload["current_research_combo_candidate"]["production_promotion_gate"]["can_trade"] is False
+    assert payload["current_research_combo_candidate"]["safe_to_trade"] is False
+    assert (
+        payload["daily_plan_combo"]["current_research_combo_candidate"]
+        == payload["current_research_combo_candidate"]
+    )
+    assert (
+        payload["strategies"][0]["current_research_combo_candidate"]
+        == payload["current_research_combo_candidate"]
+    )
+    bulky_keys = {
+        "slot_review",
+        "historical_evidence",
+        "legacy_candidate",
+        "backup_candidate",
+        "rollback_candidates",
+        "archived_research_candidates",
+        "pivot_audit",
+    }
+    assert bulky_keys.isdisjoint(payload["current_research_combo_candidate"])
+    assert bulky_keys.isdisjoint(payload["daily_plan_combo"]["current_research_combo_candidate"])
+    assert bulky_keys.isdisjoint(payload["strategies"][0]["current_research_combo_candidate"])
+    assert payload["errors"] == {}
+
+    payload = strategy_research_workbench(refresh=True, fast=True, db=db)
+    assert calls == ["fast_bridge", "seed", "fast_bridge"]
+    assert payload["status"] == "READY"
+    assert payload["fast_mode"] is True
+    assert payload["routes"] == []
+    assert payload["complementarity"] is None
+    assert payload["readiness"] is None
 
 
 def test_strategy_research_daily_plan_bridge_reads_combo_without_research_summaries(db, monkeypatch):
@@ -16348,26 +19352,44 @@ def test_strategy_research_daily_plan_bridge_reads_combo_without_research_summar
     assert payload["daily_plan_combo"]["reference_reclaim_status"] == "ALL_REFERENCE_RECLAIM_PENDING"
     assert payload["daily_plan_combo"]["observation_status"] == "PENDING_OBSERVATION_NOT_MATURE_OUTCOME"
     assert payload["daily_plan_combo"]["average_floating_return_pct"] == pytest.approx(-8.7791, abs=0.0001)
+    current = payload["daily_plan_combo"]["current_research_combo_candidate"]
+    assert current["candidate_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    assert current["recommended_research_slots"] == 4
+    assert current["backup_candidate"]["candidate_key"] == "trend_ex_cyclical_combo_mitigation_157_90_v1"
+    assert current["superseded_candidate"]["candidate_key"] == "trend_ex_cyclical_combo_remove_one_156_89_v1"
+    assert [item["candidate_key"] for item in current["rollback_candidates"]] == [
+        "trend_ex_cyclical_combo_remove_one_156_89_v1",
+        "trend_ex_cyclical_combo_mitigation_157_90_v1",
+        "trend_ex_cyclical_combo_primary_150_90_v1",
+    ]
+    assert current["formal_daily_plan_slots"] == {"selected_stock_slots": 0, "cash_reserve_slots": 4, "target_slots": 4}
     assert (
-        payload["daily_plan_combo"]["current_research_combo_candidate"]["sector_capacity_exit_variant"]
+        current["legacy_candidate"]["sector_capacity_exit_variant"]
         == "cat_stop_8_time_exit_20d"
     )
-    assert payload["current_research_combo_candidate"]["average_managed_return"] == pytest.approx(7.84)
-    assert payload["current_research_combo_candidate"]["worst_window_return"] == pytest.approx(-8.19)
     assert (
-        payload["current_research_combo_candidate"]["comparison_summary"]["best_executable_key"]
+        payload["current_research_combo_candidate"]["candidate_key"]
+        == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    )
+    assert payload["current_research_combo_candidate"]["metrics"]["managed_average_return"] == pytest.approx(7.5262)
+    assert payload["current_research_combo_candidate"]["metrics"]["worst_date_return"] == pytest.approx(-4.4026)
+    legacy = payload["current_research_combo_candidate"]["legacy_candidate"]
+    assert legacy["average_managed_return"] == pytest.approx(7.84)
+    assert legacy["worst_window_return"] == pytest.approx(-8.19)
+    assert (
+        legacy["comparison_summary"]["best_executable_key"]
         == "cat_stop_8_time_exit_20d_first_loss_wait"
     )
     assert (
-        payload["current_research_combo_candidate"]["comparison_summary"]["diagnostic_upper_bound_key"]
+        legacy["comparison_summary"]["diagnostic_upper_bound_key"]
         == "left_tail_mae_guard_12"
     )
     assert (
-        payload["current_research_combo_candidate"]["comparison_summary"]["line_split"]
+        legacy["comparison_summary"]["line_split"]
         == "8%/20 日已拆成 left-tail controlled proxy 与 high-convexity sleeve 两条研究线。"
     )
     assert (
-        payload["current_research_combo_candidate"]["target"]["minimum_average_managed_return"]
+        legacy["target"]["minimum_average_managed_return"]
         == pytest.approx(6.3)
     )
     assert payload["current_research_combo_candidate"]["forward_validation_eligible"] is False
@@ -17465,12 +20487,32 @@ def test_strategy_research_combo_allocation_evidence_runs_on_demand(db, monkeypa
     assert payload["defensive"]["top_combo_candidate"]["metrics"]["managed_win_rate"] == 60.87
     assert payload["candidate_allocation"]["top_candidate"]["name"] == "core_defensive_2_sector_capacity_2_cash"
     assert payload["candidate_allocation"]["top_candidate"]["decision_metrics"]["managed_win_rate"] == 61.22
-    assert payload["current_research_combo_candidate"]["sector_capacity_exit_variant"] == "cat_stop_8_time_exit_20d"
-    assert payload["current_research_combo_candidate"]["decision"]["status"] == "TRIAL_NOT_FORMAL_FORWARD"
+    assert (
+        payload["current_research_combo_candidate"]["candidate_key"]
+        == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    )
+    assert payload["current_research_combo_candidate"]["launch_scope"] == "RESEARCH_PAPER_ONLY"
+    assert payload["current_research_combo_candidate"]["metrics"]["selected_sample_count"] == 163
+    assert payload["current_research_combo_candidate"]["backup_candidate"]["candidate_key"] == "trend_ex_cyclical_combo_mitigation_157_90_v1"
+    assert (
+        payload["current_research_combo_candidate"]["superseded_candidate"]["candidate_key"]
+        == "trend_ex_cyclical_combo_remove_one_156_89_v1"
+    )
+    assert (
+        payload["current_research_combo_candidate"]["decision"]["status"]
+        == "PRODUCTION_CANDIDATE_GATED"
+    )
+    assert (
+        payload["current_research_combo_candidate"]["decision"]["previous_research_status"]
+        == "SWITCH_TO_CONTEXT_SOURCE_163_93_RESEARCH_PAPER_ONLY"
+    )
+    assert payload["current_research_combo_candidate"]["production_promotion_gate"]["can_trade"] is False
     assert payload["current_research_combo_candidate"]["safe_to_trade"] is False
     assert payload["current_research_combo_candidate"]["forward_validation_eligible"] is False
+    legacy_current = payload["current_research_combo_candidate"]["legacy_candidate"]
+    assert legacy_current["sector_capacity_exit_variant"] == "cat_stop_8_time_exit_20d"
     current_comparison = {
-        item["key"]: item for item in payload["current_research_combo_candidate"]["return_comparison"]
+        item["key"]: item for item in legacy_current["return_comparison"]
     }
     assert current_comparison["cat_stop_8_time_exit_20d_first_loss_wait"]["average_managed_return"] == pytest.approx(7.84)
     assert current_comparison["cat_stop_15_time_exit_10d_first_loss_wait"]["worst_window_return"] == pytest.approx(-15.17)
@@ -17544,6 +20586,7 @@ def test_strategy_research_workbench_degrades_partial_failure(db, monkeypatch):
 
 def test_strategy_research_workbench_falls_back_to_latest_completed_daily_plan(db, monkeypatch):
     signal_date = date(2098, 3, 8)
+    monkeypatch.setattr("app.api.routes_core_trading.beijing_today", lambda: date(2026, 6, 27))
     db.add(
         DailyPlanRunRecord(
             run_id="latest-combo-run",
@@ -20642,6 +23685,173 @@ def test_replacement_event_strict_quality_guard_filter_spec_matches_replay_conte
     assert high_position["matched"] is False
     assert low_smooth is not None
     assert low_smooth["matched"] is False
+
+
+def test_replacement_event_defended_non2025_source_filter_spec_matches_replay_context(db):
+    matched = ResearchWorkspaceService.trial_candidate_filter_match(
+        "TREND_PULLBACK",
+        "replacement_event_defended_non2025_source_v1",
+        {
+            "signal_year": 2026,
+            "route_regime": "HOT",
+            "sector_group": "科技成长",
+            "rps_fast": 88.0,
+            "sector_strength": 0.51,
+            "price_position_60": 0.82,
+            "smooth_momentum_25d_r2": 0.42,
+            "dry_volume_ratio": 1.20,
+        },
+    )
+    year_2025 = ResearchWorkspaceService.trial_candidate_filter_match(
+        "TREND_PULLBACK",
+        "replacement_event_defended_non2025_source_v1",
+        {
+            "signal_year": 2025,
+            "route_regime": "HOT",
+            "sector_group": "科技成长",
+            "rps_fast": 88.0,
+            "sector_strength": 0.51,
+            "price_position_60": 0.82,
+            "smooth_momentum_25d_r2": 0.42,
+            "dry_volume_ratio": 1.20,
+        },
+    )
+    cyclical = ResearchWorkspaceService.trial_candidate_filter_match(
+        "TREND_PULLBACK",
+        "replacement_event_defended_non2025_source_v1",
+        {
+            "signal_year": 2026,
+            "route_regime": "HOT",
+            "sector_group": "周期资源",
+            "rps_fast": 88.0,
+            "sector_strength": 0.51,
+            "price_position_60": 0.82,
+            "smooth_momentum_25d_r2": 0.42,
+            "dry_volume_ratio": 1.20,
+        },
+    )
+    dry_volume = ResearchWorkspaceService.trial_candidate_filter_match(
+        "TREND_PULLBACK",
+        "replacement_event_defended_non2025_source_v1",
+        {
+            "signal_year": 2026,
+            "route_regime": "HOT",
+            "sector_group": "科技成长",
+            "rps_fast": 88.0,
+            "sector_strength": 0.51,
+            "price_position_60": 0.82,
+            "smooth_momentum_25d_r2": 0.42,
+            "dry_volume_ratio": 1.50,
+        },
+    )
+
+    assert matched is not None
+    assert matched["candidate_type"] == "REPLACEMENT_EVENT_DEFENDED_SOURCE"
+    assert matched["base_rank_mode"] == "route_aware"
+    assert matched["matched"] is True
+    assert year_2025 is not None
+    assert year_2025["matched"] is False
+    assert cyclical is not None
+    assert cyclical["matched"] is False
+    assert dry_volume is not None
+    assert dry_volume["matched"] is False
+
+
+def test_daily_plan_matches_replacement_event_defended_source_with_signal_date_year(db):
+    service = DailyPlanService(db)
+    gate = {
+        "trial_candidates": [
+            {
+                "candidate_key": "replacement_event_defended_non2025_source_v1",
+                "candidate_type": "REPLACEMENT_EVENT_DEFENDED_SOURCE",
+                "label": "TREND defended non-2025 replacement-event source",
+                "evidence_role": "EXPAND_SAMPLE",
+                "status": "DEFENDED_SOURCE_REGISTERED_READY_FOR_TARGETED_PAPER_REPLAY",
+                "gate_tier": "DEFENDED_REPLACEMENT_EVENT_SAMPLE_GENERATION",
+            }
+        ]
+    }
+    signal = SimpleNamespace(
+        strategy_key="TREND_PULLBACK",
+        score=91.0,
+        features={
+            "trade_date": "2026-02-27",
+            "strategy_context": {
+                "route_regime": "HOT",
+                "sector_group": "科技成长",
+                "rps_fast": 88.0,
+                "sector_strength": 0.51,
+                "price_position_60": 0.82,
+                "smooth_momentum_25d_r2": 0.42,
+                "dry_volume_ratio": 1.20,
+            },
+        },
+    )
+
+    matches = service._trial_candidate_matches(signal, gate)
+
+    assert len(matches) == 1
+    assert matches[0]["candidate_key"] == "replacement_event_defended_non2025_source_v1"
+    assert matches[0]["candidate_type"] == "REPLACEMENT_EVENT_DEFENDED_SOURCE"
+    assert matches[0]["filter"]["include"][0] == {"factor": "signal_year", "not_equals": 2025}
+
+
+def test_strategy_research_exposes_defended_replacement_event_candidate_from_readiness_artifact(
+    db, monkeypatch, tmp_path
+):
+    artifact = tmp_path / "defended_source_readiness.json"
+    artifact.write_text(
+        json.dumps(
+            {
+                "decision": {
+                    "status": "DEFENDED_SOURCE_REGISTERED_READY_FOR_TARGETED_PAPER_REPLAY",
+                    "primary_action": "RUN_TARGETED_OFFLINE_SELECTED_PAPER_REPLAY_FOR_OFFLINE_ONLY_ROWS",
+                },
+                "strategy_key": "TREND_PULLBACK",
+                "candidate_key": "replacement_event_defended_non2025_source_v1",
+                "safe_to_trade": False,
+                "forward_validation_eligible": False,
+                "creates_trade_thesis": False,
+                "creates_position": False,
+                "places_order": False,
+                "counts_as_formal_forward": False,
+                "full_slot_restore_supported": False,
+                "coverage_diagnostic": {
+                    "offline": {
+                        "selected_sample_count": 3,
+                        "metrics": {"symbol_count": 3, "signal_date_count": 3},
+                    },
+                    "coverage": {
+                        "offline_only_metrics": {
+                            "managed_win_rate": 100.0,
+                            "managed_average_return": 20.1393,
+                            "win_rate_20d": 100.0,
+                            "average_return_20d": 13.3444,
+                            "worst_mae_pct": -5.2521,
+                        }
+                    },
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ResearchWorkspaceService, "REPLACEMENT_EVENT_DEFENDED_SOURCE_READINESS_PATH", artifact)
+
+    trend = ResearchWorkspaceService(db)._with_artifact_backed_guarded_candidates({})["TREND_PULLBACK"]
+    candidate = next(
+        row for row in trend if row["candidate_key"] == "replacement_event_defended_non2025_source_v1"
+    )
+
+    assert candidate["evidence_role"] == "EXPAND_SAMPLE"
+    assert candidate["candidate_type"] == "REPLACEMENT_EVENT_DEFENDED_SOURCE"
+    assert candidate["managed_win_rate"] == 100.0
+    assert candidate["managed_average_return"] == 20.1393
+    assert candidate["safe_to_trade"] is False
+    assert candidate["forward_validation_eligible"] is False
+    assert "TREND_PULLBACK" in DailyPlanService._trial_candidate_strategy_keys(
+        {"TREND_PULLBACK": {"trial_candidates": [candidate]}}
+    )
 
 
 def test_daily_plan_matches_replacement_event_strict_quality_guard_candidate(db):
@@ -27167,6 +30377,55 @@ def test_seed_strategies_retires_previous_versions_and_downgrades_capital_failed
     finally:
         ResearchWorkspaceService.strategy_research = original_strategy_research
         ReviewService.sync_forward_gate = original_sync_forward_gate
+
+
+def test_strategy_versions_endpoint_returns_latest_row_per_strategy(db):
+    db.execute(delete(StrategyVersionRecord).where(StrategyVersionRecord.strategy_key.in_(["TEST_LATEST_ONLY", "TEST_OTHER"])))
+    db.flush()
+    db.add_all(
+        [
+            StrategyVersionRecord(
+                strategy_key="TEST_LATEST_ONLY",
+                version="2026.06",
+                name="旧测试策略",
+                status="RETIRED",
+                parameters_json={"rank": 1},
+                backtest_json={"status": "OLD"},
+                source_note="test",
+                effective_from=date(2026, 6, 1),
+                retired_at=datetime(2026, 7, 1),
+            ),
+            StrategyVersionRecord(
+                strategy_key="TEST_LATEST_ONLY",
+                version="2026.10",
+                name="新测试策略",
+                status="ACTIVE",
+                parameters_json={"rank": 2},
+                backtest_json={"status": "LATEST"},
+                source_note="test",
+                effective_from=date(2026, 10, 1),
+            ),
+            StrategyVersionRecord(
+                strategy_key="TEST_OTHER",
+                version="2026.08",
+                name="其它测试策略",
+                status="SHADOW",
+                parameters_json={},
+                backtest_json={"status": "ONLY"},
+                source_note="test",
+                effective_from=date(2026, 8, 1),
+            ),
+        ]
+    )
+    db.flush()
+
+    rows = strategy_versions(refresh=False, db=db)
+    by_key = {row["strategy_key"]: row for row in rows if row["strategy_key"].startswith("TEST_")}
+
+    assert set(by_key) == {"TEST_LATEST_ONLY", "TEST_OTHER"}
+    assert by_key["TEST_LATEST_ONLY"]["version"] == "2026.10"
+    assert by_key["TEST_LATEST_ONLY"]["backtest"]["status"] == "LATEST"
+    assert by_key["TEST_OTHER"]["version"] == "2026.08"
 
 
 def test_seed_strategies_refreshes_current_version_parameters(db):

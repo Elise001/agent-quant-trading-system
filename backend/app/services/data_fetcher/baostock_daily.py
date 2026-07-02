@@ -43,16 +43,30 @@ class BaoStockDailyFetcher(MarketDataFetcher):
             raise BaoStockDataFetchError("baostock dependency is not installed") from exc
         self._login(bs)
         try:
-            rows = self._fetch_history_logged_in(
-                bs,
-                symbol,
-                count=max(1, (end_date - start_date).days + 1),
-                start=start_date,
-                end=end_date,
-            )
-            return rows
+            return self._fetch_history_range_logged_in(bs, symbol, start_date=start_date, end_date=end_date)
+        except BaoStockDataFetchError as exc:
+            if "用户未登录" not in str(exc):
+                raise
+            self._login(bs)
+            return self._fetch_history_range_logged_in(bs, symbol, start_date=start_date, end_date=end_date)
         finally:
             bs.logout()
+
+    def _fetch_history_range_logged_in(
+        self,
+        bs: Any,
+        symbol: str,
+        *,
+        start_date: date,
+        end_date: date,
+    ) -> list[dict[str, Any]]:
+        return self._fetch_history_logged_in(
+            bs,
+            symbol,
+            count=max(1, (end_date - start_date).days + 1),
+            start=start_date,
+            end=end_date,
+        )
 
     def fetch_histories(
         self,

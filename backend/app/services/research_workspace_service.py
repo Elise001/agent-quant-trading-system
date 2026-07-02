@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections import Counter, defaultdict
 from dataclasses import asdict
 from datetime import date, timedelta
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session, aliased
 
 from app.db.models import (
     DailyBarRecord,
+    MarketRegimeRecord,
     RecommendationOutcomeRecord,
     SectorStateRecord,
     StrategyResearchSampleRecord,
@@ -25,6 +27,14 @@ from app.services.backtest_config import load_backtest_config
 from app.services.core_market_data_service import CoreMarketDataService
 from app.services.market_state_service import MarketStateService
 from app.services.strategy_engine import StrategyEngine
+
+
+_SECTOR_STOCKS_CACHE_TTL_SECONDS = 60
+_sector_stocks_cache: dict[tuple[str, str, bool], tuple[float, list[dict]]] = {}
+
+
+def invalidate_market_workspace_cache() -> None:
+    _sector_stocks_cache.clear()
 
 
 class ResearchWorkspaceService:
@@ -68,6 +78,10 @@ class ResearchWorkspaceService:
     REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_AUDIT_PATH = (
         Path(__file__).resolve().parents[3]
         / "logs/replacement_event_strict_quality_guard_coverage_left_tail_audit_20260629.json"
+    )
+    REPLACEMENT_EVENT_DEFENDED_SOURCE_READINESS_PATH = (
+        Path(__file__).resolve().parents[3]
+        / "logs/trend_ex_cyclical_163_93_defended_source_replay_readiness_20260630.json"
     )
     REPLACEMENT_QUALITY_MIN_EVENTS = 20
     REPLACEMENT_QUALITY_MIN_HELPFUL_RATE = 55.0
@@ -193,7 +207,9 @@ class ResearchWorkspaceService:
 
     def market_overview(self) -> dict:
         latest_date = self.db.scalar(select(func.max(DailyBarRecord.trade_date)))
-        regime = MarketStateService(self.db).calculate(latest_date) if latest_date else None
+        regime = self._cached_market_regime(latest_date) if latest_date else None
+        if latest_date and regime is None:
+            regime = MarketStateService(self.db).calculate(latest_date)
         return {
             "latest_trade_date": latest_date,
             "regime": regime.regime if regime else "NOT_CALCULATED",
@@ -204,6 +220,21 @@ class ResearchWorkspaceService:
             "limit_down_count": regime.limit_down_count if regime else 0,
             "coverage": self.data.coverage(),
         }
+
+    def _cached_market_regime(self, trade_date: date | None) -> MarketRegimeRecord | None:
+        if trade_date is None:
+            return None
+        record = self.db.scalar(select(MarketRegimeRecord).where(MarketRegimeRecord.trade_date == trade_date))
+        if record is None:
+            return None
+        if (record.evidence_json or {}).get("calculation_version") != MarketStateService.CALCULATION_VERSION:
+            return None
+        sector_count = self.db.scalar(
+            select(func.count(SectorStateRecord.id)).where(SectorStateRecord.trade_date == trade_date)
+        )
+        if not sector_count:
+            return None
+        return record
 
     def sectors(self) -> list[dict]:
         latest = self.db.scalar(select(func.max(SectorStateRecord.trade_date)))
@@ -231,12 +262,15 @@ class ResearchWorkspaceService:
             ]
         return self._fallback_sectors()
 
-    def sector_stocks(self, sector: str) -> list[dict]:
+    def sector_stocks(self, sector: str, *, detail: bool = False) -> list[dict]:
         latest = self.db.scalar(select(func.max(DailyBarRecord.trade_date)))
         if latest is None:
             return []
-        self.contexts.cross_section(latest)
-        self.contexts.strategy_context("__warmup__", None, latest)
+        cache_key = (str(latest), sector, detail)
+        now = time.monotonic()
+        cached = _sector_stocks_cache.get(cache_key)
+        if cached and cached[0] > now:
+            return cached[1]
         rows = self.db.execute(
             select(SymbolUniverseRecord, DailyBarRecord)
             .join(DailyBarRecord, DailyBarRecord.symbol == SymbolUniverseRecord.symbol)
@@ -244,27 +278,30 @@ class ResearchWorkspaceService:
         ).all()
         values = []
         for universe, bar in rows:
-            bundle = self.contexts.build(universe.symbol, sector, latest)
-            frame = bundle.frame
-            previous_close = float(frame["close"].iloc[-2]) if len(frame) >= 2 else None
-            change_base = bar.pre_close or previous_close
+            change_base = bar.pre_close
             change = ((bar.close / change_base - 1) * 100) if change_base else None
-            signals = self.engine.analyze(frame, context=bundle.strategy_context)
-            values.append(
-                {
-                    "symbol": universe.symbol,
-                    "name": universe.name,
-                    "sector": sector,
-                    "trade_date": latest,
-                    "close": bar.qfq_close or bar.close,
-                    "change_pct": change,
-                    "amount": bar.amount,
-                    "turnover_rate": bar.turnover_rate,
-                    "history_bars": len(frame),
-                    "baseline": self.engine.baseline(frame),
-                    "strategies": [signal.strategy_key for signal in signals],
-                }
-            )
+            item = {
+                "symbol": universe.symbol,
+                "name": universe.name,
+                "sector": sector,
+                "trade_date": latest,
+                "close": bar.qfq_close or bar.close,
+                "change_pct": change,
+                "amount": bar.amount,
+                "turnover_rate": bar.turnover_rate,
+            }
+            if detail:
+                bundle = self.contexts.build(universe.symbol, sector, latest)
+                frame = bundle.frame
+                signals = self.engine.analyze(frame, context=bundle.strategy_context)
+                item.update(
+                    {
+                        "history_bars": len(frame),
+                        "baseline": self.engine.baseline(frame),
+                        "strategies": [signal.strategy_key for signal in signals],
+                    }
+                )
+            values.append(item)
         ranked = sorted(
             values, key=lambda item: (item["change_pct"] is not None, item["change_pct"] or -99), reverse=True
         )
@@ -272,8 +309,11 @@ class ResearchWorkspaceService:
             item["role"] = (
                 "LEADER" if index == 0 and (item["change_pct"] or 0) > 0 else "CORE" if index < 3 else "FOLLOWER"
             )
-            if (item["change_pct"] or 0) < 0 or item["baseline"].get("status") == "BELOW_MA20":
+            if (item["change_pct"] or 0) < 0 or (item.get("baseline") or {}).get("status") == "BELOW_MA20":
                 item["role"] = "RISK"
+            if "strategies" not in item:
+                item["strategies"] = []
+        _sector_stocks_cache[cache_key] = (now + _SECTOR_STOCKS_CACHE_TTL_SECONDS, ranked)
         return ranked
 
     def market_search(self, query: str, limit: int = 8) -> list[dict]:
@@ -3135,6 +3175,25 @@ class ResearchWorkspaceService:
                 ],
             },
             {
+                "key": "replacement_event_defended_non2025_source_v1",
+                "base_rank_mode": "route_aware",
+                "description": "TREND defended replacement-event source：非2025、HOT/EXPANSION、非周期、强RPS、温和价格位置和平滑动量",
+                "candidate_type": "REPLACEMENT_EVENT_DEFENDED_SOURCE",
+                "include": [
+                    {"factor": "signal_year", "not_equals": 2025},
+                    {"factor": "route_regime", "in": ["HOT", "EXPANSION"]},
+                    {
+                        "factor": "sector_group",
+                        "in": ["先进制造", "公用运输", "医药健康", "科技成长", "综合行业", "金融地产"],
+                    },
+                    {"factor": "rps_fast", "min": 85.0},
+                    {"factor": "sector_strength", "min": 0.45},
+                    {"factor": "price_position_60", "max": 0.88},
+                    {"factor": "smooth_momentum_25d_r2", "min": 0.20},
+                    {"factor": "dry_volume_ratio", "max": 1.30},
+                ],
+            },
+            {
                 "key": "trend_breadth_guard_filter_breadth_ge074",
                 "base_rank_mode": "trend_breadth_guard",
                 "description": "TREND 只保留市场宽度不低于 0.74 的信号日样本",
@@ -3300,10 +3359,24 @@ class ResearchWorkspaceService:
 
     @classmethod
     def _context_matches_range(cls, context: dict, condition: dict) -> bool:
-        value = context.get(str(condition.get("factor") or ""))
+        factor = str(condition.get("factor") or "")
+        value = cls._context_filter_value(context, factor)
         if value is None:
             return False
         return cls._value_matches_range(value, condition)
+
+    @staticmethod
+    def _context_filter_value(context: dict, factor: str) -> object | None:
+        if factor == "signal_year":
+            value = context.get("signal_year")
+            if value is None:
+                signal_date = context.get("signal_date")
+                if hasattr(signal_date, "year"):
+                    value = signal_date.year
+                elif isinstance(signal_date, str) and len(signal_date) >= 4:
+                    value = signal_date[:4]
+            return value
+        return context.get(factor)
 
     def _sample_matches_capital_filter(self, row: StrategyResearchSampleRecord, spec: dict) -> bool:
         for condition in spec.get("include") or []:
@@ -4049,6 +4122,7 @@ class ResearchWorkspaceService:
                 self._repair_split_rpsfast_exclusion_research_candidate(),
                 self._repair_combo_guarded_complement_candidate(),
                 self._replacement_event_strict_quality_guard_candidate(),
+                self._replacement_event_defended_source_candidate(),
             )
             if candidate is not None
         ]
@@ -4134,6 +4208,69 @@ class ResearchWorkspaceService:
             "full_slot_restore_supported": False,
             "boundary_note": (
                 "Replacement-event strict quality guard is exposed for paper-only review; "
+                "it is not production, formal-forward, real trade, or stock-slot restoration."
+            ),
+        }
+
+    def _replacement_event_defended_source_candidate(self) -> dict | None:
+        artifact = self._load_replacement_event_defended_source_readiness_artifact()
+        if not artifact:
+            return None
+        decision = artifact.get("decision") or {}
+        if decision.get("status") != "DEFENDED_SOURCE_REGISTERED_READY_FOR_TARGETED_PAPER_REPLAY":
+            return None
+        if any(
+            artifact.get(key) is not False
+            for key in (
+                "safe_to_trade",
+                "forward_validation_eligible",
+                "creates_trade_thesis",
+                "creates_position",
+                "places_order",
+                "counts_as_formal_forward",
+                "full_slot_restore_supported",
+            )
+        ):
+            return None
+        candidate_key = str(artifact.get("candidate_key") or "")
+        strategy_key = str(artifact.get("strategy_key") or "")
+        if candidate_key != "replacement_event_defended_non2025_source_v1" or strategy_key != "TREND_PULLBACK":
+            return None
+        diagnostic = artifact.get("coverage_diagnostic") or {}
+        offline = diagnostic.get("offline") or {}
+        coverage = diagnostic.get("coverage") or {}
+        metrics = coverage.get("offline_only_metrics") or offline.get("metrics") or {}
+        return {
+            "candidate_key": candidate_key,
+            "label": "TREND defended non-2025 replacement-event source",
+            "candidate_type": "REPLACEMENT_EVENT_DEFENDED_SOURCE",
+            "strategy_key": strategy_key,
+            "evidence_role": "EXPAND_SAMPLE",
+            "status": decision.get("status"),
+            "gate_tier": "DEFENDED_REPLACEMENT_EVENT_SAMPLE_GENERATION",
+            "next_action": decision.get("primary_action"),
+            "sample_count": offline.get("selected_sample_count"),
+            "symbol_count": ((offline.get("metrics") or {}).get("symbol_count")),
+            "anchor_count": ((offline.get("metrics") or {}).get("signal_date_count")),
+            "selected_sample_count": offline.get("selected_sample_count"),
+            "selected_symbol_count": ((offline.get("metrics") or {}).get("symbol_count")),
+            "selected_signal_date_count": ((offline.get("metrics") or {}).get("signal_date_count")),
+            "managed_win_rate": metrics.get("managed_win_rate"),
+            "managed_average_return": metrics.get("managed_average_return"),
+            "win_rate_20d": metrics.get("win_rate_20d"),
+            "average_return_20d": metrics.get("average_return_20d"),
+            "worst_mae": metrics.get("worst_mae_pct"),
+            "source_artifact": str(self.REPLACEMENT_EVENT_DEFENDED_SOURCE_READINESS_PATH),
+            "requires_forward_trial_before_promotion": True,
+            "requires_guarded_spec_before_trial": False,
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "full_slot_restore_supported": False,
+            "boundary_note": (
+                "Defended replacement-event source is exposed for targeted paper replay only; "
                 "it is not production, formal-forward, real trade, or stock-slot restoration."
             ),
         }
@@ -4366,6 +4503,15 @@ class ResearchWorkspaceService:
 
     def _load_replacement_event_strict_quality_guard_audit_artifact(self) -> dict | None:
         path = self.REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_AUDIT_PATH
+        if not path.exists():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def _load_replacement_event_defended_source_readiness_artifact(self) -> dict | None:
+        path = self.REPLACEMENT_EVENT_DEFENDED_SOURCE_READINESS_PATH
         if not path.exists():
             return None
         try:
@@ -4662,7 +4808,10 @@ class ResearchWorkspaceService:
 
     @staticmethod
     def _trial_candidate_priority(candidate: dict) -> int:
-        if str(candidate.get("candidate_type") or "") == "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD":
+        if str(candidate.get("candidate_type") or "") in {
+            "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD",
+            "REPLACEMENT_EVENT_DEFENDED_SOURCE",
+        }:
             return 0
         order = {
             "PUBLISH_REVIEW": 0,
@@ -6647,6 +6796,8 @@ class ResearchWorkspaceService:
     @classmethod
     def _sample_context_value(cls, row: StrategyResearchSampleRecord, factor: str) -> object | None:
         context = (row.details_json or {}).get("strategy_context") or {}
+        if factor == "signal_year":
+            return row.signal_date.year if row.signal_date else None
         if factor == "market_breadth_60" and context.get(factor) is None:
             value = row.market_breadth_60
         else:

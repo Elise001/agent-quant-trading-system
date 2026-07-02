@@ -71,7 +71,7 @@ class BasicSymbolInitializer:
             delisted_on = self._date(row.get("outDate") or row.get("delist_date") or row.get("delistDate"))
             record.listed_on = listed_on or record.listed_on
             record.delisted_on = delisted_on or record.delisted_on
-            if record.delisted_on:
+            if record.delisted_on or self._is_delisted_name(record.name):
                 record.listed_status = "DELISTED"
                 delisted += 1
             record.industry_board = industry
@@ -147,6 +147,9 @@ class BasicSymbolInitializer:
         if status in {"1", "ACTIVE", "active"}:
             return "ACTIVE"
         return "PAUSED"
+
+    def _is_delisted_name(self, name: str | None) -> bool:
+        return bool(name and name.strip().startswith("退市"))
 
     def _json_safe_record(self, record: dict[str, Any]) -> dict[str, Any]:
         return {str(key): value.item() if hasattr(value, "item") else value for key, value in record.items()}

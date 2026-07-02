@@ -35,8 +35,9 @@ class MarketStateService:
             and (existing.evidence_json or {}).get("selection_route", {}).get("sample_size")
             == route.get("sample_size")
         ):
-            self._calculate_sectors(trade_date)
-            self.db.commit()
+            if not self._sectors_calculated(trade_date):
+                self._calculate_sectors(trade_date)
+                self.db.commit()
             return existing
         breadth = sum(change > 0 for change in changes) / len(changes) if changes else 0.5
         limit_up = sum(change >= 9.5 for change in changes)
@@ -249,6 +250,14 @@ class MarketStateService:
             )
         )
         return row.strength if row else 0.5
+
+    def _sectors_calculated(self, trade_date: date) -> bool:
+        return (
+            self.db.scalar(
+                select(func.count(SectorStateRecord.id)).where(SectorStateRecord.trade_date == trade_date)
+            )
+            or 0
+        ) > 0
 
     def _calculate_sectors(self, trade_date: date) -> None:
         current = aliased(DailyBarRecord)

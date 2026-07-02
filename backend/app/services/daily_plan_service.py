@@ -75,7 +75,25 @@ class DailyPlanService:
         Path(__file__).resolve().parents[3]
         / "logs/simulated_combo_slot_impact_validation_20260629.json"
     )
+    TREND_EX_CYCLICAL_SELECTED_AUDIT_PATH = (
+        Path(__file__).resolve().parents[3]
+        / "logs/trend_ex_cyclical_selected_audit_20260629.json"
+    )
+    TREND_EX_CYCLICAL_CONCENTRATION_MITIGATION_PATH = (
+        Path(__file__).resolve().parents[3]
+        / "logs/trend_ex_cyclical_concentration_mitigation_20260629.json"
+    )
+    WYCKOFF_STRUCTURAL_CAPACITY_SLOT_AUDIT_PATH = (
+        Path(__file__).resolve().parents[3]
+        / "logs/wyckoff_structural_capacity_slot_audit_20260701.json"
+    )
+    WYCKOFF_STRUCTURAL_SHADOW_SOURCE_AUDIT_PATH = (
+        Path(__file__).resolve().parents[3]
+        / "logs/wyckoff_structural_shadow_source_audit_20260701.json"
+    )
     REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS = (
+        TREND_EX_CYCLICAL_SELECTED_AUDIT_PATH,
+        TREND_EX_CYCLICAL_CONCENTRATION_MITIGATION_PATH,
         REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATH,
         Path(__file__).resolve().parents[3]
         / "logs/repair_split_capped_2slot_research_review_package_20260629.json",
@@ -535,17 +553,27 @@ class DailyPlanService:
                         ),
                     }
                 )
-        combo_candidate = DailyPlanService._simulated_combo_trial_candidate_from_artifact()
-        if combo_candidate is not None and not any(
-            str(item["candidate"].get("candidate_key") or "") == str(combo_candidate.get("candidate_key") or "")
-            for item in ranked
+        for combo_strategy_key, combo_candidate, combo_score_tier in (
+            DailyPlanService._trend_ex_cyclical_combo_trial_candidates_from_artifacts()
+            + [
+                (
+                    "COMBO_WEAK_REPAIR_FILTERED",
+                    DailyPlanService._simulated_combo_trial_candidate_from_artifact(),
+                    1,
+                )
+            ]
         ):
+            if combo_candidate is None or any(
+                str(item["candidate"].get("candidate_key") or "") == str(combo_candidate.get("candidate_key") or "")
+                for item in ranked
+            ):
+                continue
             ranked.append(
                 {
-                    "strategy_key": "COMBO_WEAK_REPAIR_FILTERED",
+                    "strategy_key": combo_strategy_key,
                     "candidate": combo_candidate,
                     "score": (
-                        1,
+                        combo_score_tier,
                         float(combo_candidate.get("managed_average_return") or -999.0),
                         float(combo_candidate.get("managed_win_rate") or -999.0),
                         int(combo_candidate.get("selected_sample_count") or 0),
@@ -570,10 +598,16 @@ class DailyPlanService:
             metrics = {
                 "sample_count": candidate.get("sample_count"),
                 "selected_sample_count": candidate.get("selected_sample_count"),
+                "signal_date_count": candidate.get("signal_date_count"),
                 "managed_win_rate": candidate.get("managed_win_rate"),
                 "managed_average_return": candidate.get("managed_average_return"),
                 "win_rate_20d": candidate.get("win_rate_20d"),
                 "average_return_20d": candidate.get("average_return_20d"),
+                "date_win_rate": candidate.get("date_win_rate"),
+                "average_date_return": candidate.get("average_date_return"),
+                "worst_date_return": candidate.get("worst_date_return"),
+                "worst_trade_return": candidate.get("worst_trade_return"),
+                "worst_mae": candidate.get("worst_mae"),
             }
             summaries.append(
                 {
@@ -603,6 +637,15 @@ class DailyPlanService:
                     "requires_left_tail_review": requires_left_tail_review,
                     "blockers": blockers,
                     "review_flags": review_flags,
+                    "evidence_artifacts": candidate.get("evidence_artifacts") or [],
+                    "concentration_warning": (slot_review or {}).get("concentration_warning")
+                    or candidate.get("concentration_warning")
+                    or {},
+                    "historical_evidence": candidate.get("historical_evidence") or {},
+                    "failure_conditions": candidate.get("failure_conditions") or [
+                        "downgrade_if_combo_level_return_win_left_tail_or_sample_maturity_fails",
+                        "switch_to_stronger_alternative_after_two_non_improving_combo_reviews",
+                    ],
                     "paper_review_plan": {
                         "status": "SCHEDULED",
                         "source": "RESEARCH_PAPER_ONLY",
@@ -619,6 +662,9 @@ class DailyPlanService:
                             "slot_fill",
                             "candidate_vs_cash",
                             "left_tail_monitor",
+                            "concentration_warning",
+                            "sample_maturity_speed",
+                            "replacement_event_evidence",
                         ],
                         "slot_policy": {
                             "recommended_research_slots": recommended_slots,
@@ -631,6 +677,7 @@ class DailyPlanService:
                             "downgrade_to_one_research_slot_if_left_tail_fails",
                             "keep_cash_reserve_for_unfilled_or_left_tail_slots",
                             "replace_candidate_if_offline_selected_edge_decays",
+                            "switch_to_backup_or_stronger_combo_if_concentration_persists",
                         ],
                         "creates_outcome": False,
                         "counts_as_formal_forward": False,
@@ -639,6 +686,221 @@ class DailyPlanService:
                 }
             )
         return summaries
+
+    @staticmethod
+    def _trend_ex_cyclical_combo_trial_candidates_from_artifacts() -> list[tuple[str, dict[str, Any] | None, int]]:
+        primary_path = DailyPlanService.TREND_EX_CYCLICAL_SELECTED_AUDIT_PATH
+        mitigation_path = DailyPlanService.TREND_EX_CYCLICAL_CONCENTRATION_MITIGATION_PATH
+        if (
+            primary_path not in DailyPlanService.REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS
+            and mitigation_path not in DailyPlanService.REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS
+        ):
+            return []
+        try:
+            primary = json.loads(primary_path.read_text(encoding="utf-8")) if primary_path.exists() else {}
+            mitigation = json.loads(mitigation_path.read_text(encoding="utf-8")) if mitigation_path.exists() else {}
+        except (OSError, json.JSONDecodeError):
+            return []
+        candidates: list[tuple[str, dict[str, Any] | None, int]] = []
+        if primary.get("artifact") == "TREND_EX_CYCLICAL_SELECTED_AUDIT":
+            candidates.append(
+                (
+                    "COMBO_TREND_EX_CYCLICAL_RESEARCH",
+                    DailyPlanService._trend_ex_cyclical_combo_candidate(
+                        candidate_key="trend_ex_cyclical_combo_primary_150_90_v1",
+                        candidate_type="TREND_EX_CYCLICAL_SELECTED_RESEARCH_COMBO",
+                        label="TREND 非周期 3槽 150/90 研究组合",
+                        gate_tier="PRIMARY_150_90_NUMERIC_PASS_CONCENTRATION_REVIEW",
+                        next_action="SHOW_IN_DAILY_PLAN_RESEARCH_PREVIEW_WITH_CONCENTRATION_AUDIT",
+                        metrics=primary.get("metrics") or {},
+                        concentration=primary.get("concentration") or {},
+                        config=primary.get("primary_config") or {},
+                        filter_config=primary.get("primary_filter") or {},
+                        decision=primary.get("decision"),
+                        artifact_path=primary_path,
+                        backup_key="trend_ex_cyclical_combo_mitigation_157_90_v1",
+                    ),
+                    3,
+                )
+            )
+        best4 = (((mitigation.get("search_space") or {}).get("by_slots") or {}).get("4") or {}).get("best") or {}
+        if mitigation.get("artifact") == "TREND_EX_CYCLICAL_CONCENTRATION_MITIGATION" and best4:
+            candidates.append(
+                (
+                    "COMBO_TREND_EX_CYCLICAL_RESEARCH",
+                    DailyPlanService._trend_ex_cyclical_combo_candidate(
+                        candidate_key="trend_ex_cyclical_combo_mitigation_157_90_v1",
+                        candidate_type="TREND_EX_CYCLICAL_CONCENTRATION_MITIGATION_COMBO",
+                        label="TREND 非周期 4槽 157/90 风险缓解备选组合",
+                        gate_tier="BACKUP_157_90_CONCENTRATION_MITIGATION_REVIEW",
+                        next_action="KEEP_AS_BACKUP_IF_PRIMARY_CONCENTRATION_OR_LEFT_TAIL_BLOCKS",
+                        metrics=best4.get("metrics") or {},
+                        concentration=best4.get("concentration") or {},
+                        config=best4.get("config") or {},
+                        filter_config=best4.get("filter") or {},
+                        decision=mitigation.get("decision"),
+                        artifact_path=mitigation_path,
+                        backup_key=None,
+                    ),
+                    2,
+                )
+            )
+        return candidates
+
+    @staticmethod
+    def _trend_ex_cyclical_combo_candidate(
+        *,
+        candidate_key: str,
+        candidate_type: str,
+        label: str,
+        gate_tier: str,
+        next_action: str,
+        metrics: dict[str, Any],
+        concentration: dict[str, Any],
+        config: dict[str, Any],
+        filter_config: dict[str, Any],
+        decision: Any,
+        artifact_path: Path,
+        backup_key: str | None,
+    ) -> dict[str, Any]:
+        return {
+            "candidate_key": candidate_key,
+            "candidate_type": candidate_type,
+            "label": label,
+            "evidence_role": "EXPAND_SAMPLE",
+            "gate_tier": gate_tier,
+            "next_action": next_action,
+            "base_rank_mode": config.get("mode") or "score",
+            "sample_count": metrics.get("selected_trades"),
+            "selected_sample_count": metrics.get("selected_trades"),
+            "signal_date_count": metrics.get("signal_dates"),
+            "managed_win_rate": metrics.get("trade_win_rate_pct"),
+            "managed_average_return": metrics.get("average_trade_return_pct"),
+            "win_rate_20d": metrics.get("trade_win_rate_pct"),
+            "average_return_20d": metrics.get("average_trade_return_pct"),
+            "date_win_rate": metrics.get("date_win_rate_pct"),
+            "average_date_return": metrics.get("average_date_return_pct"),
+            "worst_date_return": metrics.get("worst_date_return_pct"),
+            "worst_trade_return": metrics.get("worst_trade_return_pct"),
+            "worst_mae": metrics.get("worst_mae_pct"),
+            "historical_evidence": {
+                "source": "HISTORICAL_REPLAY_SELECTED_ROW_COMBO_AUDIT",
+                "decision": decision,
+                "selected_by_sleeve": metrics.get("selected_by_sleeve") or {},
+                "config": config,
+                "filter": filter_config,
+                "provenance": "historical replay / simulated combo audit only",
+            },
+            "concentration_warning": DailyPlanService._trend_ex_cyclical_concentration_warning(concentration),
+            "failure_conditions": [
+                "downgrade_if_max_year_share_stays_ge_45pct_without_new_diversifying_evidence",
+                "downgrade_if_left_tail_breaks_worst_date_minus8_or_worst_mae_minus22_research_floor",
+                "downgrade_if_trade_win_or_average_return_falls_below_primary_combo_baseline",
+                "switch_to_backup_or_stronger_combo_after_two_non_improving_combo_level_reviews",
+            ],
+            "evidence_artifacts": [str(artifact_path)],
+            "backup_candidate_key": backup_key,
+        }
+
+    @staticmethod
+    def _trend_ex_cyclical_concentration_warning(concentration: dict[str, Any]) -> dict[str, Any]:
+        dates_with_two = concentration.get("dates_with_two_trend")
+        dates_with_two_count = concentration.get("dates_with_two_trend_count")
+        if dates_with_two_count is None and isinstance(dates_with_two, list):
+            dates_with_two_count = len(dates_with_two)
+        top_quarters = concentration.get("top_quarters")
+        if not top_quarters and isinstance(concentration.get("by_quarter_trades"), dict):
+            top_quarters = [
+                {"key": key, "count": count}
+                for key, count in sorted(
+                    concentration.get("by_quarter_trades", {}).items(),
+                    key=lambda item: int(item[1] or 0),
+                    reverse=True,
+                )[:8]
+            ]
+        return {
+            "flags": concentration.get("flags") or [],
+            "max_year_share_pct": concentration.get("max_year_share_pct"),
+            "max_quarter_share_pct": concentration.get("max_quarter_share_pct"),
+            "max_month_share_pct": concentration.get("max_month_share_pct"),
+            "dates_with_two_trend_count": dates_with_two_count,
+            "unique_symbols": concentration.get("unique_symbols"),
+            "repeated_symbol_count": concentration.get("repeated_symbol_count"),
+            "max_symbol_repeat": concentration.get("max_symbol_repeat"),
+            "by_year_trades": concentration.get("by_year_trades") or {},
+            "top_quarters": top_quarters or [],
+            "top_months": concentration.get("top_months") or [],
+        }
+
+    @staticmethod
+    def _wyckoff_structural_fifth_watch_from_artifact() -> dict[str, Any] | None:
+        path = DailyPlanService.WYCKOFF_STRUCTURAL_CAPACITY_SLOT_AUDIT_PATH
+        if not path.exists():
+            return None
+        try:
+            artifact = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if artifact.get("artifact") != "WYCKOFF_STRUCTURAL_CAPACITY_SLOT_AUDIT":
+            return None
+        decision = artifact.get("decision") or {}
+        watch = artifact.get("best_watch_package") or {}
+        metrics = watch.get("watch_metrics") or {}
+        rows = list(watch.get("watch_rows") or [])
+        if not metrics or not rows:
+            return None
+        return {
+            "candidate_key": "WYCKOFF_STRUCTURAL_FIFTH_WATCH",
+            "label": "Wyckoff 结构第五观察位",
+            "status": "RESEARCH_SHADOW_ONLY",
+            "launch_scope": "RESEARCH_SHADOW_ONLY",
+            "source": "LOCAL_HISTORICAL_REPLAY_CAPACITY_SLOT_AUDIT",
+            "source_artifact": str(path),
+            "supporting_artifacts": [
+                str(DailyPlanService.WYCKOFF_STRUCTURAL_SHADOW_SOURCE_AUDIT_PATH),
+                str(path),
+            ],
+            "base_combo_key": artifact.get("candidate_key"),
+            "filter_label": (watch.get("visible_source_filter") or {}).get("label"),
+            "strategy_keys": (watch.get("visible_source_filter") or {}).get("strategies") or [],
+            "metrics": {
+                "rows": metrics.get("rows"),
+                "signal_dates": metrics.get("signal_dates"),
+                "symbols": metrics.get("symbols"),
+                "win_rate_20d_pct": metrics.get("win_rate_20d_pct"),
+                "average_return_20d_pct": metrics.get("average_return_20d_pct"),
+                "worst_return_20d_pct": metrics.get("worst_return_20d_pct"),
+                "worst_mae_pct": metrics.get("worst_mae_pct"),
+                "top_year_share_pct": metrics.get("top_year_share_pct"),
+                "by_year": metrics.get("by_year") or {},
+            },
+            "source_metrics": watch.get("source_metrics") or {},
+            "rows": rows[:12],
+            "decision": {
+                "status": decision.get("status"),
+                "primary_action": decision.get("primary_action"),
+                "candidate_spec_count": decision.get("candidate_spec_count"),
+                "capacity_package_count": decision.get("capacity_package_count"),
+                "passing_capacity_package_count": decision.get("passing_capacity_package_count"),
+                "watch_candidate_count": decision.get("watch_candidate_count"),
+            },
+            "safe_to_trade": False,
+            "forward_validation_eligible": False,
+            "creates_trade_thesis": False,
+            "creates_position": False,
+            "places_order": False,
+            "counts_as_formal_forward": False,
+            "switch_daily_plan_current": False,
+            "affects_candidate_ranking": False,
+            "fills_capacity_slot": False,
+            "can_confirm_buy": False,
+            "blockers": [
+                "NOT_PRIMARY_COMBO",
+                "CAPACITY_FILL_GATE_FAILED",
+                "RESEARCH_SHADOW_ONLY",
+            ],
+            "note": "仅作为第五观察位展示 Wyckoff 结构样本，不替代主组合，不补正式槽位，不生成 thesis、position 或订单。",
+        }
 
     @staticmethod
     def _simulated_combo_trial_candidate_from_artifact() -> dict[str, Any] | None:
@@ -707,6 +969,9 @@ class DailyPlanService:
             artifact = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None
+        trend_review = DailyPlanService._trend_ex_cyclical_combo_slot_review(candidate_key, artifact, path)
+        if trend_review is not None:
+            return trend_review
         if str(artifact.get("candidate_key") or "") != str(candidate_key):
             simulated_combo_review = DailyPlanService._simulated_combo_slot_review(candidate_key, artifact, path)
             if simulated_combo_review is not None:
@@ -787,6 +1052,83 @@ class DailyPlanService:
                     slot_policy.get("requires_left_tail_review", bool(review_flags or "LEFT_TAIL" in str(selected.get("gate") or "")))
                 ),
                 "review_flags": list(slot_policy.get("review_flags") or review_flags or ["LEFT_TAIL_REVIEW_REQUIRED"]),
+                "blockers": blockers,
+            },
+        }
+
+    @staticmethod
+    def _trend_ex_cyclical_combo_slot_review(
+        candidate_key: Any,
+        artifact: dict[str, Any],
+        path: Path,
+    ) -> dict[str, Any] | None:
+        key = str(candidate_key)
+        metrics: dict[str, Any] = {}
+        concentration: dict[str, Any] = {}
+        config: dict[str, Any] = {}
+        filter_config: dict[str, Any] = {}
+        decision = artifact.get("decision")
+        source = artifact.get("artifact")
+        if source == "TREND_EX_CYCLICAL_SELECTED_AUDIT" and key == "trend_ex_cyclical_combo_primary_150_90_v1":
+            metrics = artifact.get("metrics") or {}
+            concentration = artifact.get("concentration") or {}
+            config = artifact.get("primary_config") or {}
+            filter_config = artifact.get("primary_filter") or {}
+        elif source == "TREND_EX_CYCLICAL_CONCENTRATION_MITIGATION" and key == "trend_ex_cyclical_combo_mitigation_157_90_v1":
+            best = (((artifact.get("search_space") or {}).get("by_slots") or {}).get("4") or {}).get("best") or {}
+            metrics = best.get("metrics") or {}
+            concentration = best.get("concentration") or {}
+            config = best.get("config") or {}
+            filter_config = best.get("filter") or {}
+        else:
+            return None
+        slots = int(metrics.get("slots") or config.get("slots") or 0)
+        flags = list(concentration.get("flags") or [])
+        blockers = ["PAPER_COMBO_REVIEW_REQUIRED"]
+        if flags:
+            blockers.append("CONCENTRATION_REVIEW_REQUIRED")
+        if float(concentration.get("max_year_share_pct") or 0.0) >= 45.0:
+            blockers.append("MAX_YEAR_SHARE_GE_45")
+        blockers = sorted(set(blockers))
+        review_flags = sorted(set(flags + ["PAPER_COMBO_REVIEW_REQUIRED", "RESEARCH_PAPER_ONLY_BOUNDARY"]))
+        requires_left_tail_review = (
+            bool(flags)
+            or float(metrics.get("worst_mae_pct") or 0.0) <= -21.0
+            or float(metrics.get("worst_trade_return_pct") or 0.0) <= -17.0
+        )
+        return {
+            "source": source,
+            "artifact": str(path),
+            "decision": decision,
+            "sample_count": metrics.get("selected_trades"),
+            "signal_date_count": metrics.get("signal_dates"),
+            "selected_slot_review": {
+                "slots": slots,
+                "gate": "PRIMARY_NUMERIC_PASS_CONCENTRATION_REVIEW"
+                if slots == 3
+                else "BACKUP_CONCENTRATION_MITIGATION_REVIEW",
+                "selected_sample_count": metrics.get("selected_trades"),
+                "signal_date_count": metrics.get("signal_dates"),
+                "years": metrics.get("years"),
+                "managed_win_rate": metrics.get("trade_win_rate_pct"),
+                "managed_average_return": metrics.get("average_trade_return_pct"),
+                "managed_worst_return": metrics.get("worst_trade_return_pct"),
+                "worst_mae": metrics.get("worst_mae_pct"),
+                "date_win_rate": metrics.get("date_win_rate_pct"),
+                "date_average_return": metrics.get("average_date_return_pct"),
+                "worst_date_return": metrics.get("worst_date_return_pct"),
+                "selected_by_sleeve": metrics.get("selected_by_sleeve") or {},
+                "config": config,
+                "filter": filter_config,
+                "review_flags": review_flags,
+                "blockers": blockers,
+            },
+            "concentration_warning": DailyPlanService._trend_ex_cyclical_concentration_warning(concentration),
+            "slot_policy": {
+                "recommended_research_slots": slots,
+                "max_research_slots": slots,
+                "requires_left_tail_review": requires_left_tail_review,
+                "review_flags": review_flags,
                 "blockers": blockers,
             },
         }
@@ -6245,6 +6587,7 @@ class DailyPlanService:
             for thesis in theses
             if (thesis.features_json or {}).get("recommendation_tier") == "RESEARCH_TRIAL"
         ]
+        research_shadow_watch = self._wyckoff_structural_fifth_watch_from_artifact()
         if not research_rows:
             target_slots = self.RESEARCH_TRIAL_RECOMMENDATION_LIMIT
             review_schedule = self._research_combo_review_schedule([], today=beijing_today())
@@ -6356,6 +6699,7 @@ class DailyPlanService:
                 "execution_audit": execution_audit or self._daily_plan_execution_audit([]),
                 "next_iteration_action": None,
                 "portfolio_status": portfolio_status,
+                "research_shadow_watch": research_shadow_watch,
                 "message": (
                     market_gate_context["message"]
                     if market_gate_context
@@ -6598,6 +6942,7 @@ class DailyPlanService:
             "execution_audit": execution_audit or self._daily_plan_execution_audit([]),
             "next_iteration_action": (iteration_queue[0]["recommended_action"] if iteration_queue else None),
             "portfolio_status": portfolio_status,
+            "research_shadow_watch": research_shadow_watch,
             "message": (
                 f"今日计划研究级组合包含 {len(sleeve_rows)} 条策略腿，{actionable} 条仍可等待，"
                 f"{missed} 条已错过，{cash_reserve_slots} 个槽位保持观望。"
@@ -6756,9 +7101,14 @@ class DailyPlanService:
     def _research_combo_market_gate_context(run_summary: dict[str, Any]) -> dict[str, Any] | None:
         scan = run_summary.get("scan") or {}
         market_regime = run_summary.get("market_regime") or {}
-        reason = str(scan.get("reason") or market_regime.get("regime") or "").upper()
+        reason = str(
+            scan.get("market_block_reason")
+            or scan.get("reason")
+            or market_regime.get("regime")
+            or ""
+        ).upper()
         block_stage = str(scan.get("block_stage") or "").upper()
-        blocked = bool(scan.get("blocked")) or block_stage == "MARKET_GATE"
+        blocked = bool(scan.get("blocked")) or block_stage == "MARKET_GATE" or bool(scan.get("formal_trading_blocked"))
         risk_reasons = {"CRASH", "RISK_OFF", "DATA_INSUFFICIENT"}
         if not blocked or reason not in risk_reasons:
             return None
@@ -8857,7 +9207,9 @@ class DailyPlanService:
         self._ensure_strategy_versions_seeded()
         regime = self.market.calculate(signal_date)
         route = (regime.evidence_json or {}).get("selection_route") or self.market.selection_route(signal_date)
-        market_research_only = regime.regime == "RISK_OFF"
+        research_only_market_regimes = {"RISK_OFF", "CRASH"}
+        market_blocked_for_formal_trading = regime.regime in set(self.engine.profile.market.blocked_regimes)
+        market_research_only = regime.regime in research_only_market_regimes and market_blocked_for_formal_trading
         run.summary_json = {
             **run.summary_json,
             "signal_date": signal_date.isoformat(),
@@ -8867,7 +9219,7 @@ class DailyPlanService:
             "selection_route": route,
         }
         self._clear_unconfirmed_daily_theses(signal_date, preserve_paper_observations=preserve_paper_observations)
-        if regime.regime in set(self.engine.profile.market.blocked_regimes) and not market_research_only:
+        if market_blocked_for_formal_trading and not market_research_only:
             paper = self._paper_observations(signal_date, reason=regime.regime)
             strategy_gates = self._strategy_quality_gates()
             run.summary_json = {
@@ -8876,6 +9228,9 @@ class DailyPlanService:
                     "blocked": True,
                     "reason": regime.regime,
                     "block_stage": "MARKET_GATE",
+                    "market_research_only": False,
+                    "formal_trading_blocked": True,
+                    "market_block_reason": regime.regime,
                     "eligible": paper["eligible"],
                     "source_eligible": paper.get("source_eligible", paper["eligible"]),
                     "prefilter": paper.get("prefilter"),
@@ -9006,6 +9361,9 @@ class DailyPlanService:
                     "portfolio_gate": portfolio_gate,
                     "route_regime": route.get("route_regime"),
                     "route_blocked": route_blocked,
+                    "market_research_only": market_research_only,
+                    "market_block_reason": regime.regime if market_research_only else None,
+                    "formal_trading_blocked": market_blocked_for_formal_trading,
                     "production_strategy_keys": sorted(production_strategy_keys),
                     "research_observation_keys": sorted(research_observation_keys),
                     "trial_candidate_keys": sorted(trial_candidate_keys),
@@ -9019,6 +9377,7 @@ class DailyPlanService:
                         trial_candidate_keys,
                         research_recommendation_keys,
                         route_blocked=route_blocked,
+                        market_blocked=market_blocked_for_formal_trading,
                         paper_observations=paper["created"],
                     ),
                     "block_stage": explanation.get("stage"),
@@ -9402,6 +9761,7 @@ class DailyPlanService:
                 "route_blocked": route_blocked,
                 "market_research_only": market_research_only,
                 "market_block_reason": regime.regime if market_research_only else None,
+                "formal_trading_blocked": market_blocked_for_formal_trading,
                 "production_strategy_keys": sorted(production_strategy_keys),
                 "research_observation_keys": sorted(research_observation_keys),
                 "trial_candidate_keys": sorted(trial_candidate_keys),
@@ -9428,6 +9788,7 @@ class DailyPlanService:
                     trial_candidate_keys,
                     research_recommendation_keys,
                     route_blocked=route_blocked,
+                    market_blocked=market_blocked_for_formal_trading,
                     matched_count=len(candidates),
                     selected_count=len(selected),
                     paper_observations=paper_observations_created,
@@ -12775,6 +13136,14 @@ class DailyPlanService:
     def _trial_candidate_context(signal) -> dict:
         features = signal.features or {}
         context = dict(features.get("strategy_context") or {})
+        if context.get("signal_date") is None and features.get("trade_date") is not None:
+            context["signal_date"] = features.get("trade_date")
+        if context.get("signal_year") is None and context.get("signal_date") is not None:
+            signal_date = context.get("signal_date")
+            if hasattr(signal_date, "year"):
+                context["signal_year"] = signal_date.year
+            elif isinstance(signal_date, str) and len(signal_date) >= 4:
+                context["signal_year"] = signal_date[:4]
         for key in (
             "volume_ratio",
             "dry_volume_ratio",
@@ -13011,7 +13380,7 @@ class DailyPlanService:
                 status="PAPER_BLOCKED",
                 origin="PAPER_OBSERVATION",
                 reasons=[*signal.reasons, note],
-                counter_evidence=[*signal.counter_evidence, "纸面观察样本不能确认买入"],
+                counter_evidence=[*signal.counter_evidence, "纸面观察样本为测试系统观察样本；仅在用户已真实成交后记录"],
                 features={
                     **signal.features,
                     "holding_window_gate": gate.get("holding_window_gate") or {},
@@ -13344,6 +13713,7 @@ class DailyPlanService:
             "research_sleeve": features.get("research_sleeve"),
             "research_gate": features.get("research_gate") or {},
             "intraday_actionability": features.get("intraday_actionability") or {},
+            "real_trade_gate": PortfolioService.real_trade_gate(row),
             "forward_validation_eligible": features.get("forward_validation_eligible"),
             "forward_validation_source": features.get("forward_validation_source"),
             "forward_validation_note": features.get("forward_validation_note"),

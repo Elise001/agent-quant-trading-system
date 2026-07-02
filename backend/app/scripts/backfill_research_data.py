@@ -101,6 +101,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--recent-days", type=int, default=DailyPlanService.RECENT_DAILY_WINDOW_DAYS)
     parser.add_argument("--min-coverage", type=float, default=DailyPlanService.RECENT_DAILY_MIN_COVERAGE)
     parser.add_argument("--max-batches", type=int, default=0, help="最多循环批次数；0 表示直到没有缺失数据")
+    parser.add_argument("--max-stalled-batches", type=int, default=3, help="连续 N 个批次无补齐进展后自动停止；0 表示禁用")
     parser.add_argument("--interval", type=float, default=5, help="批次间隔秒数，默认 5")
     parser.add_argument("--log-file", type=Path, help="可选 JSONL 观测日志路径")
     parser.add_argument("--audit-file", type=Path, help="可选 JSON 审计文件路径，用于保存紧凑 research preview provenance")
@@ -2468,6 +2469,10 @@ def compact_daily_plan_research_downshift_preview(result: dict[str, Any]) -> dic
             "requires_left_tail_review": bool(replacement_candidate.get("requires_left_tail_review")),
             "blockers": replacement_candidate.get("blockers") or [],
             "review_flags": replacement_candidate.get("review_flags") or [],
+            "evidence_artifacts": replacement_candidate.get("evidence_artifacts") or [],
+            "concentration_warning": replacement_candidate.get("concentration_warning") or {},
+            "historical_evidence": replacement_candidate.get("historical_evidence") or {},
+            "failure_conditions": replacement_candidate.get("failure_conditions") or [],
             "paper_review_plan": {
                 **(replacement_candidate.get("paper_review_plan") or {}),
                 "creates_outcome": False,
@@ -2500,6 +2505,10 @@ def compact_daily_plan_research_downshift_preview(result: dict[str, Any]) -> dic
                 "requires_left_tail_review": bool(item.get("requires_left_tail_review")),
                 "blockers": item.get("blockers") or [],
                 "review_flags": item.get("review_flags") or [],
+                "evidence_artifacts": item.get("evidence_artifacts") or [],
+                "concentration_warning": item.get("concentration_warning") or {},
+                "historical_evidence": item.get("historical_evidence") or {},
+                "failure_conditions": item.get("failure_conditions") or [],
                 "paper_review_plan": {
                     **(item.get("paper_review_plan") or {}),
                     "creates_outcome": False,
@@ -3084,6 +3093,14 @@ def _is_complete(status: dict[str, Any], command: str) -> bool:
     return recent_done and history_done
 
 
+def _remaining_work_count(status: dict[str, Any], command: str) -> int:
+    if command == "recent":
+        return _recent_missing_count(status)
+    if command == "history":
+        return _history_pending_count(status)
+    return _recent_missing_count(status) + _history_pending_count(status)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     args.log_file = resolve_log_file(args.log_file)
@@ -3481,6 +3498,7 @@ def main(argv: list[str] | None = None) -> int:
 
         service = CoreMarketDataService(db)
         batch = 0
+        stalled_batches = 0
         while True:
             status_before = print_status(service, recent_days=args.recent_days, history_bars=history_bars)
             append_log(args.log_file, {"stage": "before", "batch": batch + 1, **status_before})
@@ -3515,6 +3533,19 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.max_batches and batch >= args.max_batches:
                 print(f"[STOP] 已达到 max-batches={args.max_batches}，本次停止；仍可下次续跑。")
+                return 0
+            remaining_before = _remaining_work_count(status_before, command)
+            remaining_after = _remaining_work_count(status_after, command)
+            if remaining_after < remaining_before:
+                stalled_batches = 0
+            else:
+                stalled_batches += 1
+            if args.max_stalled_batches and stalled_batches >= args.max_stalled_batches:
+                print(
+                    "[STOP] 连续 "
+                    f"{stalled_batches} 个批次没有进一步补齐 "
+                    f"(remaining={remaining_after})，自动停止；请检查数据源、股票池状态或稍后重试。"
+                )
                 return 0
             time.sleep(max(0, args.interval))
 
