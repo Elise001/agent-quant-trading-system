@@ -2,7 +2,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
 import yaml
@@ -39,7 +39,7 @@ class ModelConfig:
 class ModelRouter:
     """Provider abstraction. Agents depend on this router, not provider SDKs."""
 
-    PROVIDER_ALIASES = {
+    PROVIDER_ALIASES: ClassVar[dict[str, str]] = {
         "deepseek": "deepseek",
         "gpt": "openai_compatible_0029",
         "0029": "openai_compatible_0029",
@@ -220,8 +220,7 @@ class ModelRouter:
         parsed = json.loads(content)
         if not isinstance(parsed, dict):
             raise ValueError("structured model response must be a JSON object")
-        parsed = self._validate_schema(schema_name, parsed)
-        return parsed
+        return self._validate_schema(schema_name, parsed)
 
     async def _responses_completion(
         self,
@@ -275,8 +274,7 @@ class ModelRouter:
         parsed = json.loads(content)
         if not isinstance(parsed, dict):
             raise ValueError("structured model response must be a JSON object")
-        parsed = self._validate_schema(schema_name, parsed)
-        return parsed
+        return self._validate_schema(schema_name, parsed)
 
     def _responses_output_text(self, payload: dict[str, Any]) -> str:
         if isinstance(payload.get("output_text"), str):

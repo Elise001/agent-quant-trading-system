@@ -120,9 +120,7 @@ def _between(value: Any, low: float | None, high: float | None) -> bool:
         return False
     if low is not None and numeric < low:
         return False
-    if high is not None and numeric > high:
-        return False
-    return True
+    return not (high is not None and numeric > high)
 
 
 def _specs() -> list[dict[str, Any]]:
@@ -468,8 +466,10 @@ def build_scan() -> dict[str, Any]:
         ):
             continue
         candidate_rows_by_label[spec["label"]] = candidates
-        for slot_config in slot_configs:
-            packages.append(_evaluate_package(current_rows, baseline, candidates, spec, slot_config))
+        packages.extend(
+            _evaluate_package(current_rows, baseline, candidates, spec, slot_config)
+            for slot_config in slot_configs
+        )
 
     packages = sorted(packages, key=_score_package)
     passing = [item for item in packages if item["passes_combo_gate"]]

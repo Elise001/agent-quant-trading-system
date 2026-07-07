@@ -16,14 +16,10 @@ def rounded(value: Any, digits: int = 4) -> float | None:
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
-    rows = []
     if not path.exists():
-        return rows
+        return []
     with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            if line.strip():
-                rows.append(json.loads(line))
-    return rows
+        return [json.loads(line) for line in stream if line.strip()]
 
 
 def experiment_row(record: dict[str, Any], experiment: dict[str, Any]) -> dict[str, Any]:
@@ -111,14 +107,14 @@ def build_summary(*, probe_log: Path, output: Path) -> dict[str, Any]:
 
     best_by_name = {}
     for name, items in by_name.items():
-        best_by_name[name] = sorted(
+        best_by_name[name] = min(
             items,
             key=lambda item: (
                 -(item.get("sample_count") or 0),
                 -(item.get("managed_average_return") or -999),
                 -(item.get("managed_win_rate") or -999),
             ),
-        )[0]
+        )
 
     cumulative_by_name = {name: aggregate_samples(items) for name, items in raw_by_name.items()}
     research_cumulative = cumulative_by_name.get("EXPANSION_HOTVOL_BREAKOUT_RESEARCH") or {}

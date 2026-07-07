@@ -71,9 +71,7 @@ def in_range(row: dict[str, Any], key: str, low: float | None = None, high: floa
         return False
     if low is not None and value < low:
         return False
-    if high is not None and value > high:
-        return False
-    return True
+    return not (high is not None and value > high)
 
 
 def label_rows(rows: list[dict[str, Any]], sleeve: str) -> list[dict[str, Any]]:
@@ -554,50 +552,44 @@ def run(output: Path) -> dict[str, Any]:
     )
 
     for slots in [2, 3, 4, 6, 8, 10]:
-        variants.append(
-            simulate(
-                f"weak_repair_filtered_score_max{slots}",
-                weak_pool + repair_pool,
-                slots,
-                mode="score",
-                per_sleeve_cap=None,
-            )
-        )
-        variants.append(
-            simulate(
-                f"filtered_three_sleeve_score_max{slots}",
-                trend_pool + weak_pool + repair_pool,
-                slots,
-                mode="score",
-                per_sleeve_cap=None,
-            )
-        )
-        variants.append(
-            simulate(
-                f"filtered_three_sleeve_balanced_max{slots}",
-                trend_pool + weak_pool + repair_pool,
-                slots,
-                mode="balanced",
-                per_sleeve_cap=2,
-            )
-        )
-        variants.append(
-            simulate(
-                f"trend_repair_filtered_score_max{slots}",
-                trend_pool + repair_pool,
-                slots,
-                mode="score",
-                per_sleeve_cap=None,
-            )
-        )
-        variants.append(
-            simulate(
-                f"trend_weak_filtered_score_max{slots}",
-                trend_pool + weak_pool,
-                slots,
-                mode="score",
-                per_sleeve_cap=None,
-            )
+        variants.extend(
+            [
+                simulate(
+                    f"weak_repair_filtered_score_max{slots}",
+                    weak_pool + repair_pool,
+                    slots,
+                    mode="score",
+                    per_sleeve_cap=None,
+                ),
+                simulate(
+                    f"filtered_three_sleeve_score_max{slots}",
+                    trend_pool + weak_pool + repair_pool,
+                    slots,
+                    mode="score",
+                    per_sleeve_cap=None,
+                ),
+                simulate(
+                    f"filtered_three_sleeve_balanced_max{slots}",
+                    trend_pool + weak_pool + repair_pool,
+                    slots,
+                    mode="balanced",
+                    per_sleeve_cap=2,
+                ),
+                simulate(
+                    f"trend_repair_filtered_score_max{slots}",
+                    trend_pool + repair_pool,
+                    slots,
+                    mode="score",
+                    per_sleeve_cap=None,
+                ),
+                simulate(
+                    f"trend_weak_filtered_score_max{slots}",
+                    trend_pool + weak_pool,
+                    slots,
+                    mode="score",
+                    per_sleeve_cap=None,
+                ),
+            ]
         )
 
     variants.extend(

@@ -103,7 +103,6 @@ def build_audit() -> dict[str, Any]:
     due_decision = due_review.get("decision") or {}
     source_coverage = sources["source_coverage"]
     coverage_decision = source_coverage.get("decision") or {}
-    left_tail_rule = sources["left_tail_rule"]
     left_tail_robustness = sources["left_tail_robustness"]
     replacement_event = sources["replacement_event_readiness"]
 

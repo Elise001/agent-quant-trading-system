@@ -8,7 +8,7 @@ only; it does not create theses, positions, orders, or formal forward samples.
 from __future__ import annotations
 
 import json
-from collections import Counter, defaultdict
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -19,7 +19,7 @@ from app.db.models import StrategyResearchSampleRecord
 from app.db.session import SessionLocal
 from third_sleeve_combo_frontier import ALL_STRATEGIES, build_sleeve_frontier, sample_payload
 from trend_ex_cyclical_156_89_ex_ante_left_tail_rule_scan import _build_active_rows
-from trend_ex_cyclical_156_89_left_tail_pressure_audit import _compact_row, _delta, _evaluate, _improvements
+from trend_ex_cyclical_156_89_left_tail_pressure_audit import _delta, _evaluate, _improvements
 from trend_ex_cyclical_concentration_mitigation import concentration
 from trend_ex_cyclical_non2025_diversifier_package import _date_rows_from_selected
 from trend_ex_cyclical_selected_audit import metrics_from_selected

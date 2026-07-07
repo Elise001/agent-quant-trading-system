@@ -88,9 +88,7 @@ def in_range(value: Any, low: float | None = None, high: float | None = None) ->
         return False
     if low is not None and numeric < low:
         return False
-    if high is not None and numeric > high:
-        return False
-    return True
+    return not (high is not None and numeric > high)
 
 
 def dedupe_best(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -459,7 +457,7 @@ def build_report() -> dict[str, Any]:
         extra = dedupe_best(extra)
         if not extra:
             continue
-        metrics, date_rows = combo_metrics_with_pinned(
+        metrics, _date_rows = combo_metrics_with_pinned(
             base,
             pinned_trend,
             extra,
@@ -522,14 +520,14 @@ def build_report() -> dict[str, Any]:
     for slots in (3, 4):
         slot_targets = [item for item in target if item["config"]["slots"] == slots]
         if slot_targets:
-            best_target_by_slots[str(slots)] = sorted(
+            best_target_by_slots[str(slots)] = min(
                 slot_targets,
                 key=lambda item: (
                     -(item["metrics"]["selected_trades"] or 0),
                     -(item["metrics"]["average_date_return_pct"] or -999),
                     item["metrics"]["worst_date_return_pct"] or -999,
                 ),
-            )[0]
+            )
     decision = (
         "TREND_DEEP_TRADE_GAP_REACHES_150_RESEARCH_ONLY"
         if target

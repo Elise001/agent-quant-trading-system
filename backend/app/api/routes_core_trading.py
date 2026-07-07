@@ -1,5 +1,3 @@
-# ruff: noqa: B008
-
 import json
 from collections import Counter
 from datetime import date, timedelta
@@ -36,21 +34,6 @@ from app.services.review_service import ReviewService
 from app.services.strategy_config import load_strategy_document
 from app.services.strategy_research_service import StrategyResearchService
 from app.services.tickflow_quota_service import TickFlowQuotaService
-from scripts.production_switch_full_audit import build_full_audit_from_preflight as build_production_switch_full_audit
-from scripts.production_switch_completion_audit import (
-    DEFAULT_OUTPUT as PRODUCTION_SWITCH_COMPLETION_AUDIT_DEFAULT_PATH,
-)
-from scripts.production_switch_completion_audit import build_completion_audit_from_full_audit as build_production_switch_completion_audit
-from scripts.production_switch_handoff_summary import (
-    DEFAULT_OUTPUT as PRODUCTION_SWITCH_HANDOFF_SUMMARY_DEFAULT_PATH,
-)
-from scripts.production_switch_handoff_summary import build_summary_from_full_audit as build_production_switch_handoff_summary
-from scripts.production_switch_post_ready_retry import (
-    DEFAULT_OUTPUT as PRODUCTION_SWITCH_POST_READY_RETRY_DEFAULT_PATH,
-)
-from scripts.production_switch_post_ready_retry import build_post_ready_retry as build_production_switch_post_ready_retry
-from scripts.production_switch_drill_audit import build_audit_from_preflight as build_production_switch_drill_audit
-from scripts.research_due_mature_audit import build_audit as build_research_due_mature_audit
 
 router = APIRouter(prefix="/api", tags=["core-trading"])
 STRATEGY_PROFILE = load_strategy_document().active
@@ -87,9 +70,48 @@ PRODUCTION_SWITCH_FULL_AUDIT_PATH = (
     Path(__file__).resolve().parents[3]
     / "logs/production_switch_full_audit_20260701.json"
 )
-PRODUCTION_SWITCH_HANDOFF_SUMMARY_PATH = PRODUCTION_SWITCH_HANDOFF_SUMMARY_DEFAULT_PATH
-PRODUCTION_SWITCH_COMPLETION_AUDIT_PATH = PRODUCTION_SWITCH_COMPLETION_AUDIT_DEFAULT_PATH
-PRODUCTION_SWITCH_POST_READY_RETRY_PATH = PRODUCTION_SWITCH_POST_READY_RETRY_DEFAULT_PATH
+PRODUCTION_SWITCH_HANDOFF_SUMMARY_PATH = (
+    Path(__file__).resolve().parents[3]
+    / "logs/production_switch_handoff_summary_20260701.md"
+)
+PRODUCTION_SWITCH_COMPLETION_AUDIT_PATH = (
+    Path(__file__).resolve().parents[3]
+    / "logs/production_switch_completion_audit_20260701.json"
+)
+PRODUCTION_SWITCH_POST_READY_RETRY_PATH = (
+    Path(__file__).resolve().parents[3]
+    / "logs/production_switch_post_ready_retry_20260701.json"
+)
+
+
+def build_production_switch_full_audit(**kwargs):
+    from scripts.production_switch_full_audit import build_full_audit_from_preflight
+
+    return build_full_audit_from_preflight(**kwargs)
+
+
+def build_production_switch_completion_audit(**kwargs):
+    from scripts.production_switch_completion_audit import build_completion_audit_from_full_audit
+
+    return build_completion_audit_from_full_audit(**kwargs)
+
+
+def build_production_switch_handoff_summary(**kwargs):
+    from scripts.production_switch_handoff_summary import build_summary_from_full_audit
+
+    return build_summary_from_full_audit(**kwargs)
+
+
+def build_production_switch_post_ready_retry(**kwargs):
+    from scripts.production_switch_post_ready_retry import build_post_ready_retry
+
+    return build_post_ready_retry(**kwargs)
+
+
+def build_production_switch_drill_audit(**kwargs):
+    from scripts.production_switch_drill_audit import build_audit_from_preflight
+
+    return build_audit_from_preflight(**kwargs)
 
 
 def _current_research_combo_candidate() -> dict[str, object]:
@@ -467,8 +489,8 @@ def _production_switch_preflight_payload(
     if not current.get("production_ready"):
         reason_codes.append("PRODUCTION_READY_FALSE")
     if not confirmable_recommendations:
-        reason_codes.append("NO_USER_CONFIRMABLE_DAILY_PLAN_RECOMMENDATION")
-    reason_codes = sorted(set(str(item) for item in reason_codes if item))
+        reason_codes.append("NO_FORMALLY_CONFIRMABLE_DAILY_PLAN_RECOMMENDATION")
+    reason_codes = sorted({str(item) for item in reason_codes if item})
     unsafe_open_flags = {
         "formal_trading_enabled": bool(promotion_gate.get("can_trade")),
         "can_create_position": bool(promotion_gate.get("can_create_position")),
@@ -492,6 +514,16 @@ def _production_switch_preflight_payload(
         "note": "生产切换演练只读取预检链路，不连接券商、不自动下单、不创建持仓。",
     }
     formal_forward_gap = _formal_forward_gap_from_due_mature_audit()
+    blocked_reason_codes = sorted(
+        {
+            str((item.get("real_trade_gate") or {}).get("reason_code") or "REAL_TRADE_GATE_MISSING")
+            for item in recommendations
+            if ((item.get("real_trade_gate") or {}).get("can_confirm_buy") is not True)
+        }
+    )
+    if not formal_switch_ready and not blocked_reason_codes:
+        blocked_reason_codes = sorted(reason_codes or ["FORMAL_FORWARD_GATE_BLOCKED"])
+    real_trade_record_blocking = not formal_switch_ready or bool(blocked_reason_codes)
     real_trade_record_gate = {
         "gate_scope": "REAL_TRADE_CONFIRMATION_ONLY",
         "gate_role": "REAL_TRADE_RECORD_GATE",
@@ -506,23 +538,17 @@ def _production_switch_preflight_payload(
         "blocks_candidate_selection": False,
         "blocks_candidate_visibility": False,
         "visibility_decision_source": "STRATEGY_COMBO",
-        "manual_confirmation_blocking": False,
-        "real_trade_record_blocking": False,
-        "position_creation_blocking": False,
-        "note": "策略组合决定候选是否进入 Daily Plan；测试系统允许用户在已真实成交后记录成交细节。",
+        "manual_confirmation_blocking": real_trade_record_blocking,
+        "real_trade_record_blocking": real_trade_record_blocking,
+        "position_creation_blocking": real_trade_record_blocking,
+        "note": "策略组合决定候选是否进入 Daily Plan；生产切换未就绪时，预检整体阻断真实成交记录和真实建仓。",
         "selection_note": "不拦截荐股、不改变候选排序、不隐藏组合选出的候选。",
         "record_note": "不连接券商、不自动下单；真实持仓只来自用户填写的真实成交细节。",
         "recommendation_count": len(recommendations),
         "user_confirmable_count": len(confirmable_recommendations),
         "formally_confirmable_count": len(confirmable_recommendations),
-        "blocked_count": 0,
-        "blocked_reason_codes": sorted(
-            set(
-                str((item.get("real_trade_gate") or {}).get("reason_code") or "REAL_TRADE_GATE_MISSING")
-                for item in recommendations
-                if ((item.get("real_trade_gate") or {}).get("can_confirm_buy") is not True)
-            )
-        ),
+        "blocked_count": len(blocked_reason_codes),
+        "blocked_reason_codes": blocked_reason_codes,
     }
     payload = {
         "status": status,
@@ -714,14 +740,15 @@ def _production_switch_goal_matrix(preflight: dict[str, object]) -> dict[str, ob
         {
             "key": "cleanup_redundant_links",
             "label": "整理冗余链路",
-            "status": "PASSED" if "daily_plan_redundant_link_cleaned" in acceptance_passed else "BLOCKED",
-            "can_proceed": "daily_plan_redundant_link_cleaned" in acceptance_passed,
+            "status": "PASSED" if "daily_plan_default_preflight_decoupled" in acceptance_passed else "BLOCKED",
+            "can_proceed": "daily_plan_default_preflight_decoupled" in acceptance_passed,
             "evidence": {
-                "daily_plan_embeds_preflight": "daily_plan_redundant_link_cleaned" in acceptance_passed,
+                "daily_plan_embeds_preflight": False,
+                "standalone_preflight_endpoint": "GET /api/production-switch/preflight",
                 "recommended_action": ((preflight.get("operation_actions") or {}).get("recommended") or {}).get("key"),
             },
-            "blocker": None if "daily_plan_redundant_link_cleaned" in acceptance_passed else "DAILY_PLAN_PREFLIGHT_NOT_EMBEDDED",
-            "next_action": "保留总审计包为主按钮，其余动作作为辅助留档",
+            "blocker": None if "daily_plan_default_preflight_decoupled" in acceptance_passed else "DAILY_PLAN_PREFLIGHT_STILL_ON_DEFAULT_PATH",
+            "next_action": "Daily Plan 默认保持轻量；生产切换预检通过独立接口和脚本按需执行",
         },
         {
             "key": "disable_safety_production_switch_rules",
@@ -1057,7 +1084,7 @@ def _production_switch_acceptance_report(preflight: dict[str, object]) -> dict[s
             "status": "PASSED" if bool(preflight.get("production_candidate_ready")) and bool(primary.get("candidate_key")) else "BLOCKED",
             "evidence_source": "production_switch_preflight.primary_candidate",
             "evidence": primary.get("candidate_key"),
-            "next_action": "继续用 Daily Plan 预检展示和审计当前候选",
+            "next_action": "继续用 Daily Plan 展示当前候选；生产切换审计保留独立预检入口",
         },
         {
             "key": "research_only_boundary_enforced",
@@ -1090,13 +1117,13 @@ def _production_switch_acceptance_report(preflight: dict[str, object]) -> dict[s
             "next_action": "保留回滚和反证证据，不物理删除或改写研究记录",
         },
         {
-            "key": "daily_plan_redundant_link_cleaned",
-            "label": "Daily Plan 首屏使用内嵌预检",
+            "key": "daily_plan_default_preflight_decoupled",
+            "label": "Daily Plan 默认解耦生产预检",
             "passed": True,
             "status": "PASSED",
-            "evidence_source": "/api/daily-plan.production_switch_preflight",
-            "evidence": "embedded_preflight",
-            "next_action": "独立预检仅保留给刷新、演练和回归测试入口",
+            "evidence_source": "GET /api/production-switch/preflight",
+            "evidence": "standalone_preflight_only",
+            "next_action": "Daily Plan 首屏不再嵌入预检；生产切换审计走独立接口/脚本",
         },
         {
             "key": "formal_forward_evidence_ready",
@@ -1271,32 +1298,32 @@ def _production_promotion_requirement_items(
         }
         for key, value in hard_checks.items()
     ]
-    requirements.append(
-        {
-            "key": "daily_plan_formally_confirmable_candidate",
-            "label": "今日计划有可正式确认候选",
-            "passed": confirmable_count > 0,
-            "status": "PASSED" if confirmable_count > 0 else "BLOCKED",
-            "evidence_source": "real_trade_record_gate",
-            "next_action": "等待正式门禁通过后的 Daily Plan 候选；研究级候选不能确认真实持仓",
-            "current_count": confirmable_count,
-        }
-    )
-    requirements.append(
-        {
-            "key": "formal_trade_actions_enabled",
-            "label": "交易/建仓/下单动作开放",
-            "passed": bool(promotion_gate.get("can_trade"))
-            and bool(promotion_gate.get("can_create_position"))
-            and bool(promotion_gate.get("can_place_order")),
-            "status": "PASSED"
-            if bool(promotion_gate.get("can_trade"))
-            and bool(promotion_gate.get("can_create_position"))
-            and bool(promotion_gate.get("can_place_order"))
-            else "BLOCKED",
-            "evidence_source": "production_promotion_gate.action_flags",
-            "next_action": "只有上述正式证据和人工审核全部通过后才开放人工真实成交入口",
-        }
+    requirements.extend(
+        [
+            {
+                "key": "daily_plan_formally_confirmable_candidate",
+                "label": "今日计划有可正式确认候选",
+                "passed": confirmable_count > 0,
+                "status": "PASSED" if confirmable_count > 0 else "BLOCKED",
+                "evidence_source": "real_trade_record_gate",
+                "next_action": "等待正式门禁通过后的 Daily Plan 候选；研究级候选不能确认真实持仓",
+                "current_count": confirmable_count,
+            },
+            {
+                "key": "formal_trade_actions_enabled",
+                "label": "交易/建仓/下单动作开放",
+                "passed": bool(promotion_gate.get("can_trade"))
+                and bool(promotion_gate.get("can_create_position"))
+                and bool(promotion_gate.get("can_place_order")),
+                "status": "PASSED"
+                if bool(promotion_gate.get("can_trade"))
+                and bool(promotion_gate.get("can_create_position"))
+                and bool(promotion_gate.get("can_place_order"))
+                else "BLOCKED",
+                "evidence_source": "production_promotion_gate.action_flags",
+                "next_action": "只有上述正式证据和人工审核全部通过后才开放人工真实成交入口",
+            },
+        ]
     )
     return requirements
 
@@ -1306,7 +1333,7 @@ def _production_cleanup_item(candidate: dict[str, object]) -> dict[str, object]:
     blockers = list(candidate.get("blockers") or [])
     review_flags = list(candidate.get("review_flags") or [])
     reason_codes = sorted(
-        set(str(item) for item in [*blockers, *review_flags, "SUPERSEDED_BY_CURRENT_PRODUCTION_CANDIDATE"] if item)
+        {str(item) for item in [*blockers, *review_flags, "SUPERSEDED_BY_CURRENT_PRODUCTION_CANDIDATE"] if item}
     )
     return {
         "candidate_key": candidate.get("candidate_key"),
@@ -1694,7 +1721,7 @@ def run_daily_plan(payload: DailyPlanRunRequest, db: Session = Depends(get_db)):
 @router.get("/daily-plan")
 def get_daily_plan(
     trade_date: date | None = Query(default=None),
-    fast: bool = Query(default=False),
+    fast: bool = Query(default=True),
     db: Session = Depends(get_db),
 ):
     target = trade_date if isinstance(trade_date, date) else _default_daily_plan_trade_date(db)
@@ -1709,7 +1736,7 @@ def get_daily_plan(
             "summary": {
                 "signal_date": combo.get("signal_date"),
                 "fast_mode": True,
-                "note": "首屏轻量模式只读取已保存计划和生产预检；完整重算请使用 fast=false。",
+                "note": "首屏轻量模式只读取已保存计划；完整重算请使用 fast=false。",
             },
             "recommendations": bridge.get("trial_recommendations") or [],
             "research_combo_summary": {
@@ -1740,15 +1767,8 @@ def get_daily_plan(
         plan = DailyPlanService(db).get(target)
     current_research_combo_candidate = _current_research_combo_candidate()
     plan["current_research_combo_candidate"] = current_research_combo_candidate
-    plan["production_switch_preflight"] = _production_switch_preflight_payload(
-        db=db,
-        plan=plan,
-        current=current_research_combo_candidate,
-        target=target,
-    )
     if isinstance(plan.get("research_combo_summary"), dict):
         plan["research_combo_summary"]["current_research_combo_candidate"] = current_research_combo_candidate
-        plan["research_combo_summary"]["production_switch_preflight"] = plan["production_switch_preflight"]
     return plan
 
 
@@ -2102,6 +2122,7 @@ def events(
     content_role: str | None = Query(default=None),
     verification_status: str | None = Query(default=None),
     hard_risk_only: bool = Query(default=False),
+    recommendation_only: bool = Query(default=False),
     db: Session = Depends(get_db),
 ):
     return NewsEventService(db).list(
@@ -2111,7 +2132,13 @@ def events(
         content_role=content_role,
         verification_status=verification_status,
         hard_risk_only=hard_risk_only,
+        recommendation_only=recommendation_only,
     )
+
+
+@router.get("/events/recommendation-brief")
+def event_recommendation_brief(limit: int = Query(default=20, ge=0, le=100), db: Session = Depends(get_db)):
+    return NewsEventService(db).recommendation_brief(limit=limit)
 
 
 @router.get("/events/by-symbol/{symbol}")
@@ -2950,7 +2977,7 @@ def _strategy_workbench_daily_plan_bridge_fast(db: Session) -> dict[str, object]
         "mature_sample_gap_target": max(0, 40 - mature_samples),
         "sample_plan_status": sample_status,
         "sample_plan_primary_action": "WAIT_FOR_PENDING_TRIAL_MATURITY" if pending_samples else "RUN_DAILY_PLAN_TO_CREATE_OR_EXPAND_TRIAL",
-        "sample_plan_can_run_now": False if pending_samples else True,
+        "sample_plan_can_run_now": not pending_samples,
         "sample_plan_blocked_reason": "TRIAL_NOT_MATURE_YET" if pending_samples else None,
         "mature_preview_status": "FAST_SUMMARY_REVIEW_UPCOMING" if preview_symbols else None,
         "mature_preview_count": len(preview_symbols),
@@ -4011,7 +4038,7 @@ def strategy_research_rework_experiment_evidence(
     db: Session = Depends(get_db),
 ):
     include_allocation = include_allocation is True
-    rework_plan = strategy_research_rework_experiment_plan(db=db)
+    rework_plan = strategy_research_rework_experiment_plan(fast=False, db=db)
     sleeves = [sleeve for sleeve in (rework_plan.get("sleeves") or []) if isinstance(sleeve, dict)]
     sleeve_by_name = {sleeve.get("research_sleeve"): sleeve for sleeve in sleeves}
     readiness = rework_plan.get("experiment_readiness_plan") if isinstance(rework_plan.get("experiment_readiness_plan"), dict) else {}

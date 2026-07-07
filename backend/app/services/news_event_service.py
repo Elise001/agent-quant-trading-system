@@ -6,8 +6,10 @@ import re
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
+from itertools import starmap
+from typing import ClassVar
 from urllib.parse import parse_qsl, quote_plus, unquote, urlencode, urlparse, urlunparse
-from xml.etree import ElementTree
+from xml.etree import ElementTree as ET
 
 import httpx
 from sqlalchemy import delete, func, or_, select
@@ -25,7 +27,7 @@ from app.schemas.common import new_run_id
 
 
 class _ReadableHtmlParser(HTMLParser):
-    BLOCKED = {"script", "style", "noscript", "svg", "nav", "footer"}
+    BLOCKED: ClassVar[set[str]] = {"script", "style", "noscript", "svg", "nav", "footer"}
 
     def __init__(self):
         super().__init__()
@@ -84,7 +86,50 @@ class NewsEventService:
     POSITIVE_WORDS = ("中标", "增持", "回购", "预增", "获批", "签订合同", "扭亏", "重大订单")
     CAUTION_TITLE_WORDS = ("风险提示", "异常波动", "问询函", "回复", "澄清", "提示性公告")
     POLICY_WORDS = ("政策", "国务院", "证监会", "央行", "发改委", "工信部", "监管")
-    TRACKING_QUERY_KEYS = {
+    ROUTINE_DISCLOSURE_WORDS = (
+        "股票期权激励计划授予登记完成",
+        "限制性股票激励计划授予登记完成",
+        "简式权益变动报告书",
+        "权益变动报告书",
+        "股东大会决议",
+        "董事会决议",
+        "监事会决议",
+        "公司章程",
+        "独立董事",
+        "法律意见书",
+        "管理制度",
+        "会议资料",
+        "股东会补充通知",
+        "股东大会通知",
+        "临时股东会",
+        "董事薪酬",
+        "监事薪酬",
+    )
+    RECOMMENDATION_RELEVANT_WORDS = (
+        "中标",
+        "重大合同",
+        "重大订单",
+        "签订合同",
+        "预增",
+        "扭亏",
+        "获批",
+        "回购",
+        "增持",
+        "减持",
+        "涨价",
+        "供需",
+        "库存",
+        "产能",
+        "行业",
+        "产业链",
+        "政策",
+        "立案",
+        "退市",
+        "重大违法",
+        "债务违约",
+        "财务造假",
+    )
+    TRACKING_QUERY_KEYS: ClassVar[set[str]] = {
         "aid",
         "c",
         "from",
@@ -120,7 +165,7 @@ class NewsEventService:
         (("jin10.com",), "金十", "PROFESSIONAL", "EXPECTATION"),
         (("jiuyangongshe.com",), "韭研公社", "MARKET_CLUE", "RESEARCH_HYPOTHESIS"),
     )
-    SOURCE_RANK = {"DISCOVERY": 0, "MARKET_CLUE": 1, "PROFESSIONAL": 2, "OFFICIAL": 3}
+    SOURCE_RANK: ClassVar[dict[str, int]] = {"DISCOVERY": 0, "MARKET_CLUE": 1, "PROFESSIONAL": 2, "OFFICIAL": 3}
 
     def __init__(self, db: Session):
         self.db = db
@@ -169,6 +214,7 @@ class NewsEventService:
         content_role: str | None = None,
         verification_status: str | None = None,
         hard_risk_only: bool = False,
+        recommendation_only: bool = False,
     ) -> list[dict]:
         query = select(NewsEventRecord).order_by(NewsEventRecord.published_at.desc()).limit(limit)
         if hard_risk_only:
@@ -185,7 +231,12 @@ class NewsEventService:
             query = query.where(NewsEventRecord.content_role == content_role)
         if verification_status:
             query = query.where(NewsEventRecord.verification_status == verification_status)
-        return [self._row(row) for row in self.db.scalars(query).all()]
+        rows = [self._row(row) for row in self.db.scalars(query).all()]
+        if hard_risk_only:
+            rows = [row for row in rows if row["is_hard_risk"]]
+        if recommendation_only:
+            rows = [row for row in rows if row["recommendation_relevance"]["serves_recommendation"]]
+        return rows
 
     def summary(self) -> dict:
         total = self.db.scalar(select(func.count(NewsEventRecord.id))) or 0
@@ -216,18 +267,22 @@ class NewsEventService:
         role_rows = self.db.execute(
             select(NewsEventRecord.content_role, func.count(NewsEventRecord.id)).group_by(NewsEventRecord.content_role)
         ).all()
+        recommendation_rows = self.recommendation_brief(limit=0)
         return {
             "total": total,
             "verified": verified,
             "high_risk": high_risk,
             "hard_risks": hard_risks,
+            "recommendation_relevant": recommendation_rows["summary"]["recommendation_relevant_events"],
+            "symbol_packages": recommendation_rows["summary"]["symbol_package_count"],
+            "collapsed_duplicate_evidence": recommendation_rows["summary"]["collapsed_duplicate_evidence"],
             "selection_eligible": self.db.scalar(
                 select(func.count(NewsEventRecord.id)).where(NewsEventRecord.selection_eligible.is_(True))
             )
             or 0,
             "materials": self.db.scalar(select(func.count(NewsMaterialRecord.id))) or 0,
             "sources": [{"name": name, "count": count} for name, count in source_rows],
-            "roles": {role: count for role, count in role_rows},
+            "roles": dict(role_rows),
         }
 
     def detail(self, event_id: str) -> dict:
@@ -236,8 +291,18 @@ class NewsEventService:
             raise ValueError("新闻事件不存在")
         impacts = self.db.scalars(select(EventImpactRecord).where(EventImpactRecord.event_id == event_id)).all()
         evidence = self.db.scalars(select(EventEvidenceRecord).where(EventEvidenceRecord.event_id == event_id)).all()
+        blocking_impact = next(
+            (
+                item
+                for item in impacts
+                if item.is_hard_risk
+                and self._recommendation_relevance(event, item).get("grade") == "BLOCKING_RISK_REVIEW"
+            ),
+            None,
+        )
         return {
             **self._row(event),
+            "blocking_policy": self._hard_risk_policy(event, blocking_impact) if blocking_impact else None,
             "impacts": [self._impact_row(item) for item in impacts],
             "evidence": [
                 {
@@ -286,11 +351,23 @@ class NewsEventService:
             )
             .order_by(NewsEventRecord.published_at.desc())
         ).all()
-        return [{**self._row(event), "reason": impact.reason} for event, impact in rows]
+        rows = [
+            (event, impact)
+            for event, impact in rows
+            if self._recommendation_relevance(event, impact).get("grade") == "BLOCKING_RISK_REVIEW"
+        ]
+        return [
+            {
+                **self._row(event),
+                "reason": impact.reason,
+                "blocking_policy": self._hard_risk_policy(event, impact),
+            }
+            for event, impact in rows
+        ]
 
     def selection_evidence(self, symbol: str) -> dict:
         rows = self.by_symbol(symbol, 50)
-        eligible = [row for row in rows if row["selection_eligible"]]
+        eligible = [row for row in rows if row["selection_eligible"] and row["recommendation_relevance"]["serves_recommendation"]]
         active = [row for row in eligible if not row["effective_until"] or row["effective_until"] >= beijing_now()]
         positive = [row for row in active if row["impact_direction"] == "POSITIVE"]
         negative = [row for row in active if row["impact_direction"] == "NEGATIVE"]
@@ -299,6 +376,7 @@ class NewsEventService:
             "score_delta": score_delta,
             "eligible_events": len(active),
             "research_events": len(rows) - len(eligible),
+            "evidence_package": self.recommendation_package(symbol),
             "positive_titles": [row["title"] for row in positive[:2]],
             "negative_titles": [row["title"] for row in negative[:2]],
             "events": rows[:8],
@@ -327,17 +405,106 @@ class NewsEventService:
         result = {}
         for symbol in symbols:
             combined = direct.get(symbol.symbol, []) + sectors.get(symbol.industry_board or "", [])
-            unique = {event.event_id: (event, impact) for event, impact in combined}
+            unique = {
+                event.event_id: (event, impact)
+                for event, impact in combined
+                if self._recommendation_relevance(event, impact)["serves_recommendation"]
+                and self._impact_matches_primary_target(event, impact)
+            }
             positive = [(event, impact) for event, impact in unique.values() if impact.impact_direction == "POSITIVE"]
             negative = [(event, impact) for event, impact in unique.values() if impact.impact_direction == "NEGATIVE"]
+            package = self._package_from_pairs(symbol.symbol, symbol.name, symbol.industry_board, list(unique.values()))
             result[symbol.symbol] = {
                 "score_delta": min(4.0, len(positive) * 2.0) - min(6.0, len(negative) * 3.0),
                 "eligible_events": len(unique),
                 "positive_titles": [event.title for event, _ in positive[:2]],
                 "negative_titles": [event.title for event, _ in negative[:2]],
                 "event_ids": list(unique)[:8],
+                "package": package,
+                "package_summary": package["summary"],
+                "blocking_risk_count": package["blocking_risk_count"],
             }
         return result
+
+    def recommendation_brief(self, *, limit: int = 20) -> dict:
+        rows = self.db.execute(
+            select(NewsEventRecord, EventImpactRecord)
+            .join(EventImpactRecord, EventImpactRecord.event_id == NewsEventRecord.event_id)
+            .order_by(NewsEventRecord.published_at.desc())
+        ).all()
+        relevant_pairs = [
+            (event, impact)
+            for event, impact in rows
+            if self._recommendation_relevance(event, impact)["serves_recommendation"]
+            and self._impact_matches_primary_target(event, impact)
+        ]
+        by_symbol: dict[str, list[tuple[NewsEventRecord, EventImpactRecord]]] = {}
+        by_sector: dict[str, list[tuple[NewsEventRecord, EventImpactRecord]]] = {}
+        for event, impact in relevant_pairs:
+            if impact.symbol:
+                by_symbol.setdefault(impact.symbol, []).append((event, impact))
+            elif impact.sector:
+                by_sector.setdefault(impact.sector, []).append((event, impact))
+        universe = {
+            item.symbol: item
+            for item in self.db.scalars(
+                select(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol.in_(list(by_symbol)))
+            ).all()
+        } if by_symbol else {}
+        symbol_packages = [
+            self._package_from_pairs(
+                symbol,
+                universe.get(symbol).name if universe.get(symbol) else None,
+                universe.get(symbol).industry_board if universe.get(symbol) else None,
+                pairs,
+            )
+            for symbol, pairs in by_symbol.items()
+        ]
+        symbol_packages.sort(
+            key=lambda item: (
+                item["blocking_risk_count"],
+                abs(float(item["score_delta"] or 0)),
+                item["latest_published_at"] or datetime.min,
+            ),
+            reverse=True,
+        )
+        sector_packages = list(starmap(self._sector_package, by_sector.items()))
+        sector_packages.sort(key=lambda item: (abs(float(item["score_delta"] or 0)), item["event_count"]), reverse=True)
+        collapsed = sum(max(0, package["event_count"] - 1) for package in symbol_packages)
+        return {
+            "status": "READY",
+            "summary": {
+                "recommendation_relevant_events": len({event.event_id for event, _ in relevant_pairs}),
+                "symbol_package_count": len(symbol_packages),
+                "sector_package_count": len(sector_packages),
+                "blocking_risk_count": sum(package["blocking_risk_count"] for package in symbol_packages),
+                "collapsed_duplicate_evidence": collapsed,
+                "policy": "仅强相关事件进入荐股证据包；常规公告和未核验线索只保留为研究材料。",
+            },
+            "symbol_packages": symbol_packages[:limit] if limit else [],
+            "sector_packages": sector_packages[: max(0, min(limit, 10))] if limit else [],
+        }
+
+    def recommendation_package(self, symbol: str) -> dict:
+        rows = self.db.execute(
+            select(NewsEventRecord, EventImpactRecord)
+            .join(EventImpactRecord, EventImpactRecord.event_id == NewsEventRecord.event_id)
+            .where(EventImpactRecord.symbol == symbol)
+            .order_by(NewsEventRecord.published_at.desc())
+        ).all()
+        universe = self.db.scalar(select(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol == symbol))
+        pairs = [
+            (event, impact)
+            for event, impact in rows
+            if self._recommendation_relevance(event, impact)["serves_recommendation"]
+            and self._impact_matches_primary_target(event, impact)
+        ]
+        return self._package_from_pairs(
+            symbol,
+            universe.name if universe else None,
+            universe.industry_board if universe else None,
+            pairs,
+        )
 
     def normalize_url(self, value: str) -> str:
         raw = (value or "").strip()
@@ -437,6 +604,7 @@ class NewsEventService:
         )
         event_type = self._event_type(title, text)
         event_key = self._event_key(title, event_type, published_at)
+        relevance = self._materiality(title, text, risk=risk, positive=positive, event_type=event_type)
         event = self.db.scalar(select(NewsEventRecord).where(NewsEventRecord.event_key == event_key))
         if event is None:
             event = NewsEventRecord(
@@ -459,11 +627,15 @@ class NewsEventService:
                 content_role=source["role"],
                 evidence_grade=source["level"],
                 available_at=published_at,
-                selection_eligible=verified,
+                selection_eligible=bool(verified and relevance["serves_recommendation"]),
                 risk_level="HIGH" if risk else "LOW",
                 effective_until=published_at + timedelta(days=30 if risk else 7),
                 raw_content_hash=event_key,
-                fact_json={"body_parsed": body_status == "PARSED", "publisher_domain": source["domain"]},
+                fact_json={
+                    "body_parsed": body_status == "PARSED",
+                    "publisher_domain": source["domain"],
+                    "recommendation_relevance": relevance,
+                },
                 expectation_json={},
                 causal_chain_json=[],
                 counter_evidence_json=[],
@@ -472,7 +644,7 @@ class NewsEventService:
             self.db.add(event)
             self.db.flush()
         else:
-            self._upgrade_event(event, material, source, verification_status, verified, risk)
+            self._upgrade_event(event, material, source, verification_status, verified, risk, relevance)
 
         excerpt = self._evidence_excerpt(text)
         self.db.add(
@@ -491,7 +663,7 @@ class NewsEventService:
             )
         )
         direction = "NEGATIVE" if risk else "POSITIVE" if positive else "NEUTRAL"
-        target_text = text if verified else f"{title}\n{summary}"
+        target_text = self._target_text(title, summary, body_text, universe, verified=verified)
         for symbol, sector in self._targets(target_text, universe):
             impact = self.db.scalar(
                 select(EventImpactRecord).where(
@@ -569,7 +741,7 @@ class NewsEventService:
         url = f"https://www.bing.com/news/search?q={quote_plus(query)}&format=rss&setlang=zh-cn"
         response = httpx.get(url, timeout=15, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"})
         response.raise_for_status()
-        root = ElementTree.fromstring(response.content)
+        root = ET.fromstring(response.content)
         items: list[dict] = []
         for node in root.findall(".//item")[:limit]:
             payload = {child.tag.split("}")[-1]: (child.text or "").strip() for child in node}
@@ -617,7 +789,7 @@ class NewsEventService:
         except Exception:
             return ""
 
-    def _upgrade_event(self, event, material, source, verification_status, verified, risk) -> None:
+    def _upgrade_event(self, event, material, source, verification_status, verified, risk, relevance=None) -> None:
         raw = dict(event.raw_json or {})
         material_ids = list(raw.get("material_ids") or [])
         if material.material_id not in material_ids:
@@ -635,21 +807,40 @@ class NewsEventService:
         if verified:
             event.verification_status = verification_status
             event.official_source_url = material.canonical_url
-            event.selection_eligible = True
+            event.selection_eligible = bool((relevance or {}).get("serves_recommendation"))
         if risk:
             event.risk_level = "HIGH"
             event.effective_until = max(
                 event.effective_until or material.published_at,
                 material.published_at + timedelta(days=30),
             )
+        fact = dict(event.fact_json or {})
+        if relevance:
+            fact["recommendation_relevance"] = relevance
+        event.fact_json = fact
 
     def _targets(self, text: str, universe: list[SymbolUniverseRecord]) -> list[tuple[str | None, str | None]]:
-        codes = set(re.findall(r"(?<!\d)(?:60|00)\d{4}(?!\d)", text))
-        targets: list[tuple[str | None, str | None]] = []
-        for item in universe:
-            if item.symbol in codes or (item.name and len(item.name) >= 3 and item.name in text):
-                targets.append((item.symbol, item.industry_board))
+        codes = set(re.findall(r"(?<!\d)(?:60|00|30|68)\d{4}(?!\d)", text))
+        targets = [
+            (item.symbol, item.industry_board)
+            for item in universe
+            if item.symbol in codes or (item.name and len(item.name) >= 3 and item.name in text)
+        ]
         return targets[:30]
+
+    def _target_text(
+        self,
+        title: str,
+        summary: str | None,
+        body_text: str | None,
+        universe: list[SymbolUniverseRecord],
+        *,
+        verified: bool,
+    ) -> str:
+        title_summary = f"{title}\n{summary or ''}"
+        if verified and self._targets(title_summary, universe):
+            return title_summary
+        return f"{title_summary}\n{body_text or ''}"
 
     def _event_type(self, title: str, text: str) -> str:
         if self._is_hard_risk_text(title, "", text):
@@ -688,14 +879,175 @@ class NewsEventService:
     def _impact_reason(self, source: dict, verified: bool, symbol: str | None, sector: str | None) -> str:
         target = "股票" if symbol else f"板块“{sector}”"
         if verified:
-            return f"官方正文命中{target}，可进入受限事件证据计算"
-        return f"{source['name']}材料命中{target}，仅作为研究或待核验线索"
+            return f"官方正文命中{target}，只有强相关事件才进入荐股证据包"
+        return f"{source['name']}材料命中{target}，仅作为发现线索，不参与荐股加减分"
+
+    def _materiality(self, title: str, text: str, *, risk: bool, positive: bool, event_type: str) -> dict:
+        clean = f"{self._clean(title)}\n{self._clean_body(text)}"
+        routine_word = next(
+            (word for word in (*self.ROUTINE_DISCLOSURE_WORDS, *self.GENERAL_DISCLOSURE_DOC_WORDS) if word in clean),
+            None,
+        )
+        relevant_word = next((word for word in self.RECOMMENDATION_RELEVANT_WORDS if word in clean), None)
+        if routine_word:
+            return {
+                "serves_recommendation": False,
+                "grade": "ROUTINE_DISCLOSURE",
+                "reason": f"{routine_word} 属于常规治理/权益披露，默认不影响今日计划排序。",
+                "matched_word": routine_word,
+                "routine_disclosure": True,
+            }
+        if risk:
+            return {
+                "serves_recommendation": True,
+                "grade": "BLOCKING_RISK_REVIEW",
+                "reason": "官方正文命中监管/退市/违法等硬风险关键词，需要解释后才可阻断命中股票。",
+                "matched_word": relevant_word,
+                "routine_disclosure": False,
+            }
+        if positive or event_type == "POLICY" or relevant_word:
+            return {
+                "serves_recommendation": True,
+                "grade": "RECOMMENDATION_RELEVANT",
+                "reason": f"命中 {relevant_word or '政策/订单/业绩'}，可作为荐股排序的有限证据。",
+                "matched_word": relevant_word,
+                "routine_disclosure": False,
+            }
+        return {
+            "serves_recommendation": False,
+            "grade": "BACKGROUND_ONLY",
+            "reason": "未命中订单、业绩、政策、产业链或硬风险要素，仅保留为背景材料。",
+            "matched_word": None,
+            "routine_disclosure": False,
+        }
+
+    def _recommendation_relevance(self, event: NewsEventRecord, impact: EventImpactRecord | None = None) -> dict:
+        fact = event.fact_json or {}
+        routine_override = self._materiality(
+            event.title,
+            f"{event.summary or ''}\n{event.title}",
+            risk=False,
+            positive=False,
+            event_type=event.event_type,
+        )
+        if routine_override.get("routine_disclosure"):
+            return routine_override
+        stored = fact.get("recommendation_relevance") if isinstance(fact, dict) else None
+        if isinstance(stored, dict) and "serves_recommendation" in stored:
+            relevance = dict(stored)
+        else:
+            relevance = self._materiality(
+                event.title,
+                f"{event.summary or ''}\n{event.title}",
+                risk=event.risk_level == "HIGH" or bool(impact and impact.is_hard_risk),
+                positive=event.event_type == "POLICY" or any(word in event.title for word in self.POSITIVE_WORDS),
+                event_type=event.event_type,
+            )
+        if event.verification_status not in {"OFFICIAL_VERIFIED", "CROSS_VERIFIED"} and not bool(
+            impact and impact.is_hard_risk
+        ):
+            return {
+                **relevance,
+                "serves_recommendation": False,
+                "grade": "CLUE_ONLY",
+                "reason": "来源尚未达到官方正文或独立交叉核验，只能作为研究线索。",
+            }
+        return relevance
+
+    def _impact_matches_primary_target(self, event: NewsEventRecord, impact: EventImpactRecord) -> bool:
+        if not impact.symbol:
+            return True
+        header = f"{event.title}\n{event.summary or ''}"
+        codes = set(re.findall(r"(?<!\d)(?:60|00|30|68)\d{4}(?!\d)", header))
+        if codes:
+            return impact.symbol in codes
+        universe = self.db.scalar(select(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol == impact.symbol))
+        return bool(universe and universe.name and len(universe.name) >= 3 and universe.name in header)
+
+    def _hard_risk_policy(self, event: NewsEventRecord, impact: EventImpactRecord) -> dict:
+        relevance = self._recommendation_relevance(event, impact)
+        blocks = bool(
+            impact.is_hard_risk
+            and impact.symbol
+            and relevance.get("grade") == "BLOCKING_RISK_REVIEW"
+            and relevance.get("serves_recommendation")
+        )
+        excerpt = self.db.scalar(
+            select(EventEvidenceRecord.excerpt_text)
+            .where(EventEvidenceRecord.event_id == event.event_id)
+            .order_by(EventEvidenceRecord.published_at.desc())
+        )
+        return {
+            "blocks_recommendation": blocks,
+            "scope": "仅阻断命中的股票，不阻断整个今日计划或同板块股票。",
+            "required_evidence": "官方正文已解析 + 直接命中股票 + 立案/退市/重大违法/债务违约等关键词。",
+            "reason": impact.reason,
+            "excerpt": excerpt,
+        }
+
+    def _package_from_pairs(
+        self,
+        symbol: str,
+        name: str | None,
+        sector: str | None,
+        pairs: list[tuple[NewsEventRecord, EventImpactRecord]],
+    ) -> dict:
+        unique = {event.event_id: (event, impact) for event, impact in pairs}
+        values = list(unique.values())
+        positive = [(event, impact) for event, impact in values if impact.impact_direction == "POSITIVE"]
+        negative = [(event, impact) for event, impact in values if impact.impact_direction == "NEGATIVE"]
+        hard = [(event, impact) for event, impact in values if impact.is_hard_risk]
+        score_delta = min(4.0, len(positive) * 2.0) - min(6.0, len(negative) * 3.0)
+        latest = max((event.published_at for event, _ in values), default=None)
+        events = [
+            {
+                **self._row(event),
+                "impact_reason": impact.reason,
+                "blocking_policy": self._hard_risk_policy(event, impact) if impact.is_hard_risk else None,
+            }
+            for event, impact in sorted(values, key=lambda item: item[0].published_at, reverse=True)[:5]
+        ]
+        return {
+            "symbol": symbol,
+            "name": name,
+            "sector": sector,
+            "summary": self._package_summary(symbol, name, score_delta, positive, negative, hard),
+            "score_delta": score_delta,
+            "event_count": len(values),
+            "positive_count": len(positive),
+            "negative_count": len(negative),
+            "blocking_risk_count": len(hard),
+            "latest_published_at": latest,
+            "events": events,
+        }
+
+    def _sector_package(self, sector: str, pairs: list[tuple[NewsEventRecord, EventImpactRecord]]) -> dict:
+        unique = {event.event_id: (event, impact) for event, impact in pairs}
+        positive = [item for item in unique.values() if item[1].impact_direction == "POSITIVE"]
+        negative = [item for item in unique.values() if item[1].impact_direction == "NEGATIVE"]
+        return {
+            "sector": sector,
+            "summary": f"{sector}：{len(unique)} 条行业/题材证据，正向 {len(positive)}，负向 {len(negative)}。",
+            "score_delta": min(4.0, len(positive) * 2.0) - min(6.0, len(negative) * 3.0),
+            "event_count": len(unique),
+            "events": [self._row(event) for event, _ in list(unique.values())[:5]],
+        }
+
+    def _package_summary(self, symbol: str, name: str | None, score_delta: float, positive, negative, hard) -> str:
+        label = f"{symbol} {name or ''}".strip()
+        if hard:
+            return f"{label} 有 {len(hard)} 条官方风险复核项；命中股票会被取消，原因和原文摘录随包展示。"
+        if score_delta > 0:
+            return f"{label} 有 {len(positive)} 条强相关正向证据，最多只作为排序加分。"
+        if score_delta < 0:
+            return f"{label} 有 {len(negative)} 条强相关负向证据，最多只作为排序减分。"
+        return f"{label} 暂无会改变今日计划排序的强相关事件。"
 
     def _published_at(self, value: str | None) -> datetime:
         if not value:
             return beijing_now()
         try:
-            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(str(value))
         except ValueError:
             try:
                 parsed = parsedate_to_datetime(value)
@@ -758,8 +1110,15 @@ class NewsEventService:
             "original_publisher": row.original_publisher,
             "impact_direction": impact.impact_direction if impact else "NEUTRAL",
             "impact_target": impact.symbol or impact.sector if impact else None,
-            "is_hard_risk": bool(impact and impact.is_hard_risk),
+            "is_hard_risk": self._row_is_hard_risk(row, impact),
+            "recommendation_relevance": self._recommendation_relevance(row, impact),
         }
+
+    def _row_is_hard_risk(self, event: NewsEventRecord, impact: EventImpactRecord | None) -> bool:
+        if not impact or not impact.is_hard_risk:
+            return False
+        relevance = self._recommendation_relevance(event, impact)
+        return bool(relevance.get("serves_recommendation") and relevance.get("grade") == "BLOCKING_RISK_REVIEW")
 
     def _impact_row(self, row: EventImpactRecord) -> dict:
         return {

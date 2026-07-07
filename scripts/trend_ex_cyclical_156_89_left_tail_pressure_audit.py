@@ -11,6 +11,7 @@ import itertools
 import json
 from collections import Counter
 from datetime import datetime, timezone
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
@@ -169,7 +170,7 @@ def _package(
 def build_audit() -> dict[str, Any]:
     mitigation = _read_json(MITIGATION_PATH)
     diversifier = _read_json(NON2025_PACKAGE_PATH)
-    pivot = _read_json(PIVOT_PATH)
+    _read_json(PIVOT_PATH)
     selected_157, _date_rows_157, config = _build_selected(mitigation.get("best_variant") or {})
 
     first_remove = (diversifier.get("best_package") or {}).get("remove") or {}
@@ -267,8 +268,8 @@ def build_audit() -> dict[str, Any]:
                 "worst_mae_rows": [_compact_row(row) for row in sorted(active_rows, key=lambda row: float(row.get("mae_pct") or 999.0))[:10]],
                 "worst_dates": worst_date_rows,
                 "slice_metrics": {
-                    "by_sleeve": slice_metrics(active_rows, lambda row: row["sleeve"]),
-                    "by_year": slice_metrics(active_rows, lambda row: row["year"]),
+                    "by_sleeve": slice_metrics(active_rows, itemgetter("sleeve")),
+                    "by_year": slice_metrics(active_rows, itemgetter("year")),
                     "by_quarter": slice_metrics(active_rows, lambda row: quarter(row["signal_date"])),
                 },
             },

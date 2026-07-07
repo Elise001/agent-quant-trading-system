@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     tickflow_token_5: str = Field(default="", alias="TICKFLOW_TOKEN_5")
     tickflow_token_6: str = Field(default="", alias="TICKFLOW_TOKEN_6")
     tickflow_base_url: str = Field(default="https://api.tickflow.org", alias="TICKFLOW_BASE_URL")
+    ifind_refresh_token: str = Field(default="", alias="IFIND_REFRESH_TOKEN")
+    ifind_access_token: str = Field(default="", alias="IFIND_ACCESS_TOKEN")
+    ifind_base_url: str = Field(default="https://quantapi.51ifind.com/api/v1", alias="IFIND_BASE_URL")
     disable_process_proxy: bool = Field(default=False, alias="DISABLE_PROCESS_PROXY")
     batch_data_source_mode: str = Field(default="free", alias="BATCH_DATA_SOURCE_MODE")
     event_agent_enabled: bool = Field(default=True, alias="EVENT_AGENT_ENABLED")
@@ -33,7 +36,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=BACKEND_ROOT / ".env", env_file_encoding="utf-8", extra="ignore")
 
-    def model_post_init(self, __context: object) -> None:
+    def model_post_init(self, __context: object, /) -> None:
         if not self.config_dir.is_absolute():
             self.config_dir = BACKEND_ROOT / self.config_dir
 

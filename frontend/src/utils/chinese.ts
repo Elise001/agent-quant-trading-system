@@ -20,7 +20,7 @@ const labels: Record<string, string> = {
   READY: '证据完整', ADVANCING: '走强', LEADER: '领涨', CORE: '中坚', FOLLOWER: '跟随', RISK: '风险',
   VERIFIED: '已经核验', UNVERIFIED: '尚未核验', OFFICIAL: '官方事实', PROFESSIONAL: '专业媒体',
   OFFICIAL_VERIFIED: '官方正文已核验', CROSS_VERIFIED: '独立证据已核验',
-  PROFESSIONAL_REVIEWED: '专业解释', RESEARCH_CLUE: '研究假设', DISCOVERED: '等待核验',
+  PROFESSIONAL_REVIEWED: '专业解释', RESEARCH_CLUE: '研究假设', DISCOVERED: '发现线索',
   FACT: '官方事实', EXPECTATION: '市场预期', PROFESSIONAL_ANALYSIS: '专业解释',
   RESEARCH_HYPOTHESIS: '研究假设', MARKET_NARRATIVE: '市场叙事',
   MARKET_CLUE: '市场线索', DISCOVERY: '发现线索', HIGH: '高', MEDIUM: '中', LOW: '低',
@@ -419,7 +419,7 @@ export function 数值(value: unknown, digits = 2) {
 }
 
 export function 事件状态(value: unknown) {
-  return value === 'PENDING' ? '等待核验' : 中文(value);
+  return value === 'PENDING' ? '待成熟' : 中文(value);
 }
 
 export function 日期时间(value: unknown) {

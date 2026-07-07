@@ -4,7 +4,7 @@ from datetime import date, timedelta
 
 from collections import defaultdict
 
-from sqlalchemy import Integer, case, func, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.time import beijing_now
@@ -278,7 +278,7 @@ class ReviewService:
         for thesis, outcome in rows:
             if not self._is_current_strategy_thesis(thesis):
                 continue
-            item = metrics[(thesis.strategy_key, thesis.strategy_version)]
+            item = metrics[thesis.strategy_key, thesis.strategy_version]
             self._accumulate_forward_metric(item, outcome, official=self._is_official_forward_thesis(thesis))
             origin_item = item["origin_breakdown"].setdefault(
                 thesis.origin,
@@ -322,7 +322,6 @@ class ReviewService:
                 item["official_managed_return_sum"] / official_managed_mature
             ) if official_managed_mature else None
             for origin_item in item["origin_breakdown"].values():
-                origin_mature = int(origin_item["mature"] or 0)
                 origin_return_20d_mature = int(origin_item["return_20d_mature"] or 0)
                 origin_managed_mature = int(origin_item["managed_mature"] or 0)
                 origin_item["return_20d_mature"] = origin_return_20d_mature
@@ -411,7 +410,7 @@ class ReviewService:
                 continue
             if outcome is not None and outcome.maturity_status == "MATURE":
                 continue
-            grouped[(thesis.strategy_key, thesis.strategy_version)].append((thesis, outcome))
+            grouped[thesis.strategy_key, thesis.strategy_version].append((thesis, outcome))
         return {key: self._pending_forward_summary(items) for key, items in grouped.items()}
 
     def _pending_forward_summary(
@@ -690,7 +689,7 @@ class ReviewService:
             if self.backtest.execution.enforce_t_plus_one
             else 0
         )
-        for index, bar in enumerate(bars[executable_start:maximum_holding_days], start=executable_start):
+        for _index, bar in enumerate(bars[executable_start:maximum_holding_days], start=executable_start):
             low, high = bar.qfq_low or bar.low, bar.qfq_high or bar.high
             if low <= thesis.stop_loss:
                 exit_reason = "STOP_LOSS"
@@ -705,10 +704,7 @@ class ReviewService:
                 exit_price = thesis.take_profit_1
                 break
         else:
-            if len(bars) >= int(thesis.max_holding_days or 20):
-                exit_reason = "TIME_EXIT"
-            else:
-                exit_reason = "PENDING"
+            exit_reason = "TIME_EXIT" if len(bars) >= int(thesis.max_holding_days or 20) else "PENDING"
 
         holding_days = bars.index(exit_bar) + 1
         managed_return = (float(exit_price) / float(thesis.reference_price) - 1) * 100

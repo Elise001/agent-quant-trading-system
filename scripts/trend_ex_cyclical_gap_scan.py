@@ -5,6 +5,7 @@ import json
 from collections import Counter, defaultdict
 from datetime import date
 from itertools import product
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
@@ -81,9 +82,7 @@ def in_range(value: Any, low: float | None = None, high: float | None = None) ->
         return False
     if low is not None and numeric < low:
         return False
-    if high is not None and numeric > high:
-        return False
-    return True
+    return not (high is not None and numeric > high)
 
 
 def dedupe_best(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -93,7 +92,7 @@ def dedupe_best(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         current = best.get(key)
         if current is None or (row.get("score") or 0.0) > (current.get("score") or 0.0):
             best[key] = row
-    return sorted(best.values(), key=lambda row: (row["signal_date"], row["symbol"]))
+    return sorted(best.values(), key=itemgetter("signal_date", "symbol"))
 
 
 def avg(values: list[float]) -> float | None:
@@ -294,7 +293,6 @@ def build_report() -> dict[str, Any]:
     base_metrics, _ = combo_metrics(base, [], slots=3)
     main_combo, _ = combo_metrics(base, main_rows, slots=3)
     main_dates = {row["signal_date"] for row in main_rows}
-    current_combo_dates = set(main_combo["by_year_signal_dates"])
 
     variants = []
     for rps_fast, sector_strength, price_pos, smooth_r2 in product(

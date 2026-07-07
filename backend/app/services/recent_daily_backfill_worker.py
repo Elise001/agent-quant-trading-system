@@ -3,7 +3,8 @@ from __future__ import annotations
 import logging
 import threading
 from datetime import date
-from typing import Any
+from operator import itemgetter
+from typing import Any, ClassVar
 
 from sqlalchemy import select
 
@@ -19,8 +20,8 @@ logger = logging.getLogger(__name__)
 class RecentDailyBackfillWorker:
     BATCH_LIMIT = 50
     MAX_BATCHES = 12
-    _lock = threading.Lock()
-    _running: set[date] = set()
+    _lock: ClassVar[threading.Lock] = threading.Lock()
+    _running: ClassVar[set[date]] = set()
 
     @classmethod
     def ensure_started(cls, trade_date: date) -> bool:
@@ -47,7 +48,7 @@ class RecentDailyBackfillWorker:
                 last_result: dict[str, Any] | None = None
                 for _ in range(cls.MAX_BATCHES):
                     coverage = service.data.recent_daily_coverage(days=len(dates), dates=dates)
-                    weakest = min(coverage["dates"], key=lambda row: row["coverage"], default=None)
+                    weakest = min(coverage["dates"], key=itemgetter("coverage"), default=None)
                     if weakest and weakest["coverage"] >= service.RECENT_DAILY_MIN_COVERAGE:
                         ready = {
                             "status": "READY",
@@ -61,14 +62,16 @@ class RecentDailyBackfillWorker:
                         cls._write_progress(db, run, service._json_safe(ready))
                         return
 
-                    def update_progress(snapshot: dict) -> None:
+                    weakest_trade_date = weakest["trade_date"]
+
+                    def update_progress(snapshot: dict, weakest_trade_date: date = weakest_trade_date) -> None:
                         cls._write_progress(
                             db,
                             run,
                             {
                                 **service._json_safe(snapshot),
                                 "status": "RUNNING",
-                                "message": f"正在获取 {weakest['trade_date'].isoformat()} 收盘数据，请勿操作",
+                                "message": f"正在获取 {weakest_trade_date.isoformat()} 收盘数据，请勿操作",
                                 "target_date": target_date.isoformat(),
                                 "target_dates": [item.isoformat() for item in dates],
                                 "target_coverage": service.RECENT_DAILY_MIN_COVERAGE,
@@ -78,14 +81,14 @@ class RecentDailyBackfillWorker:
                     last_result = service.data.backfill_recent_daily(
                         days=len(dates),
                         limit=service.data.recommended_recent_daily_batch_limit(default_limit=cls.BATCH_LIMIT),
-                        dates=[weakest["trade_date"]],
+                        dates=[weakest_trade_date],
                         progress_callback=update_progress,
                     )
                     if not int(last_result.get("inserted") or 0):
                         break
 
                 after = service.data.recent_daily_coverage(days=len(dates), dates=dates)
-                after_date = min(after["dates"], key=lambda row: row["coverage"], default={})
+                after_date = min(after["dates"], key=itemgetter("coverage"), default={})
                 coverage_value = float(after_date.get("coverage") or 0)
                 cls._write_progress(
                     db,

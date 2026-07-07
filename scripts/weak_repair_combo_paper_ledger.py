@@ -104,8 +104,8 @@ def build_ledger(*, input_path: Path, output: Path, slot_count: int | None = Non
                     "creates_order_or_position": False,
                 }
             )
-    for slot in range(len(rows) + 1, target_slots + 1):
-        rows.append(
+    rows.extend(
+        (
             {
                 "slot": slot,
                 "slot_status": "CASH_RESERVE",
@@ -118,6 +118,8 @@ def build_ledger(*, input_path: Path, output: Path, slot_count: int | None = Non
                 "creates_order_or_position": False,
             }
         )
+        for slot in range(len(rows) + 1, target_slots + 1)
+    )
     artifact = {
         "artifact": "WEAK_REPAIR_COMBO_PAPER_LEDGER_20260629",
         "generated_at": datetime.now().isoformat(timespec="seconds"),

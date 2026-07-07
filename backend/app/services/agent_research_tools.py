@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 from urllib.parse import parse_qs, quote_plus, urlparse
-from xml.etree import ElementTree
+from xml.etree import ElementTree as ET
 
 import httpx
 
@@ -87,8 +87,8 @@ class AgentResearchRetrievalService:
         try:
             response = await client.get(url)
             response.raise_for_status()
-            root = ElementTree.fromstring(response.content)
-        except (httpx.HTTPError, ElementTree.ParseError):
+            root = ET.fromstring(response.content)
+        except (httpx.HTTPError, ET.ParseError):
             return []
         output = []
         limit = self.config.execution.maximum_search_results_per_query

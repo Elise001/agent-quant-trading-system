@@ -5,7 +5,7 @@ Revises: 0f9e8d7c6b5a
 Create Date: 2026-06-09 00:00:00.000000
 """
 
-from typing import Sequence, Union
+from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
@@ -14,9 +14,9 @@ from sqlalchemy.sql.type_api import TypeEngine
 
 
 revision: str = "1a2b3c4d5e6f"
-down_revision: Union[str, None] = "0f9e8d7c6b5a"
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | None = "0f9e8d7c6b5a"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 
 def _jsonb() -> TypeEngine:

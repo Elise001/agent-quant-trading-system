@@ -103,7 +103,7 @@ def _degraded_routes(sources: dict[str, dict[str, Any]]) -> list[dict[str, Any]]
     due = sources["due_review"]
     non2025 = sources["non2025_refill"]
 
-    degraded = [
+    return [
         {
             "route": "REPAIR_BROAD_THRESHOLD_ROBUSTNESS",
             "decision_status": _decision_status(repair),
@@ -147,7 +147,6 @@ def _degraded_routes(sources: dict[str, dict[str, Any]]) -> list[dict[str, Any]]
             "next_allowed_only_if": "Additional local bars or backfill create mature outcomes that are relevant to a combo-level review.",
         },
     ]
-    return degraded
 
 
 def build_audit() -> dict[str, Any]:

@@ -4,6 +4,7 @@ import argparse
 import json
 from collections import Counter, defaultdict
 from datetime import date
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +15,7 @@ from app.db.session import SessionLocal
 from trend_ex_cyclical_trade_gap_scan import (
     GAP_FILTER,
     MAIN_FILTER,
-    as_float,
     avg,
-    combo_metrics_with_pinned,
     dedupe_best,
     hard_tail_ok,
     payload,
@@ -181,7 +180,7 @@ def symbol_repeat_rows(selected: list[dict[str, Any]], names: dict[str, str | No
                 "symbol": symbol,
                 "name": names.get(symbol),
                 "count": len(rows),
-                "signal_dates": [row["signal_date"] for row in sorted(rows, key=lambda item: item["signal_date"])],
+                "signal_dates": [row["signal_date"] for row in sorted(rows, key=itemgetter("signal_date"))],
                 "sleeves": dict(Counter(row["sleeve"] for row in rows)),
                 "win_rate_pct": win(returns),
                 "average_return_pct": avg(returns),
@@ -334,8 +333,8 @@ def build_report() -> dict[str, Any]:
                 ],
             },
             "slice_metrics": {
-                "by_sleeve": slice_metrics(selected, lambda row: row["sleeve"]),
-                "by_year": slice_metrics(selected, lambda row: row["year"]),
+                "by_sleeve": slice_metrics(selected, itemgetter("sleeve")),
+                "by_year": slice_metrics(selected, itemgetter("year")),
                 "by_quarter": slice_metrics(selected, lambda row: quarter(row["signal_date"])),
             },
             "extra_selected": {

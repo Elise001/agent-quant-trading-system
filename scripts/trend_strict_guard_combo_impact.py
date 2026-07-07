@@ -4,6 +4,7 @@ import argparse
 import json
 from collections import Counter, defaultdict
 from datetime import date
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
@@ -73,9 +74,7 @@ def _in_range(value: Any, low: float | None = None, high: float | None = None) -
         return False
     if low is not None and numeric < low:
         return False
-    if high is not None and numeric > high:
-        return False
-    return True
+    return not (high is not None and numeric > high)
 
 
 def _weak_keep(row: StrategyResearchSampleRecord, spec: dict[str, Any]) -> bool:
@@ -163,16 +162,16 @@ def _select_by_date(
         candidates = by_date[signal_date]
         base_rows = sorted(
             [row for row in candidates if row["sleeve"] in {"WEAK_FILTERED", "REPAIR_FILTERED"}],
-            key=lambda row: (row["score"], row["symbol"]),
+            key=itemgetter("score", "symbol"),
             reverse=True,
         )
         trend_rows = sorted(
             [row for row in candidates if row["sleeve"] == "TREND_EX_CYCLICAL"],
-            key=lambda row: (row["score"], row["symbol"]),
+            key=itemgetter("score", "symbol"),
             reverse=True,
         )
         if mode == "score":
-            ordered = sorted(candidates, key=lambda row: (row["score"], row["symbol"]), reverse=True)
+            ordered = sorted(candidates, key=itemgetter("score", "symbol"), reverse=True)
         else:
             ordered = base_rows + trend_rows
         chosen = []
@@ -342,7 +341,7 @@ def build_report() -> dict[str, Any]:
                 else None
             ),
         }
-    best = sorted(
+    best = min(
         variants[1:],
         key=lambda item: (
             len(item["blockers"]),

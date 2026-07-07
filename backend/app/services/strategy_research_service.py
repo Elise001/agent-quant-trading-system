@@ -1169,17 +1169,16 @@ class StrategyResearchService:
             },
         ]
 
-        output = []
-        for experiment in experiments:
-            output.append(
-                self._weak_exit_filter_summary(
-                    experiment["name"],
-                    experiment["label"],
-                    experiment["rows"],
-                    filters=experiment["filters"],
-                    exit_variant=experiment["exit_variant"],
-                )
+        output = [
+            self._weak_exit_filter_summary(
+                experiment["name"],
+                experiment["label"],
+                experiment["rows"],
+                filters=experiment["filters"],
+                exit_variant=experiment["exit_variant"],
             )
+            for experiment in experiments
+        ]
 
         return {
             "status": "COMPLETED",
@@ -1740,9 +1739,8 @@ class StrategyResearchService:
         if plan.status != "READY" and exact_anchor is None:
             return {"status": plan.status, "experiment_family": "SECTOR_ROUTING_DIAGNOSTIC"}
         anchor_pool = list(plan.anchor_dates)
-        if exact_anchor is not None:
-            if exact_anchor not in anchor_pool:
-                anchor_pool.append(exact_anchor)
+        if exact_anchor is not None and exact_anchor not in anchor_pool:
+            anchor_pool.append(exact_anchor)
         self._preload_selection_routes(anchor_pool)
         route_candidates = [
             value
@@ -1828,7 +1826,7 @@ class StrategyResearchService:
                     execution_blockers["SECTOR_PROXY_EXECUTION_BLOCKED"] += 1
                     continue
                 features = self._complementary_candidate_features(history)
-                group_items[(signal_date, sector_group)].append(
+                group_items[signal_date, sector_group].append(
                     {
                         "symbol": symbol,
                         "sector": sector,
@@ -2710,20 +2708,20 @@ class StrategyResearchService:
         default_replay: dict[str, Any],
     ) -> list[dict[str, Any]]:
         variants = [default_replay]
-        for rank_mode in (
-            "candidate_rps_slow_priority",
-            "candidate_lowvol_mid_guard",
-            "candidate_return_capture",
-            "candidate_sector_strength_priority",
-        ):
-            variants.append(
-                self._candidate_capital_replay(
-                    spec,
-                    samples,
-                    include_examples=False,
-                    rank_mode=rank_mode,
-                )
+        variants.extend(
+            self._candidate_capital_replay(
+                spec,
+                samples,
+                include_examples=False,
+                rank_mode=rank_mode,
             )
+            for rank_mode in (
+                "candidate_rps_slow_priority",
+                "candidate_lowvol_mid_guard",
+                "candidate_return_capture",
+                "candidate_sector_strength_priority",
+            )
+        )
         for execution_mode in self._candidate_execution_modes():
             if execution_mode == "hold_until_exit":
                 continue
@@ -4811,7 +4809,7 @@ class StrategyResearchService:
             for dimension, key_fn in dimensions.items():
                 key = key_fn(event)
                 if key and key != "UNKNOWN":
-                    grouped[(dimension, key)].append(event)
+                    grouped[dimension, key].append(event)
 
         summaries = []
         dimension_counts: Counter[str] = Counter()
@@ -5561,9 +5559,9 @@ class StrategyResearchService:
             if route:
                 route_positions[str(route)].append(position)
         priority_routes = ("HOT", "WEAK", "EXPANSION", "REPAIR")
-        route_cursors = {route: 0 for route in priority_routes}
+        route_cursors = dict.fromkeys(priority_routes, 0)
         route_candidates = {
-            route: list(reversed(sorted(set(route_positions.get(route) or [])))) for route in priority_routes
+            route: sorted(set(route_positions.get(route) or []), reverse=True) for route in priority_routes
         }
         while len(positions) < target_count:
             before = len(positions)
@@ -5670,10 +5668,9 @@ class StrategyResearchService:
             ]
             if not changes:
                 continue
-            else:
-                breadth_60 = sum(value > 0 for value in changes) / len(changes)
-                route_regime = self.contexts.market.route_regime_for_breadth(breadth_60)
-                reason = "ROUTE_READY"
+            breadth_60 = sum(value > 0 for value in changes) / len(changes)
+            route_regime = self.contexts.market.route_regime_for_breadth(breadth_60)
+            reason = "ROUTE_READY"
             self.contexts._route_cache[trade_date] = {
                 "route_regime": route_regime,
                 "breadth_60": breadth_60,
@@ -5993,14 +5990,16 @@ class StrategyResearchService:
             return symbols[:limit]
         scored = []
         for symbol, group in frame.groupby("symbol", sort=False):
-            group = group.sort_values("trade_date").drop_duplicates("trade_date", keep="last")
-            closes = pd.to_numeric(group["close"], errors="coerce").dropna()
+            symbol_frame = group.sort_values("trade_date").drop_duplicates("trade_date", keep="last")
+            closes = pd.to_numeric(symbol_frame["close"], errors="coerce").dropna()
             if len(closes) <= maximum_window or closes.iloc[-1] <= 0:
                 continue
             fast_return = float(closes.iloc[-1] / closes.iloc[-1 - relative.fast_window] - 1)
             slow_return = float(closes.iloc[-1] / closes.iloc[-1 - relative.slow_window] - 1)
             vol20 = float(closes.pct_change().tail(relative.fast_window).std() or 0)
-            amount20 = float(pd.to_numeric(group["amount"], errors="coerce").tail(relative.fast_window).fillna(0).mean())
+            amount20 = float(
+                pd.to_numeric(symbol_frame["amount"], errors="coerce").tail(relative.fast_window).fillna(0).mean()
+            )
             scored.append(
                 {
                     "symbol": symbol,
@@ -6041,8 +6040,7 @@ class StrategyResearchService:
         ordered = ranked.sort_values(["score", "fast_return", "slow_return"], ascending=False)["symbol"].tolist()
         seen = set(ordered)
         ordered.extend(symbol for symbol in symbols if symbol not in seen)
-        selected = ordered[:limit]
-        return selected
+        return ordered[:limit]
 
     def _sample(self, symbol: str, signal, future: pd.DataFrame, anchor_position: int) -> dict[str, Any] | None:
         if self._sample_rejection_reason(signal, future):
@@ -6113,9 +6111,7 @@ class StrategyResearchService:
     def _row_is_tradable(self, row: pd.Series) -> bool:
         if "trade_status" in row.index and str(row.get("trade_status") or "UNKNOWN") != "TRADING":
             return False
-        if "is_st" in row.index and str(row.get("is_st")).strip().lower() in {"true", "1"}:
-            return False
-        return True
+        return not ("is_st" in row.index and str(row.get("is_st")).strip().lower() in {"true", "1"})
 
     def _exit_index(self, horizon: int) -> int:
         base = horizon - 1
@@ -6133,7 +6129,7 @@ class StrategyResearchService:
         exit_row = future.iloc[managed_horizon - 1]
         exit_price = float(exit_row["close"])
 
-        for offset, row in future.iloc[executable_start:managed_horizon].iterrows():
+        for _offset, row in future.iloc[executable_start:managed_horizon].iterrows():
             if float(row["low"]) <= stop_loss:
                 exit_reason = "STOP_LOSS"
                 first_hit = "STOP_LOSS"
@@ -6383,7 +6379,7 @@ class StrategyResearchService:
         )
         if len(rows) < window:
             return {}
-        rows = list(reversed(rows))
+        rows.reverse()
         closes = [float(row[1]) for row in rows if row[1] is not None]
         highs = [float(row[2]) for row in rows if row[2] is not None]
         lows = [float(row[3]) for row in rows if row[3] is not None]

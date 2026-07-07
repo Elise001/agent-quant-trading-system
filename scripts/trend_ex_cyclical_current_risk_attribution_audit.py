@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
@@ -90,7 +91,7 @@ def _build_selected(best_variant: dict[str, Any]) -> tuple[list[dict[str, Any]],
 
 def build_audit() -> dict[str, Any]:
     mitigation = _read_json(MITIGATION_PATH)
-    pivot = _read_json(PIVOT_PATH)
+    _read_json(PIVOT_PATH)
     best_variant = mitigation.get("best_variant") or {}
     selected, date_rows, config = _build_selected(best_variant)
     metrics = metrics_from_selected(selected, date_rows, config=config)
@@ -102,6 +103,71 @@ def build_audit() -> dict[str, Any]:
     sleeve_counts = Counter(row["sleeve"] for row in selected)
     sector_counts = Counter(str(row.get("sector_group")) for row in selected)
     total = len(selected)
+    boundaries = {
+        "safe_to_trade": False,
+        "forward_validation_eligible": False,
+        "creates_trade_thesis": False,
+        "creates_position": False,
+        "places_order": False,
+        "counts_as_formal_forward": False,
+        "full_slot_restore_supported": False,
+    }
+    if not total:
+        return _round(
+            {
+                "artifact": "TREND_EX_CYCLICAL_CURRENT_RISK_ATTRIBUTION_AUDIT",
+                "artifact_version": 1,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "source_artifacts": [str(MITIGATION_PATH), str(PIVOT_PATH)],
+                "provenance": "historical replay / simulated combo audit / Daily Plan research preview only",
+                "candidate_key": "trend_ex_cyclical_combo_mitigation_157_90_v1",
+                "launch_scope": "RESEARCH_PAPER_ONLY",
+                "decision": {
+                    "status": "BLOCKED_AUDIT_INPUT_EMPTY",
+                    "primary_action": "REBUILD_SELECTED_SAMPLE_INPUT_BEFORE_RISK_ATTRIBUTION",
+                    "blockers": ["SELECTED_SAMPLE_EMPTY"],
+                    "reason": "The selected sample set is empty, so concentration and left-tail attribution cannot be computed without fabricating metrics.",
+                    **boundaries,
+                },
+                "metrics": metrics,
+                "concentration": conc,
+                "concentration_attribution": {
+                    "top_year": "",
+                    "top_year_count": 0,
+                    "top_year_share_pct": 0.0,
+                    "top_year_removals_to_clear_45pct": 0,
+                    "non_top_year_additions_to_clear_45pct": 0,
+                    "top_quarters": [],
+                    "top_months": [],
+                    "by_year_sleeve": {},
+                    "by_sleeve_year": {},
+                    "by_sleeve": {},
+                    "by_sector_group": {},
+                },
+                "left_tail_attribution": {
+                    "left_tail_rule": "return_20d <= -12 or mae_pct <= -18",
+                    "left_tail_count": 0,
+                    "left_tail_by_sleeve": {},
+                    "left_tail_by_year": {},
+                    "left_tail_by_sector_group": {},
+                    "worst_trades": [],
+                    "worst_mae_rows": [],
+                    "worst_dates": [],
+                },
+                "slice_metrics": {
+                    "by_sleeve": {},
+                    "by_year": {},
+                    "by_quarter": {},
+                },
+                "next_experiment_package": {
+                    "hypothesis": "No risk attribution package is valid until selected samples are available.",
+                    "minimum_combo_level_improvement_required": ["selected_sample_count_gt_0"],
+                    "preferred_sources": [],
+                    "stop_condition": "Do not use an empty attribution artifact for promotion, Daily Plan switching, or formal-forward evidence.",
+                },
+                **boundaries,
+            }
+        )
     max_year, max_year_count = year_counts.most_common(1)[0] if year_counts else ("", 0)
     max_year_share = _ratio(max_year_count, total)
     max_allowed_count = int((0.45 * total) // 1)
@@ -144,15 +210,6 @@ def build_audit() -> dict[str, Any]:
         else "KEEP_157_90_CURRENT_RESEARCH_PAPER_ONLY_AND_SEARCH_STRONGER_DIVERSIFIER"
     )
 
-    boundaries = {
-        "safe_to_trade": False,
-        "forward_validation_eligible": False,
-        "creates_trade_thesis": False,
-        "creates_position": False,
-        "places_order": False,
-        "counts_as_formal_forward": False,
-        "full_slot_restore_supported": False,
-    }
     return _round(
         {
             "artifact": "TREND_EX_CYCLICAL_CURRENT_RISK_ATTRIBUTION_AUDIT",
@@ -195,8 +252,8 @@ def build_audit() -> dict[str, Any]:
                 "worst_dates": worst_date_rows,
             },
             "slice_metrics": {
-                "by_sleeve": slice_metrics(selected, lambda row: row["sleeve"]),
-                "by_year": slice_metrics(selected, lambda row: row["year"]),
+                "by_sleeve": slice_metrics(selected, itemgetter("sleeve")),
+                "by_year": slice_metrics(selected, itemgetter("year")),
                 "by_quarter": slice_metrics(selected, lambda row: quarter(row["signal_date"])),
             },
             "next_experiment_package": {

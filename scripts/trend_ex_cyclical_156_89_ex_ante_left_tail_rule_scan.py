@@ -138,9 +138,11 @@ def _numeric_condition_pool(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         low = min(float(value) for value in values)
         high = max(float(value) for value in values)
         for op, thresholds in by_op.items():
-            for threshold in thresholds:
-                if low <= float(threshold) <= high:
-                    available.append(_numeric_condition(field, op, float(threshold)))
+            available.extend(
+                _numeric_condition(field, op, float(threshold))
+                for threshold in thresholds
+                if low <= float(threshold) <= high
+            )
     return available
 
 

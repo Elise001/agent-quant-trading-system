@@ -218,10 +218,10 @@ class AnalysisContextService:
             return {}
         returns: list[dict[str, float | str]] = []
         for symbol, group in frame.groupby("symbol", sort=False):
-            group = group.sort_values("trade_date").drop_duplicates("trade_date", keep="last")
-            if len(group) <= maximum_window:
+            symbol_frame = group.sort_values("trade_date").drop_duplicates("trade_date", keep="last")
+            if len(symbol_frame) <= maximum_window:
                 continue
-            closes = pd.to_numeric(group["close"], errors="coerce").dropna()
+            closes = pd.to_numeric(symbol_frame["close"], errors="coerce").dropna()
             if len(closes) <= maximum_window or closes.iloc[-1] <= 0:
                 continue
             returns.append(

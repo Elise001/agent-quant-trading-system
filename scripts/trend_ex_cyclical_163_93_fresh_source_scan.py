@@ -20,7 +20,6 @@ from sqlalchemy import select
 from app.db.models import StrategyResearchSampleRecord
 from app.db.session import SessionLocal
 from third_sleeve_combo_frontier import ALL_STRATEGIES, as_float, sample_payload
-from trend_ex_cyclical_156_89_context_source_scan import _selected_candidate_rows
 from trend_ex_cyclical_156_89_left_tail_pressure_audit import _compact_row, _delta, _evaluate
 from trend_ex_cyclical_163_93_ex_ante_left_tail_scan import _current_rows
 
@@ -88,9 +87,7 @@ def _between(value: Any, low: float | None, high: float | None) -> bool:
         return False
     if low is not None and numeric < low:
         return False
-    if high is not None and numeric > high:
-        return False
-    return True
+    return not (high is not None and numeric > high)
 
 
 def _ranges() -> dict[str, list[tuple[str, float | None, float | None]]]:

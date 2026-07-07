@@ -127,8 +127,8 @@ def _select_representatives(scan: dict[str, Any]) -> list[dict[str, Any]]:
     passing = [item for item in scan.get("top_packages", []) if item.get("passes_combo_gate")]
     by_role: dict[str, dict[str, Any]] = {}
     if passing:
-        by_role["best_return_candidate"] = sorted(passing, key=_candidate_score_return)[0]
-        by_role["best_scale_candidate"] = sorted(passing, key=_candidate_score_scale)[0]
+        by_role["best_return_candidate"] = min(passing, key=_candidate_score_return)
+        by_role["best_scale_candidate"] = min(passing, key=_candidate_score_scale)
     for item in passing:
         role = f"best_{item['strategy_key'].lower()}_candidate"
         current = by_role.get(role)

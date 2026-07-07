@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from operator import itemgetter
 
 from sqlalchemy import func, select
 
@@ -95,7 +96,7 @@ class TickFlowQuotaService:
             if not candidates:
                 reset_at = min(reset_times) if reset_times else now + timedelta(seconds=self.WINDOW_SECONDS)
                 raise TickFlowQuotaExhausted(max(1, int((reset_at - now).total_seconds())))
-            _, _, slot, token, row = min(candidates, key=lambda item: (item[0], item[1], item[2]))
+            _, _, slot, token, row = min(candidates, key=itemgetter(0, 1, 2))
             row.minute_used += 1
             row.daily_used += 1
             row.last_selected_at = now

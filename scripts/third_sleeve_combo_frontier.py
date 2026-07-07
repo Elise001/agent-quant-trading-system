@@ -73,9 +73,7 @@ def in_range(row: dict[str, Any], key: str, low: float | None = None, high: floa
         return False
     if low is not None and value < low:
         return False
-    if high is not None and value > high:
-        return False
-    return True
+    return not (high is not None and value > high)
 
 
 def average(values: list[float]) -> float | None:
@@ -202,11 +200,10 @@ def generic_filter(row: dict[str, Any], spec: dict[str, Any]) -> bool:
         row, "dry_volume_ratio", None, spec["max_dry_volume_ratio"]
     ):
         return False
-    if spec.get("min_smooth_momentum_25d_r2") is not None and not in_range(
-        row, "smooth_momentum_25d_r2", spec["min_smooth_momentum_25d_r2"], None
-    ):
-        return False
-    return True
+    return not (
+        spec.get("min_smooth_momentum_25d_r2") is not None
+        and not in_range(row, "smooth_momentum_25d_r2", spec["min_smooth_momentum_25d_r2"], None)
+    )
 
 
 def build_specs(strategy_key: str) -> list[dict[str, Any]]:
@@ -559,7 +556,7 @@ def build_audit(
     repair_pool = label_rows([row for row in rows if repair_keep(row, repair_spec)], "REPAIR_FILTERED")
     base_pool = weak_pool + repair_pool
     base_metrics = combo_metrics(base_pool, [], slots=3, base_cap=3, third_cap=0, mode="base_first")
-    base_dates = set(row["signal_date"] for row in base_pool)
+    base_dates = {row["signal_date"] for row in base_pool}
 
     sleeve_frontiers = build_sleeve_frontier(rows, top_per_strategy=top_per_strategy)
     results = []
@@ -641,7 +638,7 @@ def build_audit(
 
     def trim(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
-            {key: value for key, value in item.items() if key not in {"filter"}}
+            {key: value for key, value in item.items() if key != "filter"}
             | {"filter": item["filter"]}
             for item in sorted(items, key=result_sort_key)[:top_n]
         ]

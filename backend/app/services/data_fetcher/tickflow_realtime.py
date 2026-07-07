@@ -99,7 +99,7 @@ class TickFlowRealtimeFetcher:
         last_price = self._number(row.get("last_price"))
         prev_close = self._number(row.get("prev_close"))
         change_pct = None
-        if last_price is not None and prev_close not in (None, 0):
+        if last_price is not None and prev_close not in {None, 0}:
             change_pct = round((last_price - prev_close) / prev_close * 100, 4)
         ext = row.get("ext") if isinstance(row.get("ext"), dict) else {}
         timestamp = row.get("timestamp")

@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import time
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -157,7 +156,17 @@ def resolve_summary_files(paths: list[Path] | None) -> list[Path]:
         resolved = resolve_log_file(path)
         if resolved is None:
             continue
-        matches = [Path(value) for value in glob.glob(str(resolved))]
+        pattern_parts = resolved.parts
+        wildcard_index = next(
+            (index for index, part in enumerate(pattern_parts) if any(char in part for char in "*?[")),
+            None,
+        )
+        if wildcard_index is None:
+            matches = []
+        else:
+            search_root = Path(*pattern_parts[:wildcard_index]) if wildcard_index else Path()
+            pattern = str(Path(*pattern_parts[wildcard_index:]))
+            matches = list(search_root.glob(pattern))
         output.extend(matches or [resolved])
     return sorted(dict.fromkeys(output))
 
@@ -325,8 +334,8 @@ def _shadow_plan_metrics(plans: list[dict[str, Any]], base_samples: list[dict[st
     saved_days = [float(plan.get("saved_holding_days") or 0) for plan in plans]
     deltas = [float(plan.get("return_delta") or 0) for plan in plans]
     exit_reasons = Counter(str(plan.get("exit_reason") or "UNKNOWN") for plan in plans)
-    improved_count = sum(plan_return > base_return for plan_return, base_return in zip(returns, base_returns))
-    damaged_count = sum(plan_return < base_return for plan_return, base_return in zip(returns, base_returns))
+    improved_count = sum(plan_return > base_return for plan_return, base_return in zip(returns, base_returns, strict=False))
+    damaged_count = sum(plan_return < base_return for plan_return, base_return in zip(returns, base_returns, strict=False))
     return {
         "sample_count": len(plans),
         "managed_win_rate": sum(value > 0 for value in returns) / len(returns) * 100,
@@ -925,9 +934,9 @@ def _structure_highlights(group_holding_audits: dict[str, dict[str, dict[str, An
             recommendation = record["holding_recommendation"]
             average_return = record["managed_average_return"]
             win_rate = record["managed_win_rate"]
-            if recommendation in {"AVOID_FULL_WINDOW", "TIME_EXIT_LOSS_FILTER_REQUIRED"}:
-                negative.append(record)
-            elif average_return is not None and average_return < 0:
+            if recommendation in {"AVOID_FULL_WINDOW", "TIME_EXIT_LOSS_FILTER_REQUIRED"} or (
+                average_return is not None and average_return < 0
+            ):
                 negative.append(record)
             if recommendation == "EARLY_EXIT_PREFERRED":
                 early_exit.append(record)
@@ -1636,6 +1645,7 @@ def compact_sector_route_exit_diagnostic(result: dict[str, Any]) -> dict[str, An
 
     best = result.get("best_variant") or {}
     best_variant = best.get("variant")
+
     def top_selector_variants(variants: dict[str, Any], variant: str) -> list[dict[str, Any]]:
         rows = []
         for key, item in (variants.get(variant) or {}).items():
@@ -1858,22 +1868,20 @@ def compact_sector_route_filtered_paper_diagnostic(result: dict[str, Any]) -> di
         stability = sweep_best.get("cross_segment_stability") or {}
 
         def stability_segment_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            output = []
-            for row in rows[:6]:
-                output.append(
-                    {
-                        "key": row.get("key"),
-                        "sample_count": row.get("sample_count") or 0,
-                        "stop_market_win_rate": row.get("stop_market_win_rate"),
-                        "stop_market_average_return": row.get("stop_market_average_return"),
-                        "stop_market_worst_return": row.get("stop_market_worst_return"),
-                        "formal_gate_status": row.get("formal_gate_status"),
-                        "formal_gate_blockers": row.get("formal_gate_blockers") or [],
-                        "sample_gate_blockers": row.get("sample_gate_blockers") or [],
-                        "residual_tail_count": row.get("residual_tail_count"),
-                    }
-                )
-            return output
+            return [
+                {
+                    "key": row.get("key"),
+                    "sample_count": row.get("sample_count") or 0,
+                    "stop_market_win_rate": row.get("stop_market_win_rate"),
+                    "stop_market_average_return": row.get("stop_market_average_return"),
+                    "stop_market_worst_return": row.get("stop_market_worst_return"),
+                    "formal_gate_status": row.get("formal_gate_status"),
+                    "formal_gate_blockers": row.get("formal_gate_blockers") or [],
+                    "sample_gate_blockers": row.get("sample_gate_blockers") or [],
+                    "residual_tail_count": row.get("residual_tail_count"),
+                }
+                for row in rows[:6]
+            ]
 
         return {
             "status": repair.get("status"),
@@ -2046,40 +2054,36 @@ def compact_daily_plan_research_slice_diagnostic(result: dict[str, Any]) -> dict
         ]
 
     def stop_candidate_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        output = []
-        for item in rows[:5]:
-            output.append(
-                {
-                    "name": item.get("name"),
-                    "gate": item.get("gate"),
-                    "blockers": item.get("blockers") or [],
-                    "excluded_entry_slices": item.get("excluded_entry_slices") or [],
-                    "removed_sample_count": item.get("removed_sample_count"),
-                    "removed_stop_loss_count": item.get("removed_stop_loss_count"),
-                    "removed_stop_loss_rate": item.get("removed_stop_loss_rate"),
-                    "metrics": metric_subset(item.get("metrics") or {}),
-                    "delta_vs_baseline": item.get("delta_vs_baseline") or {},
-                }
-            )
-        return output
+        return [
+            {
+                "name": item.get("name"),
+                "gate": item.get("gate"),
+                "blockers": item.get("blockers") or [],
+                "excluded_entry_slices": item.get("excluded_entry_slices") or [],
+                "removed_sample_count": item.get("removed_sample_count"),
+                "removed_stop_loss_count": item.get("removed_stop_loss_count"),
+                "removed_stop_loss_rate": item.get("removed_stop_loss_rate"),
+                "metrics": metric_subset(item.get("metrics") or {}),
+                "delta_vs_baseline": item.get("delta_vs_baseline") or {},
+            }
+            for item in rows[:5]
+        ]
 
     def experiment_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        output = []
-        for item in rows[:5]:
-            output.append(
-                {
-                    "name": item.get("name"),
-                    "gate": item.get("gate"),
-                    "blockers": item.get("blockers") or [],
-                    "included_sector_groups": item.get("included_sector_groups") or [],
-                    "excluded_sector_groups": item.get("excluded_sector_groups") or [],
-                    "included_score_buckets": item.get("included_score_buckets") or [],
-                    "excluded_score_buckets": item.get("excluded_score_buckets") or [],
-                    "metrics": metric_subset(item.get("metrics") or {}),
-                    "delta_vs_baseline": item.get("delta_vs_baseline") or {},
-                }
-            )
-        return output
+        return [
+            {
+                "name": item.get("name"),
+                "gate": item.get("gate"),
+                "blockers": item.get("blockers") or [],
+                "included_sector_groups": item.get("included_sector_groups") or [],
+                "excluded_sector_groups": item.get("excluded_sector_groups") or [],
+                "included_score_buckets": item.get("included_score_buckets") or [],
+                "excluded_score_buckets": item.get("excluded_score_buckets") or [],
+                "metrics": metric_subset(item.get("metrics") or {}),
+                "delta_vs_baseline": item.get("delta_vs_baseline") or {},
+            }
+            for item in rows[:5]
+        ]
 
     dimensions = result.get("dimensions") or {}
     stop_loss = result.get("stop_loss_experiments") or {}
@@ -2249,7 +2253,7 @@ def compact_daily_plan_research_downshift_experiment(result: dict[str, Any]) -> 
                 "name": ((replacement_matrix.get("baseline") or {}).get("name")),
                 "decision": ((replacement_matrix.get("baseline") or {}).get("decision")),
                 "slot_count": ((replacement_matrix.get("baseline") or {}).get("slot_count") or 0),
-                "metrics": metric_subset(((replacement_matrix.get("baseline") or {}).get("metrics") or {})),
+                "metrics": metric_subset((replacement_matrix.get("baseline") or {}).get("metrics") or {}),
             },
             "recommended_action": replacement_matrix.get("recommended_action"),
             "variant_count": len(replacement_matrix.get("variants") or []),
@@ -2263,7 +2267,7 @@ def compact_daily_plan_research_downshift_experiment(result: dict[str, Any]) -> 
                 "baseline": {
                     "name": ((public_utility_matrix.get("baseline") or {}).get("name")),
                     "slot_count": ((public_utility_matrix.get("baseline") or {}).get("slot_count") or 0),
-                    "metrics": metric_subset(((public_utility_matrix.get("baseline") or {}).get("metrics") or {})),
+                    "metrics": metric_subset((public_utility_matrix.get("baseline") or {}).get("metrics") or {}),
                 },
                 "recommended_action": public_utility_matrix.get("recommended_action"),
                 "top_candidates": [
@@ -2281,7 +2285,7 @@ def compact_daily_plan_research_downshift_experiment(result: dict[str, Any]) -> 
                 "baseline": {
                     "name": ((defensive_sleeve_matrix.get("baseline") or {}).get("name")),
                     "slot_count": ((defensive_sleeve_matrix.get("baseline") or {}).get("slot_count") or 0),
-                    "metrics": metric_subset(((defensive_sleeve_matrix.get("baseline") or {}).get("metrics") or {})),
+                    "metrics": metric_subset((defensive_sleeve_matrix.get("baseline") or {}).get("metrics") or {}),
                 },
                 "recommended_action": defensive_sleeve_matrix.get("recommended_action"),
                 "top_candidates": [

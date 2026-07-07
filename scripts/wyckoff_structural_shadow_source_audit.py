@@ -88,9 +88,7 @@ def _between(value: Any, low: float | None, high: float | None) -> bool:
         return False
     if low is not None and numeric < low:
         return False
-    if high is not None and numeric > high:
-        return False
-    return True
+    return not (high is not None and numeric > high)
 
 
 def _source_specs() -> list[dict[str, Any]]:

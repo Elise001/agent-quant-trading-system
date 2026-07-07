@@ -56,10 +56,16 @@ npm run build
 
 - `POST /api/daily-plan/run`
 - `GET /api/daily-plan`
-- `POST /api/recommendations/{id}/confirm-buy`
+- `GET /api/production-switch/preflight`
+- `POST /api/recommendations/{thesis_id}/confirm-buy`
 - `GET /api/positions`
 - `POST /api/deep-analysis/run`
-- `GET /api/data-coverage`
+- `GET /api/events/recommendation-brief`
+- `GET /api/strategy-research/workbench`
+- `GET /api/data-coverage/summary`
+- `GET /api/data-sources/quota`
+
+完整接口清单以 [系统设计](docs/system_design.md) 中的 API 表和 `backend/app/api/routes_core_trading.py` 为准。
 
 ## 文档
 

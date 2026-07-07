@@ -146,11 +146,12 @@ def build_completion_audit_from_full_audit(
                     user_request="冗余链路整理",
                     status="PASSED" if (acceptance.get("checklist") or []) else "PARTIAL",
                     evidence={
-                        "embedded_preflight": True,
+                        "daily_plan_embeds_preflight": False,
+                        "standalone_preflight_endpoint": "GET /api/production-switch/preflight",
                         "recommended_action": "generate_full_audit_bundle",
                         "handoff_summary_available": handoff_output.exists(),
                     },
-                    next_action="KEEP_FULL_AUDIT_AS_PRIMARY_OPERATOR_PATH",
+                    next_action="KEEP_DAILY_PLAN_LIGHT_AND_USE_STANDALONE_PRODUCTION_SWITCH_AUDITS",
                 ),
                 _item(
                     key="disable_safety_production_switch_rules",

@@ -8,7 +8,7 @@
 
 策略系统的长期形态是 regime-aware 的多策略互补组合：一个统一研究/执行框架负责市场状态识别、候选生成、有限资金排序、持仓替换和复盘门禁；多个策略 sleeve 分别覆盖趋势顺风、弱市修复、震荡低波、行业/ETF 轮动和防守/空仓过滤等状态。单个强策略不得被默认视为“通吃 A 股”的终局，只能在证据支持的市场状态内作为专家推进。
 
-当前正式推荐入口为今日计划。深度分析、市场研究、新闻事件、复盘和策略研究只提供诊断或证据，不得绕过本地策略与硬风险规则生成推荐。
+当前正式推荐入口为今日计划。深度分析、市场研究、新闻事件、复盘和策略研究只提供诊断或证据，不得绕过本地策略生成推荐。新闻事件模块服务今日计划：只把强相关题材、行业、政策、订单、业绩和直接风险事项作为有限排序/反证输入；常规治理、权益变动、股权激励登记等披露默认只作背景材料。
 
 今日计划、推荐数量、页面工作流和策略研究室形态是当前实现，不是不可变产品目标。若证据显示更适合采用多策略组合面板、候选池分层、持仓优先的替换工作流、动态推荐容量或其它形态，应重构入口和规则，并把实验、验证与决策写入本地文档。
 
@@ -20,7 +20,7 @@ flowchart LR
   B["MOOTDX / TickFlow 补缺"] --> D
   D --> E["市场与板块时点状态"]
   D --> F["确定性策略引擎"]
-  G["公告与新闻证据"] --> H["官方风险与有限排序调整"]
+  G["公告与新闻证据"] --> H["荐股事件证据包与风险复核"]
   E --> I["今日计划"]
   F --> I
   H --> I
@@ -40,7 +40,7 @@ flowchart LR
 | `AnalysisContextService` | 统一生成信号日可见的行情、相对强度、板块与市场上下文 |
 | `CoreMarketDataService` | 日线读取、覆盖统计及 BaoStock/MOOTDX/TickFlow 批量补数 |
 | `DeepAnalysisService` | 本地诊断优先，Agent 只做证据检索、解释、审计和反证 |
-| `NewsEventService` | 公告正文、材料去重、事件聚合、官方硬风险和有限调整 |
+| `NewsEventService` | 公告正文、材料去重、强相关事件分级、荐股证据包、风险复核解释和有限调整 |
 | `ReviewService` | 只写入已成熟的未来收益标签，防止未来数据泄漏 |
 | `StrategyResearchService` | 时点股票池历史回放、研究展示分级和测试系统上线审计 |
 | `ResearchReadinessService` | 检查历史跨度、复权、昨收、交易状态、ST和上市/退市日期 |
@@ -57,6 +57,7 @@ flowchart LR
 | 官方事实 | 巨潮资讯公告及 PDF 正文 |
 | 新闻发现与解释 | Bing 只发现原文；财联社/金十用于解释和预期 |
 | 研究线索 | 韭研公社等只生成待核验假设 |
+| iFinD 研究源 | 发布版允许保留为研究源能力；只通过显式 operator/research 审计入口调用，不作为默认推荐、正式前向、持仓或订单来源 |
 
 Tushare、MyData、AKShare 不在运行依赖或自动任务中。没有独立交易状态的数据可以补行情，但不能使研究门禁通过。
 
@@ -88,18 +89,24 @@ Tushare、MyData、AKShare 不在运行依赖或自动任务中。没有独立�
 - 复权、昨收、交易状态、历史 ST、上市/退市日期覆盖不足时，研究状态保持 `BLOCKED`。
 - 机器学习只允许用于候选排序和风险校准；没有稳定样本外增益时不接入生产。当前系统只保留 `ml-readiness` 样本门禁，不维护独立模型注册表。
 - 本系统当前按测试系统推进：历史回放、纸面观察、回填样本、真实前向和人工审核分别作为不同证据层级展示，不再把“真实前向样本和人工审核全部通过”作为研究候选进入测试界面的绝对发布门槛；但涉及真实持仓记录、自动化执行或对外生产口径时，仍必须明确证据层级并保留人工确认边界。
+- 当前第一个上线版本口径为 `v0.1.0-gated-internal`：固定 `trend_ex_cyclical_combo_context_source_163_93_v1` 为唯一生产候选卡，保留 iFinD 研究源质量补位和 exact-source 审计工具，但 `research_combo_summary.ifind_research_candidate` 只能展示研究证据，不影响候选排名，不计正式前向，不生成 thesis、持仓或订单。
+- 新闻事件不得按原始公告数量直接影响推荐。进入今日计划前必须先形成事件证据包：同一证券代码聚合展示，常规披露排除出排序，未核验线索只作研究提示，风险阻断必须说明官方正文证据、直接命中对象、阻断范围和原文摘录。风险复核只取消命中的股票候选，不阻断整个今日计划或同板块股票。
 
 ## API
 
 | 分组 | 接口 |
 | --- | --- |
-| 今日计划 | `POST /api/daily-plan/run`、`GET /api/daily-plan` |
-| 成交与持仓 | `POST /api/recommendations/{id}/confirm-buy`、`GET /api/positions`、`POST /api/positions/{id}/adjust` |
-| 深度分析 | `POST /api/deep-analysis/run`、`GET /api/deep-analyses`、`GET /api/deep-analysis/{id}`、`POST /api/deep-analysis/{id}/ask` |
-| 市场研究 | `GET /api/market-overview`、`GET /api/sectors`、`GET /api/market-search`、`GET /api/symbols/{symbol}` |
-| 新闻事件 | `POST /api/events/refresh`、`GET /api/events`、`GET /api/events/{id}` |
-| 复盘与研究 | `GET /api/reviews`、`GET /api/strategy-research`、`POST /api/strategy-research/backfill` |
-| 数据门禁 | `GET /api/data-coverage`、`POST /api/data-coverage/backfill`、`GET /api/research-readiness`、`GET /api/ml-readiness` |
+| 今日计划 | `POST /api/daily-plan/run`、`GET /api/daily-plan`、`POST /api/daily-plan/trial-monitoring/backfill-bars`、`POST /api/daily-plan/quote-snapshots/refresh` |
+| 生产候选预检 | `GET /api/production-switch/preflight`、`POST /api/production-switch/drill`、`POST /api/production-switch/formal-forward-gap/refresh`、`POST /api/production-switch/cleanup/archive`、`POST /api/production-switch/acceptance/report`、`POST /api/production-switch/full-audit`、`POST /api/production-switch/handoff/summary`、`POST /api/production-switch/completion/audit` |
+| 成交与持仓 | `POST /api/recommendations/{thesis_id}/confirm-buy`、`GET /api/positions`、`POST /api/positions/{position_id}/adjust` |
+| 深度分析 | `POST /api/deep-analysis/run`、`GET /api/deep-analyses`、`GET /api/deep-analysis/{run_id}`、`POST /api/deep-analysis/{run_id}/ask` |
+| 市场研究 | `GET /api/market-overview`、`GET /api/sectors`、`GET /api/market-search`、`GET /api/sectors/{sector}/stocks`、`GET /api/symbols/{symbol}`、`GET /api/symbols/{symbol}/bars`、`GET /api/symbols/{symbol}/diagnostics` |
+| 新闻事件 | `POST /api/events/refresh`、`GET /api/events/summary`、`GET /api/events`、`GET /api/events/recommendation-brief`、`GET /api/events/by-symbol/{symbol}`、`GET /api/events/by-sector/{sector}`、`GET /api/events/{event_id}` |
+| 复盘 | `GET /api/reviews/summary`、`POST /api/reviews/mature`、`GET /api/reviews/quality`、`GET /api/reviews`、`GET /api/reviews/{thesis_id}` |
+| 策略研究 | `GET /api/strategy-research`、`GET /api/strategy-research/workbench`、`GET /api/strategy-research/daily-plan-bridge`、`GET /api/strategy-research/routes`、`GET /api/strategy-research/complementarity`、`GET /api/strategy-research/rework-experiment-plan`、`GET /api/strategy-research/rework-experiment-evidence`、`GET /api/strategy-research/combo-allocation-evidence`、`POST /api/strategy-research/backfill`、`GET /api/strategy-research/{strategy_key}` |
+| 数据门禁 | `GET /api/strategy-versions`、`GET /api/data-coverage`、`GET /api/data-coverage/summary`、`POST /api/data-coverage/backfill`、`POST /api/data-coverage/backfill-recent`、`POST /api/data-coverage/backfill-recent/start`、`POST /api/data-coverage/backfill-history/start`、`GET /api/research-readiness`、`GET /api/ml-readiness`、`GET /api/data-sources/quota` |
+
+前端当前只调用其中的发布主流程和运维摘要接口；`strategy-research` 的 summary/routes/complementarity/bridge 端点保留为后端审计与运维入口，不再在 `frontend/src/api/core.ts` 保留未使用 wrapper。
 
 ## 前端
 
@@ -131,6 +138,9 @@ cd backend
 .\.venv\Scripts\python.exe -m alembic check
 .\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m ruff check app tests
+
+# 证券名录初始化/生命周期修复，按需手动运行；不在启动链路自动调用
+.\.venv\Scripts\python.exe -m app.scripts.init_basic_symbols
 
 # 前端
 cd ..\frontend

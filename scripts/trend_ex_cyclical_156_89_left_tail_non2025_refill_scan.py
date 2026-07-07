@@ -107,9 +107,7 @@ def _can_add_candidate(candidate: dict[str, Any], selected: list[dict[str, Any]]
     base_count = len(date_rows) - trend_count
     if is_trend and trend_count >= int(config["trend_cap"]):
         return False
-    if not is_trend and base_count >= int(config["base_cap"]):
-        return False
-    return True
+    return not (not is_trend and base_count >= int(config["base_cap"]))
 
 
 def _can_add_all(candidates: tuple[dict[str, Any], ...], selected: list[dict[str, Any]], config: dict[str, Any]) -> bool:

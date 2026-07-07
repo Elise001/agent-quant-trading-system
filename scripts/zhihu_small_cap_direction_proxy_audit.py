@@ -562,7 +562,7 @@ def build_audit(start_date: date, end_date: date) -> dict[str, Any]:
                 "requested_end_date": end_date.isoformat(),
                 "effective_signal_start": "2016-01-01",
                 "effective_signal_end": "2026-05-29",
-                "bar_count": int(len(frame)),
+                "bar_count": len(frame),
                 "symbol_count": int(frame["symbol"].nunique()),
                 "latest_bar_date": frame["trade_date"].max().date().isoformat(),
                 "local_etf_bar_count": 0,

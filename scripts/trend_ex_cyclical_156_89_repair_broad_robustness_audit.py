@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import itertools
 import json
-from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -250,8 +249,8 @@ def build_audit() -> dict[str, Any]:
             or metrics["worst_mae"] < -25
         ):
             continue
-        for slot_config in slot_configs:
-            packages.append(
+        packages.extend(
+            (
                 _evaluate_spec(
                     spec,
                     current_rows=current_rows,
@@ -260,6 +259,8 @@ def build_audit() -> dict[str, Any]:
                     slot_config=slot_config,
                 )
             )
+            for slot_config in slot_configs
+        )
     packages = sorted(packages, key=_score_package)
     passing = [item for item in packages if item["passes_non_dilutive_gate"]]
     best = passing[0] if passing else packages[0] if packages else None

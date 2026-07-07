@@ -195,7 +195,6 @@ def build_scan() -> dict[str, Any]:
         len(active_ids.symmetric_difference({_row_id(row) for row in selected_157})) - len(active_removed_ids),
     )
     target_rows = [row for row in active_rows if _row_id(row) in set(TARGETS)]
-    target_ids = {_row_id(row) for row in target_rows}
     package_items = []
     for removal_count in (1, 2):
         for target_group in itertools.combinations(target_rows, removal_count):

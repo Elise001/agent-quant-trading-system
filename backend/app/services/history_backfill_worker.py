@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 from datetime import date
-from typing import Any
+from typing import Any, ClassVar
 
 from sqlalchemy import select
 
@@ -20,8 +20,8 @@ logger = logging.getLogger(__name__)
 class HistoryBackfillWorker:
     BATCH_LIMIT = 20
     MAX_BATCHES = 6
-    _lock = threading.Lock()
-    _running: set[date] = set()
+    _lock: ClassVar[threading.Lock] = threading.Lock()
+    _running: ClassVar[set[date]] = set()
 
     @classmethod
     def ensure_started(cls, trade_date: date) -> bool:

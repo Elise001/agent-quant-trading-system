@@ -10,7 +10,7 @@ It writes historical replay / simulated combo evidence only.
 from __future__ import annotations
 
 import json
-from collections import Counter, defaultdict
+from collections import Counter
 from datetime import datetime, timezone
 from itertools import product
 from pathlib import Path
@@ -70,9 +70,7 @@ def _between(value: Any, low: float | None, high: float | None) -> bool:
     numeric = float(value)
     if low is not None and numeric < low:
         return False
-    if high is not None and numeric > high:
-        return False
-    return True
+    return not (high is not None and numeric > high)
 
 
 def _specs() -> list[dict[str, Any]]:
@@ -187,14 +185,14 @@ def _matches(row: dict[str, Any], spec: dict[str, Any]) -> bool:
         return False
     if not _between(row.get("smooth_momentum_25d_r2"), spec["smooth_min"], None):
         return False
-    if spec.get("lowvol_min") is not None or spec.get("lowvol_max") is not None:
-        if not _between(row.get("lowvol_rank"), spec.get("lowvol_min"), spec.get("lowvol_max")):
-            return False
+    if (
+        (spec.get("lowvol_min") is not None or spec.get("lowvol_max") is not None)
+        and not _between(row.get("lowvol_rank"), spec.get("lowvol_min"), spec.get("lowvol_max"))
+    ):
+        return False
     if spec.get("dry_volume_max") is not None and not _between(row.get("dry_volume_ratio"), None, spec["dry_volume_max"]):
         return False
-    if _matches_exclude_all(row, spec.get("exclude_all") or []):
-        return False
-    return True
+    return not _matches_exclude_all(row, spec.get("exclude_all") or [])
 
 
 def _matches_exclude_all(row: dict[str, Any], conditions: list[dict[str, Any]]) -> bool:

@@ -36,9 +36,7 @@ def in_range(value: Any, low: float | None = None, high: float | None = None) ->
         return False
     if low is not None and numeric < low:
         return False
-    if high is not None and numeric > high:
-        return False
-    return True
+    return not (high is not None and numeric > high)
 
 
 def sample_payload(row: StrategyResearchSampleRecord) -> dict[str, Any]:

@@ -27,9 +27,6 @@ from trend_ex_cyclical_156_89_ex_ante_left_tail_rule_scan import (
     _rule_key,
     _warnings,
 )
-from trend_ex_cyclical_selected_audit import quarter
-
-
 ROOT = Path(__file__).resolve().parents[1]
 SCAN_PATH = ROOT / "logs/trend_ex_cyclical_156_89_ex_ante_left_tail_rule_scan_20260630.json"
 OUTPUT_PATH = ROOT / "logs/trend_ex_cyclical_156_89_ex_ante_left_tail_robustness_20260630.json"
@@ -92,24 +89,24 @@ def _variants_from_best(best_rule: dict[str, Any]) -> tuple[str, str, float]:
 def _rule_family(sleeve: str, sector: str) -> list[tuple[str, list[dict[str, Any]]]]:
     family: list[tuple[str, list[dict[str, Any]]]] = []
     for threshold in SMOOTH_THRESHOLDS:
-        family.append(
-            (
-                "same_sleeve_sector_smooth_threshold",
-                [
-                    _condition("sleeve", "==", sleeve),
-                    _condition("sector_group", "==", sector),
-                    _condition("smooth_momentum_25d_r2", "<=", threshold),
-                ],
-            )
-        )
-        family.append(
-            (
-                "same_sleeve_smooth_threshold_no_sector",
-                [
-                    _condition("sleeve", "==", sleeve),
-                    _condition("smooth_momentum_25d_r2", "<=", threshold),
-                ],
-            )
+        family.extend(
+            [
+                (
+                    "same_sleeve_sector_smooth_threshold",
+                    [
+                        _condition("sleeve", "==", sleeve),
+                        _condition("sector_group", "==", sector),
+                        _condition("smooth_momentum_25d_r2", "<=", threshold),
+                    ],
+                ),
+                (
+                    "same_sleeve_smooth_threshold_no_sector",
+                    [
+                        _condition("sleeve", "==", sleeve),
+                        _condition("smooth_momentum_25d_r2", "<=", threshold),
+                    ],
+                ),
+            ]
         )
     family.append(("same_sleeve_sector_no_threshold", [_condition("sleeve", "==", sleeve), _condition("sector_group", "==", sector)]))
     return family

@@ -5,6 +5,8 @@ import time
 from collections import Counter, defaultdict
 from dataclasses import asdict
 from datetime import date, timedelta
+from itertools import starmap
+from operator import itemgetter
 from pathlib import Path
 from statistics import mean
 
@@ -422,7 +424,7 @@ class ResearchWorkspaceService:
             .order_by(TradeThesisRecord.signal_date.desc())
             .limit(limit)
         ).all()
-        return [self._review_row(thesis, outcome) for thesis, outcome in rows]
+        return list(starmap(self._review_row, rows))
 
     def review_summary(self) -> dict:
         rows = self.reviews(500)
@@ -1165,7 +1167,7 @@ class ResearchWorkspaceService:
         if exit_reason == "STOP_LOSS" and stop_loss_level is not None:
             open_price = self._bar_open(exit_bar)
             low_price = self._bar_low(exit_bar)
-            stop_market_exit_price = open_price if open_price < stop_loss_level else stop_loss_level
+            stop_market_exit_price = min(open_price, stop_loss_level)
             stop_market_return_pct = self._net_return(entry_price, stop_market_exit_price)
             stop_gap_through_pct = min(0.0, (stop_market_exit_price / stop_loss_level - 1) * 100)
             stop_intraday_penetration_pct = min(0.0, (low_price / stop_loss_level - 1) * 100)
@@ -1439,10 +1441,8 @@ class ResearchWorkspaceService:
                 group == "周期资源"
                 and sample_count >= 8
                 and (
-                    raw_worst is not None
-                    and float(raw_worst) <= -12.0
-                    or stop8_average is not None
-                    and float(stop8_average) < 6.3
+                    (raw_worst is not None and float(raw_worst) <= -12.0)
+                    or (stop8_average is not None and float(stop8_average) < 6.3)
                 )
             )
             output[group] = {
@@ -1882,9 +1882,7 @@ class ResearchWorkspaceService:
         if rank_modes and str(row.get("rank_mode") or "UNKNOWN") not in rank_modes:
             return False
         sector_groups = selector.get("sector_groups")
-        if sector_groups and str(row.get("sector_group") or "UNKNOWN") not in sector_groups:
-            return False
-        return True
+        return not (sector_groups and str(row.get("sector_group") or "UNKNOWN") not in sector_groups)
 
     def _sector_route_capacity_selected_variant(self, rows: list[dict]) -> dict:
         capacity = int(self.engine.profile.selection.maximum_recommendations or 3)
@@ -2034,7 +2032,7 @@ class ResearchWorkspaceService:
     def _best_sector_route_capacity_exit_variant(variants: dict[str, dict]) -> dict:
         candidates = []
         near_candidates = []
-        for key, item in variants.items():
+        for item in variants.values():
             count = int(item.get("selected_sample_count") or 0)
             win_rate = item.get("selected_win_rate")
             average_return = item.get("selected_average_return")
@@ -2180,9 +2178,9 @@ class ResearchWorkspaceService:
         current_by_key: dict[str, StrategyVersionRecord] = {}
         for version in all_versions:
             configured = version.strategy_key in self.engine.profile.strategies
-            if configured and version.version == self.engine.VERSION:
-                current_by_key[version.strategy_key] = version
-            elif not configured and version.status == "ACTIVE":
+            if (configured and version.version == self.engine.VERSION) or (
+                not configured and version.status == "ACTIVE"
+            ):
                 current_by_key[version.strategy_key] = version
         versions = list(current_by_key.values())
         version_counts: dict[str, int] = defaultdict(int)
@@ -2198,7 +2196,7 @@ class ResearchWorkspaceService:
         for thesis, outcome in rows:
             if not self._is_current_strategy_thesis(thesis):
                 continue
-            forward_grouped[(thesis.strategy_key, thesis.strategy_version)].append((thesis, outcome))
+            forward_grouped[thesis.strategy_key, thesis.strategy_version].append((thesis, outcome))
         pending_forward_grouped = self._pending_official_forward_grouped()
         replay_grouped: dict[tuple[str, str], list[StrategyResearchSampleRecord]] = defaultdict(list)
         replay_rows = self.db.scalars(
@@ -2206,7 +2204,7 @@ class ResearchWorkspaceService:
         ).all()
         replay_rows = self._current_config_replay_rows(replay_rows)
         for sample in replay_rows:
-            replay_grouped[(sample.strategy_key, sample.strategy_version)].append(sample)
+            replay_grouped[sample.strategy_key, sample.strategy_version].append(sample)
         capital_replay = self._capital_replay_metrics(replay_rows)
         recent_capital_replay = self._capital_replay_metrics(
             [row for row in replay_rows if row.signal_date >= self.RECENT_CAPITAL_REPLAY_START]
@@ -2219,8 +2217,8 @@ class ResearchWorkspaceService:
         return [
             self._strategy_row(
                 version,
-                forward_grouped[(version.strategy_key, version.version)],
-                replay_grouped[(version.strategy_key, version.version)],
+                forward_grouped[version.strategy_key, version.version],
+                replay_grouped[version.strategy_key, version.version],
                 historical_version_count=max(0, version_counts[version.strategy_key] - 1),
                 capital_replay=capital_replay.get((version.strategy_key, version.version)),
                 recent_capital_replay=recent_capital_replay.get((version.strategy_key, version.version)),
@@ -2243,9 +2241,9 @@ class ResearchWorkspaceService:
         for version in all_versions:
             version_counts[version.strategy_key] += 1
             configured = version.strategy_key in self.engine.profile.strategies
-            if configured and version.version == self.engine.VERSION:
-                current_by_key[version.strategy_key] = version
-            elif not configured and version.status == "ACTIVE":
+            if (configured and version.version == self.engine.VERSION) or (
+                not configured and version.status == "ACTIVE"
+            ):
                 current_by_key[version.strategy_key] = version
         versions = list(current_by_key.values())
         replay_rows = self.db.scalars(
@@ -2257,7 +2255,7 @@ class ResearchWorkspaceService:
         replay_rows = self._current_config_replay_rows(replay_rows)
         replay_grouped: dict[tuple[str, str], list[StrategyResearchSampleRecord]] = defaultdict(list)
         for sample in replay_rows:
-            replay_grouped[(sample.strategy_key, sample.strategy_version)].append(sample)
+            replay_grouped[sample.strategy_key, sample.strategy_version].append(sample)
 
         forward_rows = self.db.execute(
             select(TradeThesisRecord, RecommendationOutcomeRecord)
@@ -2270,7 +2268,7 @@ class ResearchWorkspaceService:
         forward_grouped: dict[tuple[str, str], list[tuple[TradeThesisRecord, RecommendationOutcomeRecord]]] = defaultdict(list)
         for thesis, outcome in forward_rows:
             if self._is_current_strategy_thesis(thesis):
-                forward_grouped[(thesis.strategy_key, thesis.strategy_version)].append((thesis, outcome))
+                forward_grouped[thesis.strategy_key, thesis.strategy_version].append((thesis, outcome))
 
         trial_candidates = self._attach_trial_candidate_replay_outcomes(
             self._strategy_trial_candidates(replay_rows),
@@ -2281,8 +2279,8 @@ class ResearchWorkspaceService:
         return [
             self._strategy_summary_row(
                 version,
-                replay_grouped[(version.strategy_key, version.version)],
-                forward_grouped[(version.strategy_key, version.version)],
+                replay_grouped[version.strategy_key, version.version],
+                forward_grouped[version.strategy_key, version.version],
                 historical_version_count=max(0, version_counts[version.strategy_key] - 1),
                 trial_candidates=trial_candidates.get(version.strategy_key) or [],
             )
@@ -2373,8 +2371,10 @@ class ResearchWorkspaceService:
         ]
         results = []
         for scope, rows in scopes:
-            for mode in modes:
-                results.append(self._capital_ranking_result(scope, rows, mode, recent_start=recent_start))
+            results.extend(
+                self._capital_ranking_result(scope, rows, mode, recent_start=recent_start)
+                for mode in modes
+            )
             if scope == "TREND_PULLBACK":
                 for spec in trend_filter_specs:
                     filtered_rows = [row for row in rows if self._sample_matches_capital_filter(row, spec)]
@@ -2815,6 +2815,7 @@ class ResearchWorkspaceService:
         return20 = [float(row["return_20d"]) for row in rows if row.get("return_20d") is not None]
         maes = [float(row["mae_pct"]) for row in rows if row.get("mae_pct") is not None]
         mfes = [float(row["mfe_pct"]) for row in rows if row.get("mfe_pct") is not None]
+
         def average(values: list[float]) -> float | None:
             return sum(values) / len(values) if values else None
 
@@ -3772,7 +3773,7 @@ class ResearchWorkspaceService:
             return ("QUALITY_REJECTED", "REJECT_OR_KEEP_RESEARCH_ONLY")
         if any(code.startswith("CAPITAL") or code == "CAPITAL_OPPORTUNITY_COST_PENDING" for code in hard_blockers):
             return ("CAPITAL_REWORK_REQUIRED", "REWORK_RANKING_CAPACITY_OR_REPLACEMENT_RULES")
-        if any(code.startswith("PERIOD_STABILITY") or code.startswith("RECENT_ANCHOR") for code in hard_blockers):
+        if any(code.startswith(("PERIOD_STABILITY", "RECENT_ANCHOR")) for code in hard_blockers):
             return ("STABILITY_REWORK_REQUIRED", "RECHECK_MARKET_STATE_STABILITY_AND_ROUTE_FILTERS")
         return ("QUALITY_REJECTED", "REJECT_OR_KEEP_RESEARCH_ONLY")
 
@@ -3894,7 +3895,7 @@ class ResearchWorkspaceService:
                     if self._trial_candidate_blocked_by_current_exclusion(thesis.strategy_key, candidate_key, context):
                         continue
                     seen_keys.add(candidate_key)
-                    grouped[(thesis.strategy_key, candidate_key)].append((thesis, outcome))
+                    grouped[thesis.strategy_key, candidate_key].append((thesis, outcome))
             for spec in self.trial_candidate_filter_specs(thesis.strategy_key):
                 candidate_key = str(spec.get("candidate_key") or "")
                 if not candidate_key or candidate_key in seen_keys:
@@ -3904,7 +3905,7 @@ class ResearchWorkspaceService:
                 if spec.get("base_rank_mode") not in {None, "", "trend_breadth_guard"}:
                     continue
                 if self._context_matches_filter_spec(context, spec):
-                    grouped[(thesis.strategy_key, candidate_key)].append((thesis, outcome))
+                    grouped[thesis.strategy_key, candidate_key].append((thesis, outcome))
         output = {}
         for key, values in grouped.items():
             managed_returns = []
@@ -4067,7 +4068,7 @@ class ResearchWorkspaceService:
         )
         if len(rows) < window:
             return {}
-        rows = list(reversed(rows))
+        rows.reverse()
         closes = [float(row[1]) for row in rows if row[1] is not None]
         highs = [float(row[2]) for row in rows if row[2] is not None]
         lows = [float(row[3]) for row in rows if row[3] is not None]
@@ -5303,7 +5304,7 @@ class ResearchWorkspaceService:
             strategy = row.strategy_family or row.strategy_key
             by_route[route].append(row)
             by_strategy[strategy].append(row)
-            route_strategy[(route, strategy)].append(row)
+            route_strategy[route, strategy].append(row)
 
         route_rows = [
             self._complementarity_bucket(
@@ -5556,7 +5557,7 @@ class ResearchWorkspaceService:
                     "group_version": self.SECTOR_GROUP_VERSION,
                 }
             )
-        return sorted(output, key=lambda item: item["strength"], reverse=True)
+        return sorted(output, key=itemgetter("strength"), reverse=True)
 
     def _sector_group(self, sector: str) -> str:
         return AnalysisContextService._sector_group(sector) or "综合行业"
@@ -6077,7 +6078,7 @@ class ResearchWorkspaceService:
                 continue
             if outcome is not None and outcome.maturity_status == "MATURE":
                 continue
-            grouped[(thesis.strategy_key, thesis.strategy_version)].append((thesis, outcome))
+            grouped[thesis.strategy_key, thesis.strategy_version].append((thesis, outcome))
         return grouped
 
     def _pending_official_forward_summary(
@@ -6236,11 +6237,11 @@ class ResearchWorkspaceService:
                 reverse=True,
             )
             for sample in ranked:
-                if selected_today >= daily_limit:
-                    skipped_ids.add(sample.id)
-                elif len(open_positions) >= max_positions:
-                    skipped_ids.add(sample.id)
-                elif any(item["symbol"] == sample.symbol for item in open_positions):
+                if (
+                    selected_today >= daily_limit
+                    or len(open_positions) >= max_positions
+                    or any(item["symbol"] == sample.symbol for item in open_positions)
+                ):
                     skipped_ids.add(sample.id)
                 else:
                     selected_ids.add(sample.id)
@@ -6756,7 +6757,7 @@ class ResearchWorkspaceService:
     def _top_category(counts: dict[str, int], total: int) -> dict | None:
         if not counts or total <= 0:
             return None
-        key, count = max(counts.items(), key=lambda item: item[1])
+        key, count = max(counts.items(), key=itemgetter(1))
         return {"value": key, "count": count, "share": count / total * 100}
 
     @staticmethod
@@ -6816,7 +6817,7 @@ class ResearchWorkspaceService:
         buckets: dict[str, int] = defaultdict(int)
         for value in values:
             buckets[cls._factor_bucket(value, cuts)] += 1
-        bucket, count = max(buckets.items(), key=lambda item: item[1])
+        bucket, count = max(buckets.items(), key=itemgetter(1))
         return {"bucket": bucket, "count": count, "share": count / len(values) * 100}
 
     def _opportunity_example(self, row: StrategyResearchSampleRecord) -> dict:

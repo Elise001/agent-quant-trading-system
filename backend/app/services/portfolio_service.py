@@ -231,7 +231,7 @@ class PortfolioService:
         return "HOLD"
 
     def _event(self, p, d, action, price, quantity, reason):
-            self.db.add(
+        self.db.add(
             PositionEventRecord(
                 event_id=new_run_id(),
                 position_id=p.position_id,
@@ -595,11 +595,18 @@ class PortfolioService:
             )
         elif latest_action == "RISK_EXIT":
             plan_code = "REVIEW_BEFORE_WINDOW_END"
-        elif triggered_pilot:
-            plan_code = "PREPARE_EARLY_REVIEW"
-        elif code in {"AVOID_FULL_WINDOW", "TIME_EXIT_LOSS_FILTER_REQUIRED", "EARLY_EXIT_RESEARCH_REQUIRED"} and progress >= 0.5:
-            plan_code = "PREPARE_EARLY_REVIEW"
-        elif not pilot_rules and code in {"EARLY_EXIT_PREFERRED", "PILOT_EARLY_EXIT", "STRUCTURE_SPLIT_REQUIRED"} and progress >= 0.6:
+        elif (
+            triggered_pilot
+            or (
+                code in {"AVOID_FULL_WINDOW", "TIME_EXIT_LOSS_FILTER_REQUIRED", "EARLY_EXIT_RESEARCH_REQUIRED"}
+                and progress >= 0.5
+            )
+            or (
+                not pilot_rules
+                and code in {"EARLY_EXIT_PREFERRED", "PILOT_EARLY_EXIT", "STRUCTURE_SPLIT_REQUIRED"}
+                and progress >= 0.6
+            )
+        ):
             plan_code = "PREPARE_EARLY_REVIEW"
         elif code in {"FULL_WINDOW_ACCEPTABLE", "FULL_WINDOW_CANDIDATE"}:
             plan_code = "FULL_WINDOW_ACCEPTABLE"

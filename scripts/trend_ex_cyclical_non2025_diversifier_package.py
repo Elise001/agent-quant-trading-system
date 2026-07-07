@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from trend_ex_cyclical_concentration_mitigation import concentration, load_rows
-from trend_ex_cyclical_selected_audit import metrics_from_selected, quarter, select_with_pinned
+from trend_ex_cyclical_selected_audit import metrics_from_selected, select_with_pinned
 from trend_ex_cyclical_trade_gap_scan import GAP_FILTER, dedupe_best, trend_keep
 
 
@@ -154,9 +154,7 @@ def _can_add_to_date(candidate: dict[str, Any], selected: list[dict[str, Any]], 
     base_count = len(date_rows) - trend_count
     if is_trend and trend_count >= int(config["trend_cap"]):
         return False
-    if not is_trend and base_count >= int(config["base_cap"]):
-        return False
-    return True
+    return not (not is_trend and base_count >= int(config["base_cap"]))
 
 
 def _evaluate(selected: list[dict[str, Any]], config: dict[str, Any]) -> dict[str, Any]:
@@ -227,7 +225,7 @@ def build_package() -> dict[str, Any]:
     for candidate in candidates:
         if not _can_add_to_date(candidate, selected, config):
             continue
-        after_selected = selected + [candidate]
+        after_selected = [*selected, candidate]
         after = _evaluate(after_selected, config)
         delta = _metric_delta(after, before)
         item = {
@@ -247,7 +245,7 @@ def build_package() -> dict[str, Any]:
         for candidate in candidates:
             if not _can_add_to_date(candidate, reduced, config):
                 continue
-            after_selected = reduced + [candidate]
+            after_selected = [*reduced, candidate]
             after = _evaluate(after_selected, config)
             delta = _metric_delta(after, before)
             item = {
@@ -279,7 +277,7 @@ def build_package() -> dict[str, Any]:
 
     remove_packages = sorted(remove_packages, key=_score_package)
     passing = [item for item in add_packages + replace_packages + remove_packages if item["passes_package_gate"]]
-    best = sorted(passing, key=_score_package)[0] if passing else None
+    best = min(passing, key=_score_package) if passing else None
     decision_status = (
         "NON_2025_DIVERSIFIER_PACKAGE_FOUND_RESEARCH_ONLY"
         if best

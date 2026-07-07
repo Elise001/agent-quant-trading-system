@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import itertools
 import json
-from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -57,9 +56,7 @@ def _visible_keep(row: dict[str, Any], spec: dict[str, Any]) -> bool:
         return False
     if row.get("price_position_60") is None or row["price_position_60"] > spec["max_price_position_60"]:
         return False
-    if (row.get("smooth_momentum_25d_r2") or 0.0) < spec["min_smooth_momentum_25d_r2"]:
-        return False
-    return True
+    return not ((row.get("smooth_momentum_25d_r2") or 0.0) < spec["min_smooth_momentum_25d_r2"])
 
 
 def _candidate_rows(rows: list[dict[str, Any]], spec: dict[str, Any]) -> list[dict[str, Any]]:

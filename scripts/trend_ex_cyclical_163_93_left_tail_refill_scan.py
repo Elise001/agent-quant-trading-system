@@ -10,7 +10,7 @@ only and never creates theses, positions, orders, or formal forward samples.
 from __future__ import annotations
 
 import json
-from collections import Counter, defaultdict
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -96,8 +96,10 @@ def _candidate_pool(current_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         if sum(returns) / len(returns) < 1.0:
             continue
-        for row in candidates:
-            pool.append({**row, "sleeve": "REFILL_CONTEXT_SOURCE", "refill_source": "CONTEXT_SPEC", "variant_id": spec["label"]})
+        pool.extend(
+            {**row, "sleeve": "REFILL_CONTEXT_SOURCE", "refill_source": "CONTEXT_SPEC", "variant_id": spec["label"]}
+            for row in candidates
+        )
 
     dedup: dict[tuple[str, str, str], dict[str, Any]] = {}
     for row in pool:
@@ -277,7 +279,7 @@ def build_scan() -> dict[str, Any]:
     pool = _candidate_pool(current_rows)
     groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for row in pool:
-        groups[(str(row.get("refill_source")), str(row.get("variant_id")))].append(row)
+        groups[str(row.get("refill_source")), str(row.get("variant_id"))].append(row)
 
     slot_configs = [
         {"slots": 4, "base_cap": 4, "refill_cap": 1, "mode": "score", "tag": "score_fill_or_displace_4x1"},

@@ -79,11 +79,8 @@ def context_field_coverage(rows: list[StrategyResearchSampleRecord]) -> dict[str
 def load_probe_summary(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"path": str(path), "status": "MISSING"}
-    rows = []
     with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            if line.strip():
-                rows.append(json.loads(line))
+        rows = [json.loads(line) for line in stream if line.strip()]
     if not rows:
         return {"path": str(path), "status": "EMPTY"}
     latest = rows[-1]

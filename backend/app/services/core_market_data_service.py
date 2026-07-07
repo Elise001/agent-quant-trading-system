@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from datetime import date, timedelta
+from operator import itemgetter
 import time
 from typing import Any
 
@@ -262,7 +263,7 @@ class CoreMarketDataService:
                     "average_duration_ms": avg_ms,
                 }
             )
-        batches.sort(key=lambda item: item["batch_limit"])
+        batches.sort(key=itemgetter("batch_limit"))
 
         recommended = default_limit
         reason = "暂无足够运行事件，沿用默认小批量补齐。"
@@ -493,7 +494,7 @@ class CoreMarketDataService:
             source = attempt.get("source") or "UNKNOWN"
             status = attempt.get("status") or "UNKNOWN"
             error = attempt.get("error")
-            detail = error if error else status
+            detail = error or status
             parts.append(f"{source}: {detail}")
         return "; ".join(parts)[:180]
 
@@ -604,7 +605,7 @@ class CoreMarketDataService:
             market_dates=market_dates,
         )
         for row in rows:
-            symbol, listed_on, delisted_on, _, _, bars, _, _, _ = self._coverage_tuple(row)
+            _symbol, listed_on, delisted_on, _, _, bars, _, _, _ = self._coverage_tuple(row)
             possible = self._possible_bars(
                 target_bars,
                 listed_on,

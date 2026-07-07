@@ -16,7 +16,6 @@ from trend_ex_cyclical_selected_audit import metrics_from_selected, quarter, sel
 from trend_ex_cyclical_trade_gap_scan import (
     GAP_FILTER,
     MAIN_FILTER,
-    as_float,
     dedupe_best,
     hard_tail_ok,
     payload,

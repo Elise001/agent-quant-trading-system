@@ -306,9 +306,12 @@ def build_audit() -> dict[str, Any]:
     }
     rollback = []
     for item in [current, *rollback_candidates]:
-        if item and item.get("candidate_key") != active_candidate.get("candidate_key"):
-            if item.get("candidate_key") not in {candidate.get("candidate_key") for candidate in rollback}:
-                rollback.append(item)
+        if (
+            item
+            and item.get("candidate_key") != active_candidate.get("candidate_key")
+            and item.get("candidate_key") not in {candidate.get("candidate_key") for candidate in rollback}
+        ):
+            rollback.append(item)
 
     return _round(
         {

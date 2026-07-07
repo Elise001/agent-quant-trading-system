@@ -111,9 +111,11 @@ def _numeric_condition_pool(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         low = min(float(value) for value in values)
         high = max(float(value) for value in values)
         for op, thresholds in by_op.items():
-            for threshold in thresholds:
-                if low <= float(threshold) <= high:
-                    conditions.append({"field": field, "op": op, "value": float(threshold)})
+            conditions.extend(
+                {"field": field, "op": op, "value": float(threshold)}
+                for threshold in thresholds
+                if low <= float(threshold) <= high
+            )
     return conditions
 
 
@@ -121,8 +123,7 @@ def _base_conditions(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     bases: list[list[dict[str, Any]]] = [[]]
     for field in VISIBLE_CATEGORICAL_FIELDS:
         values = sorted({str(row.get(field)) for row in rows if row.get(field) is not None})
-        for value in values:
-            bases.append([{"field": field, "op": "==", "value": value}])
+        bases.extend([{"field": field, "op": "==", "value": value}] for value in values)
     sleeve_sector_pairs = sorted(
         {
             (str(row.get("sleeve")), str(row.get("sector_group")))
@@ -130,13 +131,13 @@ def _base_conditions(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
             if row.get("sleeve") is not None and row.get("sector_group") is not None
         }
     )
-    for sleeve, sector in sleeve_sector_pairs:
-        bases.append(
-            [
-                {"field": "sleeve", "op": "==", "value": sleeve},
-                {"field": "sector_group", "op": "==", "value": sector},
-            ]
-        )
+    bases.extend(
+        [
+            {"field": "sleeve", "op": "==", "value": sleeve},
+            {"field": "sector_group", "op": "==", "value": sector},
+        ]
+        for sleeve, sector in sleeve_sector_pairs
+    )
     return bases
 
 

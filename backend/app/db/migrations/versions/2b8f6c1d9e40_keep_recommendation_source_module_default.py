@@ -5,7 +5,7 @@ Revises: 7c9d2e4f6a10
 Create Date: 2026-06-10
 """
 
-from typing import Sequence
+from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op

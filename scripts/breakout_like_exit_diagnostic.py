@@ -23,14 +23,10 @@ def as_float(value: Any) -> float | None:
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
-    records = []
     if not path.exists():
-        return records
+        return []
     with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            if line.strip():
-                records.append(json.loads(line))
-    return records
+        return [json.loads(line) for line in stream if line.strip()]
 
 
 def sample_key(sample: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -41,7 +37,7 @@ def bucket(value: Any, edges: list[float], labels: list[str]) -> str:
     numeric = as_float(value)
     if numeric is None:
         return "UNKNOWN"
-    for edge, label in zip(edges, labels):
+    for edge, label in zip(edges, labels, strict=False):
         if numeric < edge:
             return label
     return labels[-1]

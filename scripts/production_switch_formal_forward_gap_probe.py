@@ -149,9 +149,8 @@ def build_probe(
         }
         signal_dates = [date.fromisoformat(str(row["signal_date"])) for row in due_rows if row.get("signal_date")]
         earliest_signal_date = min(signal_dates, default=through_date)
-        known_market_dates = [
-            item
-            for item in db.scalars(
+        known_market_dates = list(
+            db.scalars(
                 select(DailyBarRecord.trade_date)
                 .where(
                     DailyBarRecord.trade_date > earliest_signal_date,
@@ -161,7 +160,7 @@ def build_probe(
                 .distinct()
                 .order_by(DailyBarRecord.trade_date)
             ).all()
-        ]
+        )
         remaining = []
         for row in due_rows:
             max_days = int(row.get("max_holding_days") or 20)
