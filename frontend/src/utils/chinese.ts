@@ -1,6 +1,7 @@
 const labels: Record<string, string> = {
+  trend_ex_cyclical_combo_context_source_163_93_v1: '当前主策略组合（163/93）',
   COMPLETED: '已完成', NOT_RUN: '尚未运行', FAILED: '执行失败', RUNNING: '执行中',
-  SUCCESS: '成功', SKIPPED: '已跳过', ACTIVE: '生效中', SHADOW: '影子运行', DISABLED: '已禁用', RETIRED: '已停用',
+  SUCCESS: '成功', SKIPPED: '已跳过', ACTIVE: '生效中', SHADOW: '观察验证', DISABLED: '已禁用', RETIRED: '已停用',
   NEUTRAL: '中性轮动', RISK_ON: '积极进攻', RISK_OFF: '谨慎防守', CRASH: '冻结买入',
   WEAK: '弱势修复', REPAIR: '过渡观望', HOT: '高位过热', UNROUTED: '未分路由', UNASSIGNED: '未分配',
   DATA_INSUFFICIENT: '数据不足，冻结推荐', COVERAGE_GAP: '市场覆盖不足',
@@ -39,7 +40,7 @@ const labels: Record<string, string> = {
   PERIOD_QUALITY_FAILED: '分段质量不合格',
   REPLACE_WOULD_HELP: '替换有利', KEEP_WOULD_HELP: '保留有利',
   PRODUCTION_READY: '正式生产', FORWARD_VALIDATION_READY: '前向验证就绪',
-  PRODUCTION_PENDING: '生产待证', PRODUCTION_SHADOW: '影子观察', PRODUCTION_DISABLED: '禁止生产',
+  PRODUCTION_PENDING: '正式待证', PRODUCTION_SHADOW: '观察验证', PRODUCTION_DISABLED: '禁止正式使用',
   COMPLEMENTARY_READY: '互补就绪', PARTIAL_COMPLEMENT: '部分互补', COMPLEMENT_PENDING: '互补待证',
   HOLDING_SAMPLE_PENDING: '持有样本不足', NO_TIME_EXIT_EVIDENCE: '缺少到期证据',
   AVOID_FULL_WINDOW: '避免放宽复核', TIME_EXIT_LOSS_FILTER_REQUIRED: '到期亏损需过滤',
@@ -58,7 +59,7 @@ const labels: Record<string, string> = {
   HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY: '历史今日计划研究回放',
   HISTORICAL_TRIAL_REPLAY: '历史试运行回放',
   OFFLINE_SELECTED_TRIAL_REPLAY: '离线精选试运行回放',
-  PRODUCTION: '正式候选', RESEARCH_TRIAL: '研究级候选', DAILY_PLAN_RESEARCH_TRIAL: '今日计划研究级',
+  PRODUCTION: '正式候选', RESEARCH_TRIAL: '观察验证候选', DAILY_PLAN_RESEARCH_TRIAL: '今日计划观察验证',
   OFFICIAL_FORWARD_READY: '正式前向达标', OFFICIAL_FORWARD_PENDING: '正式前向不足',
   OFFICIAL_FORWARD_PENDING_WITH_PAPER: '正式前向不足',
   FORMAL_GATE_REQUIRED: '正式门禁待补',
@@ -115,21 +116,26 @@ const labels: Record<string, string> = {
   KEEP_CURRENT: '继续持有', WATCH_SWITCH: '观察替换', REVIEW_SWITCH: '评估换仓',
   BUY_CANDIDATE: '可候选买入', BUY_ONLY_IF_CAPACITY: '有容量再买',
   WAIT_CAPACITY: '等待腾挪', NO_CAPITAL_CONTEXT: '缺少资金上下文',
-  PRODUCTION_ROUTE_READY: '正式可执行', TRIAL_ROUTE_READY: '试运行可观察',
-  RESEARCH_OBSERVATION_ROUTE_READY: '研究观察可用', QUALITY_GATE_BLOCKED: '门禁待修复',
-  RESEARCH_RECOMMENDATION_ROUTE_READY: '研究级可运行', SCAN_RESEARCH_TRIAL_CANDIDATES: '扫描研究级候选',
-  PRODUCTION_OFF_ROUTE: '正式等路由', TRIAL_OFF_ROUTE: '试运行等路由',
-  SHADOW_OR_RESEARCH_ONLY: '影子/研究', MISSING_SLEEVE: '缺少策略腿',
-  MARKET_BLOCKED: '市场总闸', DEFENSIVE_GUARD_READY: '防守可用',
+  PRODUCTION_ROUTE_READY: '正式组件可用', TRIAL_ROUTE_READY: '试运行可观察',
+  FORMAL_COMPONENT_READY: '正式组件可用', TRIAL_COMPONENT_READY: '试运行可观察',
+  RESEARCH_OBSERVATION_ROUTE_READY: '研究观察可用', QUALITY_GATE_BLOCKED: '质量门禁待修复',
+  RESEARCH_OBSERVATION_COMPONENT_READY: '研究观察可用',
+  OBSERVATION_COMPONENT_READY: '观察验证可运行',
+  RESEARCH_RECOMMENDATION_ROUTE_READY: '观察验证可运行', SCAN_RESEARCH_TRIAL_CANDIDATES: '扫描观察验证候选',
+  PRODUCTION_OFF_ROUTE: '正式组件待验证', TRIAL_OFF_ROUTE: '试运行待验证',
+  SHADOW_OR_RESEARCH_ONLY: '观察验证', MISSING_SLEEVE: '缺少组件',
+  MARKET_BLOCKED: '诊断标签', DEFENSIVE_GUARD_READY: '诊断可用',
+  DIAGNOSTIC_ONLY: '仅作诊断',
   SCAN_PRODUCTION_CANDIDATES: '扫描正式候选', ACCUMULATE_PAPER_FORWARD_SAMPLES: '积累纸面样本',
   ACCUMULATE_RESEARCH_OBSERVATIONS: '积累研究观察', REPAIR_GATES_OR_KEEP_SHADOW: '修复门禁或保留影子',
-  WAIT_MATCHING_ROUTE: '等待匹配路由', RUN_REPLAY_OR_FORWARD_TRIAL: '运行回放或前向试验',
-  BUILD_COMPLEMENTARY_SLEEVE: '开发互补策略腿', RUN_HOLDING_AND_OBSERVATION_ONLY: '只做持仓与观察',
-  KEEP_MARKET_GATE_ACTIVE: '保持市场总闸',
+  WAIT_MATCHING_ROUTE: '等待质量验证', RUN_REPLAY_OR_FORWARD_TRIAL: '运行回放或前向试验',
+  BUILD_COMPLEMENTARY_SLEEVE: '开发互补组件', RUN_HOLDING_AND_OBSERVATION_ONLY: '只做持仓与观察',
+  KEEP_MARKET_GATE_ACTIVE: '保留诊断标签',
+  KEEP_DIAGNOSTIC_ONLY: '只保留诊断归因',
   REQUIRES_WALK_FORWARD: '等待滚动回测', STOP_LOSS: '先触发止损', TAKE_PROFIT_1: '先触发第一止盈', NONE: '未触发',
   TREND_PULLBACK: '过热期趋势低波',
   WEAK_SUPPORT_RECLAIM: '弱市支撑收回', SECTOR_ROUTE_RESEARCH: '行业轮动研究',
-  WEAK_REPAIR: '弱市修复腿', SECTOR_ROUTE: '行业轮动腿',
+  WEAK_REPAIR: '弱市修复组件', SECTOR_ROUTE: '行业轮动组件',
   TRIAL_MATURITY_PENDING: '等待试运行成熟',
   TRIAL_SAMPLE_EXPANSION_REQUIRED: '试运行样本待扩',
   TRIAL_PATH_DATA_INCOMPLETE: '路径数据待修',
@@ -195,13 +201,33 @@ const labels: Record<string, string> = {
   WAIT_FOR_LIVE_MATURITY_BEFORE_ENTRY_RECLAIM: '等待真实成熟再定收回触发',
   HISTORICAL_REPLAY_REWORK_WARNING: '历史回放需重做',
   BREAKOUT_IGNITION: '突破启动',
-  WYCKOFF_ACCUMULATION: 'Wyckoff吸筹',
-  DEFENSIVE_REPLACEMENT: '防守替代腿',
+  DEFENSIVE_REPLACEMENT: '防守替代组件',
   REPAIR_STRONG_LOWVOL_RECLAIM: '修复强RS低波',
   SECTOR_ROUTE_HISTORICAL_REPLAY: '行业路由历史回放',
   SECTOR_ROUTE_PAPER: '行业路由纸面观察',
   RESEARCH_COMBO_RUNNING: '组合试运行',
   PARTIAL_RESEARCH_COMBO: '组合部分成形',
+  ACTIVE_RESEARCH_LOOP: '研究迭代中',
+  PIT: 'PIT',
+  ROE: 'ROE',
+  MAE: 'MAE',
+  LOCAL_NEW_CONTEXT_SOURCE: '本地新上下文来源',
+  REPLACEMENT_EVENT_DEFENDED_SOURCE: '替代事件防守来源',
+  EXPANSION_SECTOR_ROUTING_PROXY: '扩张行业路由代理',
+  FORMAL_CANDIDATE: '组合基线',
+  OBSERVATION_VALIDATION: '观察验证',
+  REPLACEMENT_CANDIDATE: '替换候选',
+  SUCCESSOR_CANDIDATE: '继任候选',
+  ARCHIVED_STOP_REPAIR: '归档停修',
+  KEEP_AS_COMPARISON_BASELINE: '保留为对照基线',
+  TRACK_AS_RESEARCH_SUCCESSOR_NOT_CURRENT: '保留研究继任，不切换当前基线',
+  KEEP_FOR_ROLLBACK_EVIDENCE_ONLY: '仅保留为回滚证据',
+  KEEP_FORMAL_BASELINE: '保留正式基线',
+  REPLACE_OR_DOWNGRADE_ON_NEXT_FAILED_LEFT_TAIL_REVIEW: '下轮左尾复核失败则替换或降级',
+  DOWNGRADE_OR_DELETE_ON_NEXT_FAILED_CASH_COMPARISON: '下轮现金对照失败则降级或移出',
+  KEEP_SAMPLE_GENERATION_ONLY: '仅保留补样',
+  TRACK_AS_RESEARCH_SUCCESSOR: '作为研究继任跟踪',
+  ARCHIVED_NO_FURTHER_REPAIR: '已归档，不再修复',
   ITERATION_REVIEW_REQUIRED: '组合需复核',
   RISK_REVIEW_REQUIRED: '风险需复核',
   DATA_REFRESH_REQUIRED: '数据需刷新',
@@ -216,7 +242,7 @@ const labels: Record<string, string> = {
   ACTION_REQUIRED: '需要处理',
   NO_ACTIVE_STOCK_TRIAL: '暂无股票试样',
   RISK_OFF_OBSERVE_ONLY: '风险观望中',
-  TRIAL_RESEARCH_ONLY: '仅研究试样',
+  TRIAL_RESEARCH_ONLY: '仅观察验证',
   NO_STOCK_TRIALS: '无股票试样',
   CASH_RESERVE_SLOTS_OPEN: '观望槽待填',
   REVIEW_DUE: '复盘到期',
@@ -232,7 +258,7 @@ const labels: Record<string, string> = {
   NO_DAILY_PLAN_COMBO: '暂无今日组合',
   TRIAL_NOT_MATURE_YET: '试样尚未成熟',
   WAIT_FOR_NEXT_REVIEW_DATE: '等待下个复盘日',
-  KEEP_RESEARCH_TRIAL_BOUNDARY: '保持研究试样边界',
+  KEEP_RESEARCH_TRIAL_BOUNDARY: '保持观察验证边界',
   RUN_DAILY_PLAN: '运行今日计划',
   RECHECK_WORKBENCH_COMBO: '复查工作台组合',
   RUN_REVIEW_MATURE: '运行成熟复盘',
@@ -247,9 +273,9 @@ const labels: Record<string, string> = {
   CREATE_DAILY_PLAN_TRIAL_SAMPLES: '生成今日计划试样',
   WAIT_FOR_MARKET_RISK_TO_EASE: '等待市场风险缓和',
   MARKET_RISK_PAUSED: '市场风险暂停',
-  MARKET_GATE_CRASH: '市场总闸：冻结买入',
-  MARKET_GATE_RISK_OFF: '市场总闸：谨慎防守',
-  MARKET_GATE_DATA_INSUFFICIENT: '市场总闸：数据不足',
+  MARKET_GATE_CRASH: '市场诊断：CRASH',
+  MARKET_GATE_RISK_OFF: '市场诊断：RISK_OFF',
+  MARKET_GATE_DATA_INSUFFICIENT: '市场诊断：数据不足',
   REGIME_ALLOCATION_FILLED: '状态配额已填满',
   BUILD_OR_WAIT_FOR_QUALIFIED_REPLACEMENT_SLEEVE: '开发或等待合格替代腿',
   FILLED: '已填满',
@@ -299,8 +325,8 @@ const labels: Record<string, string> = {
   TEST_ALLOCATION_WITH_REPLACEMENT_SLEEVE: '测试替代腿配额',
   TEST_ALLOCATION_IN_DAILY_PLAN_RESEARCH_SELECTION: '测试组合配额',
   NO_EXISTING_ALLOCATION_PASSES_START_REPLACEMENT_SLEEVE_RESEARCH: '现有配额未过线',
-  PILOT_DEFENSIVE_REPLACEMENT_IN_DAILY_PLAN_RESEARCH_SELECTION: '试运行防守替代腿',
-  KEEP_DEFENSIVE_REPLACEMENT_PILOT_AND_MATURE_FORWARD: '保留防守腿并等成熟',
+  PILOT_DEFENSIVE_REPLACEMENT_IN_DAILY_PLAN_RESEARCH_SELECTION: '试运行防守替代组件',
+  KEEP_DEFENSIVE_REPLACEMENT_PILOT_AND_MATURE_FORWARD: '保留防守组件并等成熟',
   REWORK_ALLOCATION_OR_REPLACEMENT_SLEEVE: '重做配额或替代腿',
   RECHECK_DAILY_PLAN_ALLOCATION_OR_REBUILD_TRIALS: '复查配额或重建试样',
   WAIT_FOR_DAILY_PLAN_TRIAL_MATURITY: '等待今日试样成熟',
@@ -373,9 +399,9 @@ const labels: Record<string, string> = {
   RUN_OR_WAIT_FOR_MATURE_OUTCOME: '运行或等待成熟结果',
   COMPARE_SLEEVE_MANAGED_WIN_RATE_AND_RETURN: '对照组合腿路径质量',
   KEEP_EXPAND_OR_REWORK_DAILY_PLAN_ALLOCATION: '保留扩展或重做配额',
-  KEEP_RESEARCH_TRIAL_BOUNDARY_UNTIL_FORMAL_FORWARD_ELIGIBLE: '保持研究试样边界',
+  KEEP_RESEARCH_TRIAL_BOUNDARY_UNTIL_FORMAL_FORWARD_ELIGIBLE: '保持观察验证边界',
   BACKFILL_REVIEW_BARS_THEN_RUN_MATURE: '先补日线再复盘',
-  CREATE_RESEARCH_TRIALS: '生成研究试样',
+  CREATE_RESEARCH_TRIALS: '生成观察验证样本',
   WAIT_FOR_REVIEW_DATE_AND_DAILY_BARS: '等待复盘日和日线',
   MATURE_OUTCOME_CREATED: '真实结果',
   FORWARD_PROGRESS_UPDATED: '进度更新',
@@ -403,7 +429,7 @@ const labels: Record<string, string> = {
 export function 中文(value: unknown, fallback = '暂无') {
   if (value === null || value === undefined || value === '') return fallback;
   const text = String(value);
-  return labels[text] || (/^[A-Z][A-Z0-9_]*$/.test(text) ? '未定义状态' : text);
+  return labels[text] || (/^[A-Z][A-Z0-9_]*$/.test(text) ? '待确认' : text);
 }
 
 export function 百分比(value: unknown, digits = 2) {
@@ -429,6 +455,48 @@ export function 日期时间(value: unknown) {
 
 export function 中文文本(value: unknown) {
   const text = String(value ?? '');
+  const sentenceLabels: Record<string, string> = {
+    'Treat the four visible components as the current baseline pool, then let replacement sources challenge them through add-one and replace-one combo replay.':
+      '将当前四个可见组件作为基线池，再通过“增加一个、替换一个”的组合回放，让替代来源逐项挑战基线。',
+    'Do not keep repairing a component after repeated rounds fail to improve combo return, win rate, sample stability, route coverage, left tail, MAE, or drawdown exposure.':
+      '若组件连续多轮未能改善组合收益、胜率、样本稳定性、路由覆盖、左尾、MAE 或回撤暴露，则停止反复修复。',
+    'New context fields can replace or supplement weak/repair slots while preserving the 163/93 combo baseline.':
+      '在保留 163/93 组合基线的前提下，验证新上下文字段能否替换或补充弱市与修复席位。',
+    'Defended replacement-event rows can improve scale and average returns if enough non-2025 mature samples are generated.':
+      '补足 2025 年以外的成熟样本后，验证有防守约束的替代事件样本能否扩大规模并改善平均收益。',
+    'Repair-route contribution must survive left-tail and refill comparison before staying active.':
+      '修复路由只有通过左尾移除与回补对照，才能继续留在活跃池。',
+    'Defensive rows must beat cash/downshift slots at combo level to remain in observation.':
+      '防守样本只有在组合层面优于现金或降档席位，才能继续留在观察层。',
+    '172/100 beats 163/93 on sample count, signal dates, win rate, average return, and concentration.':
+      '172/100 在样本数、信号日、胜率、平均收益和集中度上优于 163/93。',
+    'Worst date, worst trade, and worst MAE are unchanged versus 163/93.':
+      '最差信号日、最差单笔和最差 MAE 相比 163/93 未恶化。',
+    'LOCAL_NEW_CONTEXT_SOURCE best package does not pass the PIT ROE reference gate.':
+      '本地新上下文来源的最佳组合未通过 PIT ROE 参考门禁。',
+    'No formal-forward mature evidence exists for the successor candidate.':
+      '继任候选尚无正式前向成熟证据。',
+    'Daily Plan current combo remains 163/93 until PIT or forward evidence closes blockers.':
+      '在 PIT 或前向证据消除阻塞前，今日计划继续使用 163/93 主组合。',
+    'Still anchors HOT/TREND route coverage in the current 163/93 baseline.':
+      '仍承担当前 163/93 基线中的过热与趋势路由覆盖。',
+    'Still anchors weak-route coverage while 172/100 remains a blocked successor.':
+      '在 172/100 仍被门禁阻塞时，继续承担弱市路由覆盖。',
+    'Left-tail removal/refill evidence did not preserve the full 163/93 gate; 172/100 already reduces one REPAIR_FILTERED slot while improving the combo.':
+      '左尾移除与回补证据未守住完整的 163/93 门禁；172/100 已减少一个修复过滤席位并改善组合。',
+    'Reference baseline is weak and no current artifact proves cash/downshift replacement lift.':
+      '参考基线偏弱，当前证据尚不能证明相对现金或降档替代的提升。',
+    'Needs at least four new mature samples before another absorption review.':
+      '至少补充四个新成熟样本后，才能再次评估是否吸收。',
+    'Improves 163/93 combo but remains blocked by PIT/forward gates.':
+      '虽改善 163/93 组合，但仍受 PIT 与前向门禁阻塞。',
+    'Repeated mature/refill scans failed to preserve the 163/93 gate.':
+      '多轮成熟样本与回补扫描均未守住 163/93 门禁。'
+  };
+  const normalizedText = Object.entries(sentenceLabels).reduce(
+    (result, [source, label]) => result.replaceAll(source, label),
+    text
+  );
   const fieldLabels: Record<string, string> = {
     dry_volume_ratio: '缩量比',
     price_position_60: '六十日价格位置',
@@ -450,16 +518,22 @@ export function 中文文本(value: unknown) {
   };
   const localized = Object.entries(fieldLabels)
     .sort(([left], [right]) => right.length - left.length)
-    .reduce((result, [field, label]) => result.replaceAll(field, label), text);
+    .reduce((result, [field, label]) => result.replaceAll(field, label), normalizedText);
   return localized
+    .replaceAll('Daily Plan', '今日计划')
+    .replaceAll('daily plan', '今日计划')
+    .replaceAll('PRODUCTION_CANDIDATE', '当前研究组合')
+    .replaceAll('production candidate', '当前研究组合')
+    .replaceAll('thesis', '推荐论据')
+    .replaceAll('position', '持仓')
+    .replaceAll('order', '订单')
     .replaceAll('MA20', '二十日均线')
     .replaceAll('MA50', '五十日均线')
+    .replaceAll('RS', '强弱比')
     .replaceAll('Spring假跌破', '假跌破')
     .replaceAll('Spring', '假跌破')
     .replaceAll('SOS', '强势突破')
     .replaceAll('LPS', '最后支撑点')
-    .replaceAll('WyckoffTradingAgent', '威科夫交易策略原型')
-    .replaceAll('Wyckoff', '威科夫')
     .replaceAll('LLM', '分析模型')
     .replaceAll('Agent', '智能分析')
     .replace(/\b[A-Z][A-Z0-9_]*\b/g, item => 中文(item, item));

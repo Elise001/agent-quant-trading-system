@@ -9,10 +9,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "backend"
 KEY_FILES = [
-    ROOT / "docs" / "change_log.md",
-    ROOT / "docs" / "research_decision_archive.md",
-    ROOT / "references" / "current-snapshot.md",
-    ROOT / "references" / "project-rules.md",
+    ROOT / "docs" / "project_constraints.md",
+    ROOT / "docs" / "system_design.md",
 ]
 
 

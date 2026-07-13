@@ -4,7 +4,7 @@ import pytest
 from sqlalchemy import delete, select
 
 from app.api.routes_core_trading import mature_reviews
-from app.db.models import DailyBarRecord, RecommendationOutcomeRecord, TradeThesisRecord
+from app.db.models import DailyBarRecord, DailyPlanRunRecord, RecommendationOutcomeRecord, TradeThesisRecord
 from app.services.core_market_data_service import CoreMarketDataService
 from app.services.research_workspace_service import ResearchWorkspaceService
 from app.services.review_service import ReviewService
@@ -74,6 +74,79 @@ def test_review_only_writes_mature_horizons(db):
     assert detail["maturity_explanation"]["is_counted"] is False
     assert "暂不计入成熟胜率" in detail["maturity_explanation"]["message"]
     assert detail["maturity_explanation"]["managed_holding_days"] == 1
+
+
+def test_review_row_exposes_plan_trade_date_from_daily_plan_run(db):
+    item = thesis("test-review-plan-trade-date", "009920")
+    item.signal_date = date(2098, 2, 6)
+    db.add(item)
+    db.add(
+        DailyPlanRunRecord(
+            run_id="test-review-plan-trade-date-run",
+            trade_date=date(2098, 2, 9),
+            status="COMPLETED",
+            completed_steps_json=[],
+            summary_json={"signal_date": item.signal_date.isoformat()},
+        )
+    )
+    db.commit()
+
+    row = next(row for row in ResearchWorkspaceService(db).reviews() if row["thesis_id"] == item.thesis_id)
+
+    assert row["plan_trade_date"] == "2098-02-09"
+    assert set(row) == {
+        "thesis_id",
+        "symbol",
+        "name",
+        "strategy_key",
+        "plan_trade_date",
+        "status",
+        "maturity_status",
+        "first_hit",
+        "managed_return",
+        "managed_exit_reason",
+        "return_5d",
+        "return_20d",
+    }
+
+
+def test_review_ignores_invalid_bars_and_clears_stale_horizons(db):
+    item = thesis("test-review-valid-bars-only", "009921")
+    item.signal_date = date(2098, 2, 1)
+    db.add(item)
+    db.add(
+        RecommendationOutcomeRecord(
+            thesis_id=item.thesis_id,
+            return_3d=99.0,
+            maturity_status="PENDING",
+            details_json={"managed_exit_reason": "PENDING"},
+        )
+    )
+    for offset, quality_status in ((1, "VALID"), (2, "INVALID"), (3, "INVALID")):
+        db.add(
+            DailyBarRecord(
+                symbol=item.symbol,
+                trade_date=item.signal_date + timedelta(days=offset),
+                open=10,
+                high=10.5,
+                low=9.8,
+                close=10 + offset / 10,
+                volume=1_000_000,
+                source="TEST",
+                quality_status=quality_status,
+                raw_json={},
+            )
+        )
+    db.commit()
+
+    ReviewService(db).mature(item.signal_date + timedelta(days=3), backfill_missing=False)
+    outcome = db.scalar(
+        select(RecommendationOutcomeRecord).where(RecommendationOutcomeRecord.thesis_id == item.thesis_id)
+    )
+
+    assert outcome.return_1d == pytest.approx(1.0)
+    assert outcome.return_3d is None
+    assert outcome.details_json["managed_holding_days"] == 1
 
 
 def test_review_detail_exposes_official_pending_forward_observation(db):
@@ -565,6 +638,7 @@ def test_review_detail_exposes_original_holding_window_thesis(db):
 
     detail = ResearchWorkspaceService(db).review_detail(item.thesis_id)
 
+    assert "features" not in detail
     assert detail["holding_window_thesis"]["code"] == "MANAGED_WINDOW_REQUIRED"
     assert detail["holding_window_thesis"]["can_hold_full_window"] is False
     assert detail["holding_window_thesis"]["near_full_window_sample_ratio"] == 25
@@ -628,30 +702,21 @@ def test_review_quality_groups_forward_outcomes_by_strategy_route_and_status(db)
     db.flush()
 
     quality = ResearchWorkspaceService(db).review_quality()
-    triggerable = next(
+    observation = next(
         item
-        for item in quality["groups"]
-        if item["strategy_family"] == "WYCKOFF_ACCUMULATION"
-        and item["route_regime"] == "QUALITY_TEST_ROUTE"
-        and item["origin"] == "DAILY_PLAN"
-        and item["thesis_status"] == "TRIGGERABLE"
-    )
-    missed = next(
-        item
-        for item in quality["groups"]
-        if item["strategy_family"] == "WYCKOFF_ACCUMULATION"
-        and item["route_regime"] == "QUALITY_TEST_ROUTE"
-        and item["origin"] == "DAILY_PLAN"
-        and item["thesis_status"] == "MISSED"
+        for item in quality["decision_groups"]
+        if item["decision_group_key"] == "COMPONENT_DAILY_PLAN_OBSERVATION"
     )
 
-    assert triggerable["mature"] == 1
-    assert triggerable["win_rate_20d"] == 100
-    assert triggerable["first_hits"] == {"TAKE_PROFIT_1": 1}
-    assert triggerable["holding_window_thesis"]["code"] == "WINDOW_EVIDENCE_PENDING"
-    assert triggerable["holding_window_thesis"]["can_hold_full_window"] is False
-    assert triggerable["holding_window_thesis"]["managed_average_holding_days"] == 5
-    assert missed["pending"] >= 1
+    assert "groups" not in quality
+    assert observation["mature"] == 1
+    assert observation["status_breakdown"]["TRIGGERABLE"] >= 1
+    assert observation["status_breakdown"]["MISSED"] >= 1
+    assert observation["win_rate_20d"] == 100
+    assert observation["first_hits"] == {"TAKE_PROFIT_1": 1}
+    assert observation["holding_window_thesis"]["code"] == "WINDOW_EVIDENCE_PENDING"
+    assert observation["holding_window_thesis"]["can_hold_full_window"] is False
+    assert observation["holding_window_thesis"]["managed_average_holding_days"] == 5
 
 
 def test_review_quality_separates_paper_observation_origin(db):
@@ -667,18 +732,78 @@ def test_review_quality_separates_paper_observation_origin(db):
     quality = ResearchWorkspaceService(db).review_quality()
     row = next(
         item
-        for item in quality["groups"]
-        if item["strategy_family"] == "WEAK_SUPPORT_RECLAIM"
-        and item["route_regime"] == "QUALITY_PAPER_ROUTE"
-        and item["origin"] == "PAPER_OBSERVATION"
-        and item["thesis_status"] == "PAPER_BLOCKED"
+        for item in quality["decision_groups"]
+        if item["decision_group_key"] == "COMPONENT_PAPER_OBSERVATION"
     )
 
-    assert row["total"] == 1
-    assert row["pending"] == 1
+    assert "groups" not in quality
+    assert row["total"] >= 1
+    assert row["pending"] >= 1
+    assert row["origin_breakdown"]["PAPER_OBSERVATION"] >= 1
+    assert row["status_breakdown"]["PAPER_BLOCKED"] >= 1
 
 
-def test_review_quality_groups_research_trial_by_sleeve_and_forward_source(db):
+def test_review_quality_exposes_decision_groups_without_losing_breakdowns(db):
+    formal = thesis("quality-decision-formal", symbol="009922")
+    formal.strategy_key = "trend_ex_cyclical_combo_context_source_163_93_v1"
+    formal.strategy_family = "当前主策略组合"
+    formal.candidate_layer = "FORMAL"
+    formal.execution_combo_key = formal.strategy_key
+    formal.features_json = {
+        "recommendation_tier": "PRODUCTION",
+        "forward_validation_source": "LIVE_DAILY_PLAN",
+    }
+    observation = thesis("quality-decision-daily-observation", symbol="009923")
+    observation.strategy_family = "TREND_PULLBACK"
+    observation.candidate_layer = "OBSERVATION"
+    observation.features_json = {
+        "recommendation_tier": "RESEARCH_TRIAL",
+        "forward_validation_source": "DAILY_PLAN_RESEARCH_TRIAL",
+    }
+    paper = thesis("quality-decision-paper-observation", symbol="009924")
+    paper.origin = "PAPER_OBSERVATION"
+    paper.status = "PAPER_BLOCKED"
+    paper.strategy_family = "TREND_PULLBACK"
+    paper.candidate_layer = "OBSERVATION"
+    db.add_all([formal, observation, paper])
+    db.flush()
+
+    quality = ResearchWorkspaceService(db).review_quality()
+    decision_groups = {
+        item["decision_group_key"]: item for item in quality["decision_groups"]
+    }
+
+    assert set(decision_groups) == {
+        "MAIN_COMBO_FORMAL",
+        "COMPONENT_DAILY_PLAN_OBSERVATION",
+        "COMPONENT_PAPER_OBSERVATION",
+    }
+    assert decision_groups["MAIN_COMBO_FORMAL"]["status_breakdown"]["TRIGGERABLE"] >= 1
+    assert (
+        decision_groups["COMPONENT_DAILY_PLAN_OBSERVATION"]["recommendation_tier_breakdown"][
+            "RESEARCH_TRIAL"
+        ]
+        >= 1
+    )
+    assert (
+        decision_groups["COMPONENT_PAPER_OBSERVATION"]["origin_breakdown"]["PAPER_OBSERVATION"]
+        >= 1
+    )
+    assert "groups" not in quality
+    calibration = quality["candidate_quality_calibration"]
+    assert calibration["selection_effect"] == "READ_ONLY_NO_RANKING_CHANGE"
+    assert [item["bucket_key"] for item in calibration["buckets"]] == ["C", "B", "A", "S"]
+    lifecycle = quality["component_lifecycle_recommendations"]
+    assert lifecycle["automatic_activation"] is False
+    assert lifecycle["automatic_retirement"] is False
+    archived = next(
+        item for item in lifecycle["items"] if item["component_key"] == "EXPANSION_SECTOR_ROUTING_PROXY"
+    )
+    assert archived["recommendation"] == "RETIRED"
+    assert "ARCHIVED_NO_AUTOMATIC_REACTIVATION" in archived["blockers"]
+
+
+def test_review_quality_summarizes_research_trial_by_sleeve_and_forward_source(db):
     item = thesis("quality-research-trial", symbol="009933", sector="矿物制品")
     item.origin = "DAILY_PLAN"
     item.status = "WAITING"
@@ -697,18 +822,16 @@ def test_review_quality_groups_research_trial_by_sleeve_and_forward_source(db):
     quality = ResearchWorkspaceService(db).review_quality()
     row = next(
         group
-        for group in quality["groups"]
-        if group["strategy_family"] == "SECTOR_ROUTE_RESEARCH"
-        and group["route_regime"] == "QUALITY_RESEARCH_ROUTE"
-        and group["origin"] == "DAILY_PLAN"
-        and group["recommendation_tier"] == "RESEARCH_TRIAL"
-        and group["research_sleeve"] == "SECTOR_ROUTE"
-        and group["forward_validation_source"] == "DAILY_PLAN_RESEARCH_TRIAL"
+        for group in quality["decision_groups"]
+        if group["decision_group_key"] == "COMPONENT_DAILY_PLAN_OBSERVATION"
     )
 
-    assert row["total"] == 1
-    assert row["pending"] == 1
-    assert row["forward_validation_eligible"] is False
+    assert row["total"] >= 1
+    assert row["pending"] >= 1
+    assert row["strategy_family_breakdown"]["SECTOR_ROUTE_RESEARCH"] >= 1
+    assert row["route_regime_breakdown"]["QUALITY_RESEARCH_ROUTE"] >= 1
+    assert row["recommendation_tier_breakdown"]["RESEARCH_TRIAL"] >= 1
+    assert row["forward_validation_source_breakdown"]["DAILY_PLAN_RESEARCH_TRIAL"] >= 1
     sleeve = next(
         item
         for item in quality["research_trial_summary"]["sleeves"]

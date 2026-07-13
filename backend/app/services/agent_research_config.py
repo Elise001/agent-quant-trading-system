@@ -32,6 +32,7 @@ class AgentRetrievalConfig(StrictConfigModel):
 class AgentPromptConfig(StrictConfigModel):
     stock_research: str = Field(min_length=1)
     follow_up: str = Field(min_length=1)
+    research_hypothesis: str = Field(min_length=1)
 
 
 class AgentResearchConfig(StrictConfigModel):

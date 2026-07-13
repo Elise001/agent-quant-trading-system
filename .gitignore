@@ -10,7 +10,6 @@ node_modules/
 dist/
 .DS_Store
 *.log
-logs/
 backups/
 coverage/
 .coverage

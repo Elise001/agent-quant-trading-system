@@ -72,6 +72,62 @@ def test_baostock_universe_sync_imports_delisted_point_in_time_fields(db, monkey
     assert record.delisted_on == date(2020, 7, 1)
 
 
+def test_official_delisted_import_keeps_main_board_and_is_idempotent(db):
+    db.execute(delete(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol.in_(["600001", "000003"])))
+    db.commit()
+    service = BasicSymbolInitializer(db, seed_payload={})
+    sse_rows = [
+        {
+            "A_STOCK_CODE": "600001",
+            "SEC_NAME_CN": "上交退市样本",
+            "LIST_DATE": "19901219",
+            "DELIST_DATE": "20200701",
+        },
+        {
+            "A_STOCK_CODE": "688001",
+            "SEC_NAME_CN": "科创板样本",
+            "LIST_DATE": "20190722",
+            "DELIST_DATE": "20250101",
+        },
+    ]
+    szse_rows = [
+        {
+            "zqdm": "000003",
+            "zqjc": "PT&nbsp;金田Ａ",
+            "ssrq": "1991-01-14",
+            "zzrq": "2002-06-14",
+        },
+        {
+            "zqdm": "300023",
+            "zqjc": "创业板样本",
+            "ssrq": "2009-10-30",
+            "zzrq": "2022-06-29",
+        },
+    ]
+
+    first = service.sync_delisted_from_exchanges(sse_rows=sse_rows, szse_rows=szse_rows)
+    second = service.sync_delisted_from_exchanges(sse_rows=sse_rows, szse_rows=szse_rows)
+
+    assert first.fetched == 4
+    assert first.upserted == 2
+    assert first.created == 2
+    assert first.exchanges == {"SSE": 1, "SZSE": 1}
+    assert second.created == 0
+    assert second.updated == 2
+    rows = db.scalars(
+        select(SymbolUniverseRecord)
+        .where(SymbolUniverseRecord.symbol.in_(["600001", "000003", "688001", "300023"]))
+        .order_by(SymbolUniverseRecord.symbol)
+    ).all()
+    assert [row.symbol for row in rows] == ["000003", "600001"]
+    assert rows[0].name == "PT 金田Ａ"
+    assert rows[0].listed_status == "DELISTED"
+    assert rows[0].listed_on == date(1991, 1, 14)
+    assert rows[0].delisted_on == date(2002, 6, 14)
+    assert rows[1].source == "SSE_DELISTED_OFFLINE"
+    assert rows[1].metadata_json["delisted_offline_import"]["source_page"] == service.sse_delisted_page
+
+
 def test_baostock_universe_sync_marks_delisted_name_inactive(db, monkeypatch):
     service = BasicSymbolInitializer(db, seed_payload={})
     monkeypatch.setattr(
@@ -95,7 +151,6 @@ def test_baostock_universe_sync_marks_delisted_name_inactive(db, monkeypatch):
     assert result.delisted == 1
     record = db.scalar(select(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol == "600421"))
     assert record.listed_status == "DELISTED"
-    assert record.delisted_on is None
 
 
 def test_baostock_universe_sync_skips_non_stock_basic_rows(db, monkeypatch):
@@ -313,6 +368,83 @@ def test_baostock_range_fetch_relogs_when_session_expires(monkeypatch):
     assert fake.query_calls == 2
 
 
+def test_baostock_batch_range_fetch_uses_one_session(monkeypatch):
+    class FakeQuery:
+        fields = (
+            "date",
+            "code",
+            "open",
+            "high",
+            "low",
+            "close",
+            "preclose",
+            "volume",
+            "amount",
+            "turn",
+            "tradestatus",
+            "isST",
+        )
+        error_code = "0"
+        error_msg = ""
+
+        def __init__(self, trade_date: str):
+            self.trade_date = trade_date
+            self._used = False
+
+        def next(self):
+            if self._used:
+                return False
+            self._used = True
+            return True
+
+        def get_row_data(self):
+            return [
+                self.trade_date,
+                "sh.600001",
+                "10",
+                "11",
+                "9",
+                "10.5",
+                "10",
+                "1000",
+                "10000",
+                "1",
+                "1",
+                "0",
+            ]
+
+    class FakeBaoStock:
+        def __init__(self):
+            self.login_calls = 0
+            self.logout_calls = 0
+
+        def login(self):
+            self.login_calls += 1
+            return SimpleNamespace(error_code="0", error_msg="")
+
+        def logout(self):
+            self.logout_calls += 1
+
+        def query_history_k_data_plus(self, *_args, **kwargs):
+            return FakeQuery(kwargs["start_date"])
+
+    fake = FakeBaoStock()
+    monkeypatch.setitem(sys.modules, "baostock", fake)
+
+    rows, errors = BaoStockDailyFetcher().fetch_history_ranges(
+        {
+            "600001": (date(2020, 1, 2), date(2020, 1, 2)),
+            "000003": (date(2021, 2, 3), date(2021, 2, 3)),
+        }
+    )
+
+    assert errors == {}
+    assert rows["600001"][0]["trade_date"] == "2020-01-02"
+    assert rows["000003"][0]["trade_date"] == "2021-02-03"
+    assert fake.login_calls == 1
+    assert fake.logout_calls == 1
+
+
 def test_baostock_login_error_message_is_readable(monkeypatch):
     class FakeBaoStock:
         def __init__(self):
@@ -436,6 +568,11 @@ def test_backfill_progress_uses_persisted_coverage_and_requested_target(db, monk
         "covered_bars": 7500,
         "total_target_bars": 9000,
         "bars_percentage": 83.33,
+        "raw_bars_percentage": 83.33,
+        "operational_percentage": 33.33,
+        "operational_status": "ACTION_REQUIRED",
+        "actionable_pending_symbols": 2,
+        "coverage_note": "生产可操作股票仍有历史或字段缺口。",
         "shortfall_summary": {
             "actionable_symbols": 3,
             "actionable_missing_symbols": 2,
@@ -445,6 +582,9 @@ def test_backfill_progress_uses_persisted_coverage_and_requested_target(db, monk
             "natural_short_history_symbols": 0,
             "natural_short_history_bars": 0,
             "delisted_or_inactive_symbols": 0,
+            "excluded_missing_symbols": 0,
+            "excluded_missing_history_bars": 0,
+            "excluded_missing_field_bars": 0,
             "non_strategy_market_symbols": 0,
             "ready": False,
         },
@@ -453,7 +593,7 @@ def test_backfill_progress_uses_persisted_coverage_and_requested_target(db, monk
 
 
 def test_coverage_uses_strategy_market_denominator(db):
-    symbols = ["009901", "009902", "309901"]
+    symbols = ["009901", "009902", "009903", "309901"]
     db.execute(delete(DailyBarRecord).where(DailyBarRecord.symbol.in_(symbols)))
     db.execute(delete(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol.in_(symbols)))
     db.flush()
@@ -486,6 +626,16 @@ def test_coverage_uses_strategy_market_denominator(db):
                 asset_type="A_SHARE",
                 listed_status="ACTIVE",
                 market="创业板",
+                source="TEST",
+                metadata_json={},
+            ),
+            SymbolUniverseRecord(
+                symbol="009903",
+                name="主板当日上市且历史完整",
+                asset_type="A_SHARE",
+                listed_status="ACTIVE",
+                listed_on=date.today(),
+                market="主板",
                 source="TEST",
                 metadata_json={},
             ),
@@ -523,16 +673,74 @@ def test_coverage_uses_strategy_market_denominator(db):
                     raw_json={},
                 )
             )
+    db.add(
+        DailyBarRecord(
+            symbol="009903",
+            trade_date=date.today(),
+            open=10,
+            high=11,
+            low=9,
+            close=10.5,
+            volume=1000,
+            source="TEST",
+            quality_status="VALID",
+            raw_json={},
+        )
+    )
     db.flush()
     invalidate_market_data_metrics_cache()
 
     after = service.coverage()
 
     assert after["strategy_markets"] == ["主板"]
-    assert after["eligible_symbols"] == before["eligible_symbols"] + 2
-    assert after["active_symbols"] == before["active_symbols"] + 3
+    assert after["eligible_symbols"] == before["eligible_symbols"] + 3
+    assert after["active_symbols"] == before["active_symbols"] + 4
     assert after["gte_120"] == before["gte_120"] + 1
+    assert after["minimum_history_complete_symbols"] == after["gte_120"] + 1
+    assert after["natural_short_history_symbols"] == 1
+    assert after["actionable_minimum_history_missing_symbols"] == (
+        after["eligible_symbols"] - after["minimum_history_complete_symbols"]
+    )
     assert after["all_active_gte_120"] == before["all_active_gte_120"] + 2
+
+
+def test_market_trade_dates_reuses_runtime_cache_until_invalidated():
+    class FakeBind:
+        url = "postgresql://market-trade-date-cache-test"
+
+        @property
+        def engine(self):
+            return self
+
+    class FakeScalars:
+        def all(self):
+            return [date(2026, 7, 9), date(2026, 7, 10)]
+
+    class FakeDb:
+        def __init__(self):
+            self.bind = FakeBind()
+            self.scalar_calls = 0
+
+        def get_bind(self):
+            return self.bind
+
+        def scalars(self, _query):
+            self.scalar_calls += 1
+            return FakeScalars()
+
+    invalidate_market_data_metrics_cache()
+    db = FakeDb()
+    service = CoreMarketDataService(db)
+
+    first = service._market_trade_dates(date(2026, 7, 13))
+    second = service._market_trade_dates(date(2026, 7, 13))
+
+    assert first == second == [date(2026, 7, 9), date(2026, 7, 10)]
+    assert db.scalar_calls == 1
+
+    invalidate_market_data_metrics_cache()
+    assert service._market_trade_dates(date(2026, 7, 13)) == first
+    assert db.scalar_calls == 2
 
 
 def test_backfill_progress_can_tolerate_unavailable_tail_history(db, monkeypatch):
@@ -610,8 +818,13 @@ def test_backfill_progress_stops_delisted_symbols_at_delist_date(db, monkeypatch
     assert progress["completed_symbols"] == 2
     assert progress["pending_symbols"] == 0
     assert progress["shortfall_summary"]["delisted_or_inactive_symbols"] == 2
+    assert progress["shortfall_summary"]["excluded_missing_symbols"] == 2
+    assert progress["shortfall_summary"]["excluded_missing_history_bars"] == 5
     assert progress["shortfall_summary"]["natural_short_history_symbols"] == 0
     assert progress["shortfall_summary"]["ready"] is True
+    assert progress["operational_percentage"] == 100
+    assert progress["operational_status"] == "READY"
+    assert progress["actionable_pending_symbols"] == 0
     assert service._least_covered_symbols(20, 3000) == []
 
 

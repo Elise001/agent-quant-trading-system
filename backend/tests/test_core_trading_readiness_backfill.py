@@ -348,18 +348,6 @@ def test_recent_daily_worker_uses_recommended_batch_limit(db, monkeypatch):
     assert called["limit"] == 20
 
 
-def test_daily_plan_retries_recent_daily_when_previous_run_was_partial(db):
-    run = DailyPlanRunRecord(
-        run_id="test-retry-recent",
-        trade_date=date(2098, 1, 3),
-        status="COMPLETED",
-        completed_steps_json=["RECENT_DAILY_BACKFILL"],
-        summary_json={"recent_daily_backfill": {"status": "PARTIAL"}},
-    )
-
-    assert DailyPlanService._needs_recent_daily_backfill(run, {"RECENT_DAILY_BACKFILL"}) is True
-
-
 def test_daily_plan_history_backfill_is_deferred_and_records_lesson(db, monkeypatch):
     service = DailyPlanService(db)
     monkeypatch.setattr(
@@ -397,22 +385,6 @@ def test_daily_plan_history_backfill_is_deferred_and_records_lesson(db, monkeypa
     assert event.status == "DEFERRED"
     assert event.requested == 10
     assert event.stats_json["mode"] == "DEFERRED_FROM_DAILY_PLAN"
-
-
-def test_daily_plan_event_refresh_is_deferred_from_main_path(db, monkeypatch):
-    service = DailyPlanService(db)
-    monkeypatch.setattr("app.services.daily_plan_service.beijing_today", lambda: date(2098, 1, 12))
-    monkeypatch.setattr(
-        service.news,
-        "refresh",
-        lambda **_kwargs: pytest.fail("daily plan must not run blocking external event refresh"),
-    )
-    monkeypatch.setattr(service.news, "summary", lambda: {"total": 3, "verified": 1})
-
-    result = service._event_refresh_result(date(2098, 1, 12))
-
-    assert result["status"] == "DEFERRED"
-    assert result["summary"] == {"total": 3, "verified": 1}
 
 
 def test_history_backfill_worker_runs_small_batches_and_updates_plan(db, monkeypatch):
@@ -525,16 +497,26 @@ def test_data_coverage_summary_skips_slow_history_backfill_status(db, monkeypatc
         "recent_backfill_policy",
         lambda self, **kwargs: calls.append(("policy", kwargs)) or {"recommended_limit": 20},
     )
-    monkeypatch.setattr(ResearchReadinessService, "report", lambda self: {"status": "READY"})
+    monkeypatch.setattr(
+        ResearchReadinessService,
+        "report",
+        lambda self: pytest.fail("operations summary must not load research readiness"),
+    )
 
     payload = data_coverage_summary(db=db)
 
-    assert payload["summary_mode"] is True
+    assert set(payload) == {
+        "eligible_symbols",
+        "minimum_history_complete_symbols",
+        "actionable_minimum_history_missing_symbols",
+        "natural_short_history_symbols",
+        "gte_120",
+        "recent_daily",
+        "recent_backfill_policy",
+    }
     assert payload["eligible_symbols"] == 10
-    assert payload["history_backfill"]["status"] == "SUMMARY_DEFERRED"
-    assert payload["history_backfill_status"]["status"] == "SUMMARY_DEFERRED"
+    assert payload["minimum_history_complete_symbols"] == 8
     assert payload["recent_daily"]["ready"] is True
-    assert payload["research_readiness"]["status"] == "READY"
     assert [name for name, _ in calls] == ["recent", "policy"]
 
 

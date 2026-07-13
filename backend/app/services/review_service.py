@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from datetime import date, timedelta
-
 from collections import defaultdict
+from datetime import date, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -15,10 +14,10 @@ from app.db.models import (
     StrategyVersionRecord,
     TradeThesisRecord,
 )
-from app.services.core_market_data_service import CoreMarketDataService
 from app.services.backtest_config import load_backtest_config
-from app.services.strategy_engine import StrategyEngine
+from app.services.core_market_data_service import CoreMarketDataService
 from app.services.strategy_config import load_strategy_document
+from app.services.strategy_engine import StrategyEngine
 
 
 class ReviewService:
@@ -51,6 +50,7 @@ class ReviewService:
                     DailyBarRecord.symbol == thesis.symbol,
                     DailyBarRecord.trade_date > thesis.signal_date,
                     DailyBarRecord.trade_date <= through_date,
+                    DailyBarRecord.quality_status == "VALID",
                 )
                 .order_by(DailyBarRecord.trade_date)
             ).all()
@@ -64,6 +64,13 @@ class ReviewService:
                 self.db.add(outcome)
             elif self._mature_outcome_after_through_date(outcome, through_date):
                 continue
+            for horizon in self.HORIZONS:
+                setattr(outcome, f"return_{horizon}d", None)
+            outcome.mfe_pct = None
+            outcome.mae_pct = None
+            outcome.first_hit = None
+            outcome.first_hit_date = None
+            outcome.details_json = {}
             for horizon in self.HORIZONS:
                 if len(bars) >= horizon:
                     setattr(

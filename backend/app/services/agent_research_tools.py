@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, quote_plus, urlparse
 from xml.etree import ElementTree as ET
 
@@ -17,7 +19,14 @@ class AgentResearchRetrievalService:
     def __init__(self):
         self.config = load_agent_research_config()
 
-    async def collect(self, symbol: str, name: str | None, user_context: str) -> list[dict]:
+    async def collect(
+        self,
+        symbol: str,
+        name: str | None,
+        user_context: str,
+        *,
+        as_of_date: date,
+    ) -> list[dict]:
         queries = [f"{symbol} {name or ''} 公告 监管"]
         if user_context.strip():
             queries.append(f"{symbol} {name or ''} {user_context.strip()}")
@@ -28,7 +37,7 @@ class AgentResearchRetrievalService:
             headers={"User-Agent": "Mozilla/5.0"},
         ) as client:
             if self.config.retrieval.cninfo_search_enabled:
-                evidence.extend(await self._cninfo(client, symbol, name))
+                evidence.extend(await self._cninfo(client, symbol, name, as_of_date=as_of_date))
             if self.config.retrieval.web_search_enabled:
                 for query in queries:
                     evidence.extend(await self._bing(client, query))
@@ -36,11 +45,25 @@ class AgentResearchRetrievalService:
                 await self._attach_official_excerpt(client, evidence)
         deduplicated = {}
         for item in evidence:
+            published = self._published_datetime(item.get("published_at"))
+            if published is not None and published.date() > as_of_date:
+                continue
+            item["as_of_date"] = as_of_date.isoformat()
+            item["evidence_id"] = hashlib.sha256(
+                f"{symbol}|{item.get('source_url')}|{item.get('published_at')}".encode("utf-8")
+            ).hexdigest()[:24]
             deduplicated.setdefault(item["source_url"], item)
         return list(deduplicated.values())
 
-    async def _cninfo(self, client: httpx.AsyncClient, symbol: str, name: str | None) -> list[dict]:
-        end = beijing_now().date()
+    async def _cninfo(
+        self,
+        client: httpx.AsyncClient,
+        symbol: str,
+        name: str | None,
+        *,
+        as_of_date: date | None = None,
+    ) -> list[dict]:
+        end = as_of_date or beijing_now().date()
         start = end - timedelta(days=365)
         payload = {
             "pageNum": "1",
@@ -147,3 +170,18 @@ class AgentResearchRetrievalService:
 
     def _clean(self, value: str | None) -> str:
         return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", value or "")).strip()
+
+    @staticmethod
+    def _published_datetime(value: str | None) -> datetime | None:
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            try:
+                parsed = parsedate_to_datetime(str(value))
+            except (TypeError, ValueError, OverflowError):
+                return None
+        if parsed.tzinfo is not None:
+            parsed = parsed.replace(tzinfo=None)
+        return datetime.combine(parsed.date(), time.min)

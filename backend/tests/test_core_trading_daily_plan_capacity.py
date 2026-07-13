@@ -78,7 +78,7 @@ def test_daily_plan_portfolio_capacity_blocks_new_recommendations_when_slots_ful
     assert gate["open_positions"] == 5
 
 
-def test_daily_plan_research_trial_limit_can_exceed_production_limit_without_changing_production(db):
+def test_daily_plan_research_trial_limit_selects_two_without_changing_production(db):
     service = DailyPlanService(db)
     candidates = []
     for index in range(5):
@@ -104,11 +104,11 @@ def test_daily_plan_research_trial_limit_can_exceed_production_limit_without_cha
 
     selected, blocked, gate = service._select_with_portfolio_capacity(candidates)
 
-    assert len(selected) == 4
-    assert len(blocked) == 1
-    assert gate["daily_recommendation_limit"] == 4
+    assert len(selected) == 2
+    assert len(blocked) == 3
+    assert gate["daily_recommendation_limit"] == 2
     assert gate["production_recommendation_limit"] == 3
-    assert gate["research_recommendation_limit"] == 4
+    assert gate["research_recommendation_limit"] == 2
 
 
 def test_daily_plan_production_limit_remains_three_when_production_candidate_exists(db):
@@ -141,7 +141,7 @@ def test_daily_plan_production_limit_remains_three_when_production_candidate_exi
     assert len(blocked) == 2
     assert gate["daily_recommendation_limit"] == 3
     assert gate["production_recommendation_limit"] == 3
-    assert gate["research_recommendation_limit"] == 4
+    assert gate["research_recommendation_limit"] == 2
 
 
 def test_daily_plan_switch_candidates_compare_new_signal_with_current_holdings(db):

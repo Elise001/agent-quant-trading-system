@@ -506,18 +506,6 @@ class PortfolioService:
             return {**evidence, **(recent_low or {})} if triggered else None
         return None
 
-    def _breaks_recent_low(
-        self,
-        p: PositionRecord,
-        *,
-        trade_date: date | None = None,
-        lookback: int = 5,
-    ) -> bool:
-        if p.current_price is None:
-            return False
-        context = self._recent_low_context(p, trade_date=trade_date, lookback=lookback)
-        return bool(context and float(p.current_price) < float(context["recent_low"]))
-
     def _recent_low_context(
         self,
         p: PositionRecord,

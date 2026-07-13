@@ -1,8 +1,15 @@
 from datetime import date, timedelta
+from types import SimpleNamespace
 
 import pytest
 
-from app.db.models import DailyBarRecord, MarketRegimeRecord, SectorStateRecord, SymbolUniverseRecord
+from app.db.models import (
+    DailyBarRecord,
+    MarketRegimeRecord,
+    MarketSymbolFactorSnapshotRecord,
+    SectorStateRecord,
+    SymbolUniverseRecord,
+)
 from app.services.market_state_service import MarketStateService
 from app.services.research_workspace_service import ResearchWorkspaceService
 from app.services.strategy_engine import StrategyEngine
@@ -319,3 +326,197 @@ def test_sector_stocks_fast_mode_skips_strategy_engine(db, monkeypatch):
     assert rows[0]["role"] == "LEADER"
     assert rows[0]["strategies"] == []
     assert "baseline" not in rows[0]
+
+
+def test_market_workspace_snapshot_ranks_volume_and_explains_authority(db):
+    MarketSymbolFactorSnapshotRecord.__table__.create(bind=db.get_bind(), checkfirst=True)
+    trade_date = date(2098, 3, 9)
+    symbols = [
+        ("009921", "量能一号", 10.0, 11.5, 5000, 57500),
+        ("009922", "量能二号", 10.0, 10.5, 12000, 126000),
+        ("009923", "量能三号", 10.0, 9.8, 3000, 29400),
+    ]
+    for symbol, name, _base, _latest, _volume, _amount in symbols:
+        db.add(
+            SymbolUniverseRecord(
+                symbol=symbol,
+                name=name,
+                asset_type="A_SHARE",
+                listed_status="ACTIVE",
+                source="TEST",
+                industry_board="快照排行板块",
+                metadata_json={},
+            )
+        )
+        for offset in range(61):
+            close = _latest if offset == 60 else _base + offset * 0.01
+            db.add(
+                DailyBarRecord(
+                    symbol=symbol,
+                    trade_date=trade_date - timedelta(days=60 - offset),
+                    open=close,
+                    high=close + 0.2,
+                    low=close - 0.2,
+                    close=close,
+                    pre_close=_base if offset == 60 else close,
+                    volume=_volume if offset == 60 else 1000,
+                    amount=_amount if offset == 60 else close * 1000,
+                    turnover_rate=1.2,
+                    source="TEST",
+                    quality_status="VALID",
+                    raw_json={},
+                )
+            )
+    db.commit()
+
+    service = ResearchWorkspaceService(db)
+    payload = service.market_workspace_sector_stocks("快照排行板块")
+    rows = payload["stocks"]
+
+    assert payload["ranking_policy"]
+    assert rows[0]["composite_rank"] == 1
+    assert rows[0]["volume_rank"] == 1
+    assert rows[0]["amount_rank"] == 1
+    assert rows[0]["volume_ratio"] > 1
+    assert rows[0]["evidence_authority"] == "STRUCTURE_AUXILIARY"
+    assert "不等同 Daily Plan 正式候选" in rows[0]["evidence_note"]
+    assert rows[0]["ranking_factors"]["composite_rank"] == 1
+
+
+def test_market_workspace_symbol_returns_single_payload_with_ma_and_evidence_layers(db):
+    MarketSymbolFactorSnapshotRecord.__table__.create(bind=db.get_bind(), checkfirst=True)
+    trade_date = date(2098, 3, 10)
+    db.add(
+        SymbolUniverseRecord(
+            symbol="009924",
+            name="工作台个股",
+            asset_type="A_SHARE",
+            listed_status="ACTIVE",
+            source="TEST",
+            industry_board="个股证据板块",
+            metadata_json={},
+        )
+    )
+    for offset in range(80):
+        close = 10 + offset * 0.03
+        db.add(
+            DailyBarRecord(
+                symbol="009924",
+                trade_date=trade_date - timedelta(days=79 - offset),
+                open=close,
+                high=close + 0.2,
+                low=close - 0.2,
+                close=close,
+                pre_close=close - 0.03,
+                volume=1000 + offset * 10,
+                amount=close * (1000 + offset * 10),
+                turnover_rate=1.0,
+                source="TEST",
+                quality_status="VALID",
+                raw_json={},
+            )
+        )
+    db.commit()
+
+    payload = ResearchWorkspaceService(db).market_workspace_symbol("009924")
+
+    assert payload["detail"]["symbol"] == "009924"
+    assert payload["snapshot"]["structure_status"] in {"TREND_CONFIRMED", "SHORT_TREND_RECLAIM", "MIXED_STRUCTURE"}
+    assert payload["bars"]["bars"][-1]["volume_ma60"] is not None
+    assert payload["ma_explainer"]["ma20"].startswith("二十日均线")
+    assert payload["detail"] == {
+        "symbol": "009924",
+        "name": "工作台个股",
+        "sector": "个股证据板块",
+        "history_bars": 80,
+    }
+    assert payload["evidence_layers"][1]["status"] == "DEFERRED"
+    assert [item["key"] for item in payload["evidence_layers"]] == [
+        "STRUCTURE_AUXILIARY",
+        "STRATEGY_MATCH",
+        "DAILY_PLAN",
+    ]
+
+
+def test_market_workspace_strategy_response_keeps_only_rendered_diagnostics(db, monkeypatch):
+    db.add(
+        SymbolUniverseRecord(
+            symbol="009926",
+            name="核验契约样本",
+            asset_type="A_SHARE",
+            listed_status="ACTIVE",
+            source="TEST",
+            industry_board="契约板块",
+            metadata_json={},
+        )
+    )
+    db.flush()
+    service = ResearchWorkspaceService(db)
+    monkeypatch.setattr(service.contexts, "latest_signal_date", lambda _requested: date(2098, 3, 10))
+    monkeypatch.setattr(
+        service.contexts,
+        "build",
+        lambda _symbol, _sector, _signal_date: SimpleNamespace(frame=object(), strategy_context=object()),
+    )
+    monkeypatch.setattr(
+        service.engine,
+        "diagnose",
+        lambda _frame, *, context: [
+            {
+                "strategy_key": "TREND_PULLBACK",
+                "matched": True,
+                "failed_checks": ["must not leave the endpoint"],
+                "metrics": {"close": 12.3},
+            }
+        ],
+    )
+    monkeypatch.setattr(service.market_snapshots, "row_for_symbol", lambda _symbol: None)
+
+    payload = service.market_workspace_symbol_strategy("009926")
+
+    assert payload["strategy_diagnostics"] == [{"strategy_key": "TREND_PULLBACK", "matched": True}]
+    assert payload["matched_strategy_keys"] == ["TREND_PULLBACK"]
+    assert payload["evidence_layers"][1]["status"] == "MATCHED"
+
+
+def test_legacy_sector_stocks_reuses_snapshot_fields(db):
+    MarketSymbolFactorSnapshotRecord.__table__.create(bind=db.get_bind(), checkfirst=True)
+    trade_date = date(2098, 3, 11)
+    db.add(
+        SymbolUniverseRecord(
+            symbol="009925",
+            name="兼容样本",
+            asset_type="A_SHARE",
+            listed_status="ACTIVE",
+            source="TEST",
+            industry_board="兼容板块",
+            metadata_json={},
+        )
+    )
+    for offset in range(60):
+        close = 10 + offset * 0.02
+        db.add(
+            DailyBarRecord(
+                symbol="009925",
+                trade_date=trade_date - timedelta(days=59 - offset),
+                open=close,
+                high=close + 0.1,
+                low=close - 0.1,
+                close=close,
+                pre_close=close - 0.02,
+                volume=2000,
+                amount=close * 2000,
+                turnover_rate=1.1,
+                source="TEST",
+                quality_status="VALID",
+                raw_json={},
+            )
+        )
+    db.commit()
+
+    rows = ResearchWorkspaceService(db).sector_stocks("兼容板块")
+
+    assert rows[0]["symbol"] == "009925"
+    assert "volume_rank" in rows[0]
+    assert "composite_rank" in rows[0]
+    assert rows[0]["evidence_authority"] == "STRUCTURE_AUXILIARY"

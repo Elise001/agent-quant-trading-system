@@ -212,13 +212,140 @@ def test_strategy_versions_endpoint_returns_latest_row_per_strategy(db):
     )
     db.flush()
 
-    rows = strategy_versions(refresh=False, db=db)
-    by_key = {row["strategy_key"]: row for row in rows if row["strategy_key"].startswith("TEST_")}
+    original_strategy_research_summary = ResearchWorkspaceService.strategy_research_summary
+    ResearchWorkspaceService.strategy_research_summary = lambda self, **_kwargs: [
+        {
+            "strategy_key": "TEST_LATEST_ONLY",
+            "replay_sample_count": 31,
+            "replay_anchor_count": 6,
+            "replay_symbol_count": 20,
+            "replay_metrics": {
+                "managed_sample_count": 28,
+                "managed_average_return": 4.25,
+                "managed_win_rate": 64.29,
+            },
+        }
+    ]
+    try:
+        rows = strategy_versions(refresh=False, db=db)
+        by_key = {row["strategy_key"]: row for row in rows if row["strategy_key"].startswith("TEST_")}
 
-    assert set(by_key) == {"TEST_LATEST_ONLY", "TEST_OTHER"}
-    assert by_key["TEST_LATEST_ONLY"]["version"] == "2026.10"
-    assert by_key["TEST_LATEST_ONLY"]["backtest"]["status"] == "LATEST"
-    assert by_key["TEST_OTHER"]["version"] == "2026.08"
+        assert set(by_key) == {"TEST_LATEST_ONLY", "TEST_OTHER"}
+        assert by_key["TEST_LATEST_ONLY"]["version"] == "2026.10"
+        assert "backtest" not in by_key["TEST_LATEST_ONLY"]
+        assert "parameters" not in by_key["TEST_LATEST_ONLY"]
+        assert by_key["TEST_LATEST_ONLY"]["display_policy"]["safe_to_trade"] is False
+        assert by_key["TEST_LATEST_ONLY"]["backtest_summary"]["source_label"] == "历史回测"
+        assert by_key["TEST_LATEST_ONLY"]["backtest_summary"]["average_return"] == 4.25
+        assert by_key["TEST_LATEST_ONLY"]["backtest_summary"]["win_rate"] == 64.29
+        assert by_key["TEST_LATEST_ONLY"]["backtest_summary"]["sample_count"] == 28
+        assert by_key["TEST_LATEST_ONLY"]["validation_summary"]["target_sample_count"] == 60
+        assert by_key["TEST_OTHER"]["version"] == "2026.08"
+    finally:
+        ResearchWorkspaceService.strategy_research_summary = original_strategy_research_summary
+
+
+def test_strategy_versions_includes_current_main_combo_row(db):
+    rows = strategy_versions(refresh=False, db=db)
+    assert rows[0]["strategy_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    assert rows[0]["name"] == "当前主策略组合"
+
+    row = next(
+        item
+        for item in rows
+        if item["strategy_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+    )
+
+    assert row["name"] == "当前主策略组合"
+    assert row["is_combo"] is True
+    assert row["status"] == "SHADOW"
+    assert "backtest" not in row
+    assert "parameters" not in row
+    assert row["display_policy"]["safe_to_trade"] is False
+    assert row["backtest_summary"]["source_label"] == "组合回测"
+    assert row["backtest_summary"]["average_return"] == 7.5262
+    assert row["backtest_summary"]["average_return_pct"] == 7.5262
+    assert row["backtest_summary"]["win_rate"] == 65.6442
+    assert row["backtest_summary"]["win_rate_pct"] == 65.6442
+    assert row["backtest_summary"]["sample_count"] == 163
+    assert row["backtest_summary"]["performance_sample_count"] == 163
+    assert row["backtest_summary"]["signal_date_count"] == 93
+    assert row["display_policy"]["component_count_fixed"] is False
+    assert row["evolution_policy"]["mode"] == "EVIDENCE_DRIVEN_DYNAMIC_COMBO_EVOLUTION"
+    assert row["evolution_policy"]["decision_unit"] == "COMBO_LEVEL_MARGINAL_CONTRIBUTION"
+    assert row["iteration_loop"]["status"] == "ACTIVE_RESEARCH_LOOP"
+    assert "research_successor_candidates" not in row["iteration_loop"]
+    assert "version_lineage" not in row["iteration_loop"]
+    assert "successor_promotion_gate" not in row["iteration_loop"]
+    assert "successor_pit_gap_review" not in row["iteration_loop"]
+    assert "component_exit_plan" not in row["iteration_loop"]
+    assert row["next_iteration_cycle"]["status"] == "READY_FOR_NEXT_RESEARCH_ITERATION"
+    assert "active_successor_candidate" not in row["next_iteration_cycle"]
+    assert row["next_iteration_cycle"]["queue"][0]["component_key"] == "LOCAL_NEW_CONTEXT_SOURCE"
+    assert row["next_iteration_cycle"]["queue"][0]["validation_mode"] == "BOUNDED_ADD_ONE_AND_REPLACE_ONE_REPLAY"
+    assert row["next_iteration_cycle"]["queue"][0]["creates_trade_thesis"] is False
+    successor = row["research_successor_candidates"][0]
+    assert successor["candidate_key"] == "trend_ex_cyclical_combo_local_new_context_172_100_v1"
+    assert successor["metrics"]["sample_count"] == 172
+    assert successor["metrics"]["average_return_pct"] == 7.8053
+    assert successor["delta_vs_baseline"]["trade_win_rate_delta_pct"] == 0.6349
+    assert successor["switches_daily_plan_current"] is False
+    lineage = row["version_lineage"]
+    assert "promotion_gate" not in lineage
+    assert lineage["versions"][0]["stage"] == "CURRENT_BASELINE"
+    assert lineage["versions"][1]["candidate_key"] == successor["candidate_key"]
+    assert lineage["versions"][1]["promotion_gate_status"] == "BLOCKED_BY_PIT_AND_FORWARD_EVIDENCE"
+    assert row["successor_promotion_gate"]["promotion_ready"] is False
+    assert row["successor_promotion_gate"]["passed_gate_count"] == 2
+    assert "pit_gap_review" not in row["successor_promotion_gate"]
+    pit_gap = row["successor_pit_gap_review"]
+    assert pit_gap["status"] == "PIT_ROE_GAP_REVIEW_READY"
+    assert pit_gap["candidate_key"] == successor["candidate_key"]
+    assert pit_gap["failed_metric_count"] == 4
+    assert pit_gap["blocking_metrics"] == [
+        "trade_win_rate_pct",
+        "average_trade_return_pct",
+        "average_date_return_pct",
+        "worst_mae_pct",
+    ]
+    assert pit_gap["switches_daily_plan_current"] is False
+    exit_actions = {item["component_key"]: item for item in row["component_exit_plan"]["actions"]}
+    assert row["component_exit_plan"]["pending_exit_count"] == 2
+    assert exit_actions["REPAIR_STRONG_LOWVOL_RECLAIM"]["next_failure_action"] == (
+        "DELETE_FROM_ACTIVE_OBSERVATION_POOL_AND_REPLACE_WITH_LOCAL_CONTEXT_SOURCE"
+    )
+    assert exit_actions["DEFENSIVE_REPLACEMENT"]["next_failure_action"] == (
+        "DELETE_FROM_ACTIVE_OBSERVATION_POOL_OR_MOVE_TO_ARCHIVE"
+    )
+    assert "component_registry" not in row
+
+
+def test_strategy_versions_skips_trial_candidate_assembly(db, monkeypatch):
+    def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("strategy versions must not assemble trial candidate diagnostics")
+
+    monkeypatch.setattr(ResearchWorkspaceService, "_strategy_trial_candidates", fail_if_called)
+
+    rows = strategy_versions(refresh=False, db=db)
+
+    assert rows[0]["strategy_key"] == "trend_ex_cyclical_combo_context_source_163_93_v1"
+
+
+def test_strategy_versions_attaches_component_evolution_rows(db):
+    DailyPlanService(db).seed_strategies()
+
+    rows = strategy_versions(refresh=False, db=db)
+    by_key = {row["strategy_key"]: row for row in rows}
+
+    assert by_key["TREND_PULLBACK"]["evolution"]["evolution_tier"] == "FORMAL_CANDIDATE"
+    assert by_key["TREND_PULLBACK"]["evolution"]["decision"] == "KEEP_COMPARE_AGAINST_COMBO_BASELINE"
+    assert by_key["DEFENSIVE_REPLACEMENT"]["evolution"]["evolution_tier"] == "OBSERVATION_VALIDATION"
+    assert (
+        by_key["DEFENSIVE_REPLACEMENT"]["evolution"]["decision"]
+        == "DOWNGRADE_IF_NEXT_REVIEW_FAILS_CASH_COMPARISON"
+    )
+    combo = by_key["trend_ex_cyclical_combo_context_source_163_93_v1"]
+    assert "component_registry" not in combo
 
 
 def test_seed_strategies_refreshes_current_version_parameters(db):

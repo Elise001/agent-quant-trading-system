@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+import time
 from bisect import bisect_left
 from datetime import date, timedelta
 from operator import itemgetter
-import time
 from typing import Any
 
 import pandas as pd
@@ -19,13 +19,14 @@ from app.services.data_fetcher.tickflow_daily import TickFlowDailyFetcher
 from app.services.research_data_config import load_research_data_config
 from app.services.strategy_config import load_strategy_document
 
-
-_DAILY_BAR_METRICS_TTL_SECONDS = 60
+_DAILY_BAR_METRICS_TTL_SECONDS = 300
 _daily_bar_metrics_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_market_trade_dates_cache: dict[str, tuple[float, date, list[date]]] = {}
 
 
 def invalidate_market_data_metrics_cache() -> None:
     _daily_bar_metrics_cache.clear()
+    _market_trade_dates_cache.clear()
 
 
 class CoreMarketDataService:
@@ -82,16 +83,41 @@ class CoreMarketDataService:
                 ),
             )
         ).one()
-        active_strategy_symbols = set(
-            self.db.scalars(
-                select(SymbolUniverseRecord.symbol).where(
-                    SymbolUniverseRecord.listed_status == "ACTIVE",
-                    SymbolUniverseRecord.market.in_(strategy_markets),
-                )
-            ).all()
-        )
+        active_strategy_records = self.db.execute(
+            select(SymbolUniverseRecord.symbol, SymbolUniverseRecord.listed_on).where(
+                SymbolUniverseRecord.listed_status == "ACTIVE",
+                SymbolUniverseRecord.market.in_(strategy_markets),
+            )
+        ).all()
+        active_strategy_symbols = {str(row.symbol) for row in active_strategy_records}
         bars_by_symbol = metrics["bars_by_symbol"]
         strategy_bars = [bars_by_symbol.get(symbol, 0) for symbol in active_strategy_symbols]
+        minimum_bars = profile.data.minimum_bars
+        today = date.today()
+        market_dates = self._market_trade_dates(today, limit=minimum_bars)
+        minimum_history_rows = [
+            (
+                str(row.symbol),
+                self._possible_bars(
+                    minimum_bars,
+                    row.listed_on,
+                    today,
+                    market_dates=market_dates,
+                ),
+            )
+            for row in active_strategy_records
+        ]
+        minimum_history_complete_symbols = sum(
+            bars_by_symbol.get(symbol, 0) >= possible for symbol, possible in minimum_history_rows
+        )
+        natural_short_history_symbols = sum(
+            possible < minimum_bars and bars_by_symbol.get(symbol, 0) >= possible
+            for symbol, possible in minimum_history_rows
+        )
+        actionable_minimum_history_missing_symbols = max(
+            0,
+            len(active_strategy_records) - minimum_history_complete_symbols,
+        )
         all_bars = metrics["bars"]
         return {
             "eligible_symbols": strategy_active or 0,
@@ -102,6 +128,15 @@ class CoreMarketDataService:
             "delisted_symbols": delisted or 0,
             "symbols_with_history": metrics["symbols_with_history"],
             "gte_120": sum(v >= profile.data.minimum_bars for v in strategy_bars),
+            "minimum_history_complete_symbols": minimum_history_complete_symbols,
+            "natural_short_history_symbols": natural_short_history_symbols,
+            "actionable_minimum_history_missing_symbols": actionable_minimum_history_missing_symbols,
+            "minimum_history_operational_percentage": round(
+                minimum_history_complete_symbols / len(active_strategy_records) * 100,
+                2,
+            )
+            if active_strategy_records
+            else 100.0,
             "gte_320": sum(v >= profile.data.target_bars for v in strategy_bars),
             "all_active_gte_120": sum(
                 bars_by_symbol.get(symbol, 0) >= profile.data.minimum_bars
@@ -395,7 +430,11 @@ class CoreMarketDataService:
                             raise RuntimeError(
                                 range_error or errors.get(symbol) or "BaoStock returned no missing recent daily rows"
                             )
-                    source = str((fallback_payload or {}).get("source") or "BAOSTOCK") if range_fallback_used else "BAOSTOCK"
+                    source = (
+                        str((fallback_payload or {}).get("source") or "BAOSTOCK")
+                        if range_fallback_used
+                        else "BAOSTOCK"
+                    )
                     upsert_stats = self._upsert_payload(symbol, {"source": source, "rows": rows})
                     stats["completed"] += 1
                     for key in (
@@ -448,7 +487,13 @@ class CoreMarketDataService:
         try:
             rows = fetcher.fetch_history_range(symbol, start_date=start_date, end_date=end_date)
             filtered = self._filter_wanted_daily_rows(rows, wanted_dates)
-            attempts.append({"source": fetcher.source_name, "returned": len(filtered), "status": "FOUND" if filtered else "EMPTY"})
+            attempts.append(
+                {
+                    "source": fetcher.source_name,
+                    "returned": len(filtered),
+                    "status": "FOUND" if filtered else "EMPTY",
+                }
+            )
             if filtered:
                 return {"source": fetcher.source_name, "rows": filtered, "attempts": attempts}
         except Exception as exc:
@@ -615,6 +660,14 @@ class CoreMarketDataService:
             )
             total_target_bars += possible
             covered_bars += min(int(bars), possible)
+        actionable_symbols = int(shortfall_summary["actionable_symbols"])
+        actionable_missing_symbols = int(shortfall_summary["actionable_missing_symbols"])
+        operational_percentage = (
+            round((actionable_symbols - actionable_missing_symbols) / actionable_symbols * 100, 2)
+            if actionable_symbols
+            else 100.0
+        )
+        raw_bars_percentage = round(covered_bars / total_target_bars * 100, 2) if total_target_bars else 100.0
         return {
             "target_bars": target_bars,
             "history_tolerance": history_tolerance,
@@ -624,7 +677,18 @@ class CoreMarketDataService:
             "percentage": round(completed_symbols / total_symbols * 100, 2) if total_symbols else 100.0,
             "covered_bars": covered_bars,
             "total_target_bars": total_target_bars,
-            "bars_percentage": round(covered_bars / total_target_bars * 100, 2) if total_target_bars else 100.0,
+            "bars_percentage": raw_bars_percentage,
+            "raw_bars_percentage": raw_bars_percentage,
+            "operational_percentage": operational_percentage,
+            "operational_status": "READY" if shortfall_summary["ready"] else "ACTION_REQUIRED",
+            "actionable_pending_symbols": actionable_missing_symbols,
+            "coverage_note": (
+                "生产可操作股票历史已完整；原始日线比例仅保留退市、非活跃及自然短历史审计尾差。"
+                if shortfall_summary["ready"] and raw_bars_percentage < 100
+                else "生产可操作股票仍有历史或字段缺口。"
+                if not shortfall_summary["ready"]
+                else "生产可操作股票历史已完整。"
+            ),
             "shortfall_summary": shortfall_summary,
         }
 
@@ -765,6 +829,16 @@ class CoreMarketDataService:
             stats["errors"].append({"symbol": symbol, "error": str(exc)[:180]})
         return stats
 
+    def upsert_history_rows(
+        self,
+        symbol: str,
+        rows: list[dict[str, Any]],
+        *,
+        source: str,
+    ) -> dict[str, int]:
+        """Persist externally fetched history through the normal quality-aware upsert path."""
+        return self._upsert_payload(symbol, {"source": source, "rows": rows})
+
     def _least_covered_symbols(
         self,
         limit: int,
@@ -845,6 +919,9 @@ class CoreMarketDataService:
             "natural_short_history_symbols": 0,
             "natural_short_history_bars": 0,
             "delisted_or_inactive_symbols": 0,
+            "excluded_missing_symbols": 0,
+            "excluded_missing_history_bars": 0,
+            "excluded_missing_field_bars": 0,
             "non_strategy_market_symbols": 0,
         }
         for row in rows:
@@ -870,6 +947,10 @@ class CoreMarketDataService:
             missing_fields = max(0, int(bars) - min(int(status_bars), int(st_bars), int(adjusted_bars)))
             if listed_status not in allowed_statuses or delisted_on is not None:
                 summary["delisted_or_inactive_symbols"] += 1
+                if missing_history > 0 or missing_fields > 0:
+                    summary["excluded_missing_symbols"] += 1
+                    summary["excluded_missing_history_bars"] += missing_history
+                    summary["excluded_missing_field_bars"] += missing_fields
                 continue
             if market not in strategy_markets:
                 summary["non_strategy_market_symbols"] += 1
@@ -1007,15 +1088,31 @@ class CoreMarketDataService:
         missing_fields = max(0, int(bars) - min(int(status_bars), int(st_bars), int(adjusted_bars)))
         return missing_history + missing_fields
 
-    def _market_trade_dates(self, today: date) -> list[date]:
-        return list(
-            self.db.scalars(
-                select(DailyBarRecord.trade_date)
-                .where(DailyBarRecord.trade_date <= today)
-                .distinct()
-                .order_by(DailyBarRecord.trade_date)
-            ).all()
+    def _market_trade_dates(self, today: date, *, limit: int | None = None) -> list[date]:
+        bind = self.db.get_bind()
+        engine = getattr(bind, "engine", bind)
+        cache_key = f"{getattr(engine, 'url', 'default')}|{limit or 'all'}"
+        use_cache = bind is engine
+        now = time.monotonic()
+        cached = _market_trade_dates_cache.get(cache_key) if use_cache else None
+        if cached and cached[0] > now and cached[1] == today:
+            return cached[2]
+        query = (
+            select(DailyBarRecord.trade_date)
+            .where(DailyBarRecord.trade_date <= today)
+            .distinct()
+            .order_by(DailyBarRecord.trade_date.desc() if limit else DailyBarRecord.trade_date)
         )
+        if limit:
+            query = query.limit(limit)
+        dates = sorted(self.db.scalars(query).all())
+        if use_cache:
+            _market_trade_dates_cache[cache_key] = (
+                now + _DAILY_BAR_METRICS_TTL_SECONDS,
+                today,
+                dates,
+            )
+        return dates
 
     def _recent_trade_dates(self, days: int, *, through_date: date | None = None) -> list[date]:
         query = select(DailyBarRecord.trade_date).distinct().order_by(DailyBarRecord.trade_date.desc())
@@ -1226,17 +1323,6 @@ class CoreMarketDataService:
             return symbol, listed_on, delisted_on, "ACTIVE", "主板", bars, status_bars, st_bars, adjusted_bars
         symbol, listed_on, delisted_on, listed_status, market, bars, status_bars, st_bars, adjusted_bars = row
         return symbol, listed_on, delisted_on, listed_status, market, bars, status_bars, st_bars, adjusted_bars
-
-    def _fetch_history(self, symbol: str, bars: int) -> dict[str, Any]:
-        errors = []
-        for fetcher in (BaoStockDailyFetcher(), MootdxDailyFetcher(), TickFlowDailyFetcher()):
-            try:
-                rows = fetcher.fetch_history(symbol, count=bars)
-                if rows:
-                    return {"source": fetcher.source_name, "rows": rows}
-            except Exception as exc:
-                errors.append(str(exc))
-        raise RuntimeError("; ".join(errors) or "no daily history provider returned rows")
 
     def _fetch_fallback_history(self, symbol: str, bars: int) -> dict[str, Any]:
         errors = []

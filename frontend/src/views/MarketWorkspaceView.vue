@@ -1,20 +1,26 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
-import { ElMessage } from 'element-plus';
+import { computed, onMounted, ref } from "vue";
+import { ElMessage } from "element-plus";
 import {
-  getMarketOverview,
-  getSectorStocks,
-  getSectors,
-  getSymbol,
-  getSymbolBars,
-  searchMarket
-} from '../api/core';
-import KlineChart from '../components/KlineChart.vue';
-import SectorHeatmap from '../components/SectorHeatmap.vue';
-import { 中文, 数值, 百分比 } from '../utils/chinese';
+  getMarketWorkspaceOverview,
+  getMarketWorkspaceSectorStocks,
+  getMarketWorkspaceSectors,
+  getMarketWorkspaceSymbol,
+  getMarketWorkspaceSymbolStrategy,
+  searchMarket,
+  type MarketWorkspaceSector,
+  type MarketWorkspaceStock,
+  type MarketWorkspaceSymbolPayload,
+} from "../api/core";
+import KlineChart from "../components/KlineChart.vue";
+import SectorHeatmap from "../components/SectorHeatmap.vue";
+import PageCommandHeader from "../components/PageCommandHeader.vue";
+import ModeSwitch from "../components/ModeSwitch.vue";
+import SmartEmptyState from "../components/SmartEmptyState.vue";
+import { 中文, 中文文本, 数值, 百分比 } from "../utils/chinese";
 
 type SearchOption = {
-  type: 'SECTOR' | 'SYMBOL';
+  type: "SECTOR" | "SYMBOL";
   value: string;
   label: string;
   sector?: string;
@@ -23,113 +29,216 @@ type SearchOption = {
   sample_size?: number;
 };
 
-const overview = ref<any>({});
-const sectors = ref<any[]>([]);
-const stocks = ref<any[]>([]);
-const sector = ref('');
-const symbol = ref('');
-const query = ref('');
-const detail = ref<any>(null);
-const chart = ref<any>(null);
+const overview = ref<Record<string, any>>({});
+const sectors = ref<MarketWorkspaceSector[]>([]);
+const stocks = ref<MarketWorkspaceStock[]>([]);
+const sectorPayload = ref<Record<string, any>>({});
+const activeSector = ref("");
+const activeSymbol = ref("");
+const query = ref("");
+const symbolPayload = ref<MarketWorkspaceSymbolPayload | null>(null);
 const loading = ref(false);
 const sectorLoading = ref(false);
 const symbolLoading = ref(false);
+const strategyLoading = ref(false);
+let suggestTimer = 0;
 
-const selectedSector = computed(() => sectors.value.find(item => item.sector === sector.value));
-const sortedStocks = computed(() =>
-  [...stocks.value].sort((left, right) => Number(right.change_pct || 0) - Number(left.change_pct || 0))
+const selectedSector = computed(() =>
+  sectors.value.find((item) => item.sector === activeSector.value),
 );
-const leadingStocks = computed(() => sortedStocks.value.slice(0, 3));
-const roleCounts = computed(() => {
-  const counts: Record<string, number> = { LEADER: 0, CORE: 0, FOLLOWER: 0, RISK: 0 };
-  for (const item of stocks.value) counts[item.role] = (counts[item.role] || 0) + 1;
-  return counts;
-});
-const totalAmount = computed(() => stocks.value.reduce((sum, item) => sum + Number(item.amount || 0), 0));
-const sectorCoverage = computed(() => selectedSector.value ? 百分比((selectedSector.value.coverage || 0) * 100, 0) : '--');
-const sectorStrength = computed(() => selectedSector.value ? 百分比((selectedSector.value.strength || 0) * 100, 0) : '--');
-const matchedStrategies = computed(() =>
-  (detail.value?.strategy_diagnostics || [])
-    .filter((item: any) => item.matched)
-    .map((item: any) => 中文(item.strategy_key))
+const sortedStocks = computed(() =>
+  [...stocks.value].sort(
+    (left, right) =>
+      Number(left.composite_rank || 9999) -
+      Number(right.composite_rank || 9999),
+  ),
+);
+const viewMode = ref("scan");
+const totalAmount = computed(() =>
+  stocks.value.reduce((sum, item) => sum + Number(item.amount || 0), 0),
+);
+const maxVolumeRatio = computed(() =>
+  Math.max(1, ...stocks.value.map((item) => Number(item.volume_ratio || 0))),
+);
+const detail = computed(() => symbolPayload.value?.detail || null);
+const chart = computed(() => symbolPayload.value?.bars || null);
+const snapshot = computed(() => symbolPayload.value?.snapshot || null);
+const evidenceLayers = computed(
+  () => symbolPayload.value?.evidence_layers || [],
 );
 
 function amountText(value: unknown) {
   const number = Number(value || 0);
-  if (!Number.isFinite(number) || number <= 0) return '--';
-  if (number >= 100_000_000) return `${(number / 100_000_000).toFixed(1)} 亿`;
-  if (number >= 10_000) return `${(number / 10_000).toFixed(0)} 万`;
+  if (!Number.isFinite(number) || number <= 0) return "--";
+  if (number >= 100_000_000) return `${(number / 100_000_000).toFixed(1)}亿`;
+  if (number >= 10_000) return `${(number / 10_000).toFixed(0)}万`;
   return number.toFixed(0);
 }
 
-function roleClass(role: string) {
-  return {
-    leader: role === 'LEADER',
-    core: role === 'CORE',
-    follower: role === 'FOLLOWER',
-    risk: role === 'RISK'
+function ratioText(value: unknown) {
+  const number = Number(value);
+  return Number.isFinite(number) ? `${number.toFixed(2)}x` : "--";
+}
+
+function rankText(value: unknown) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? `第${number}名` : "--";
+}
+
+function structureLabel(value?: string) {
+  const map: Record<string, string> = {
+    TREND_CONFIRMED: "趋势确认",
+    SHORT_TREND_RECLAIM: "短线收回",
+    BELOW_TREND: "趋势下方",
+    VOLUME_HEAT_RISK: "放量风险",
+    MIXED_STRUCTURE: "结构混合",
+    DATA_INSUFFICIENT: "数据不足",
+    MATCHED: "已命中",
+    NOT_MATCHED: "未命中",
+    DEFERRED: "尚未核验",
+    CHECK_DAILY_PLAN: "看今日计划",
+    UNKNOWN: "待确认",
   };
+  return map[value || "UNKNOWN"] || 中文(value);
+}
+
+function authorityLabel(value?: string) {
+  return value === "STRUCTURE_AUXILIARY" ? "结构辅助" : 中文(value);
+}
+
+function barWidth(item: MarketWorkspaceStock) {
+  const ratio = Number(item.volume_ratio || 0);
+  return `${Math.max(4, Math.min(100, (ratio / maxVolumeRatio.value) * 100))}%`;
+}
+
+function rowTone(item: MarketWorkspaceStock) {
+  if (
+    item.structure_status === "BELOW_TREND" ||
+    item.structure_status === "VOLUME_HEAT_RISK"
+  )
+    return "risk";
+  if ((item.composite_rank || 99) <= 3) return "focus";
+  return "";
+}
+
+function matchedStrategyText() {
+  const diagnostics = detail.value?.strategy_diagnostics;
+  if (!diagnostics) return "尚未核验";
+  const matches = diagnostics.filter((item: any) => item.matched);
+  return matches.length
+    ? matches
+        .slice(0, 2)
+        .map((item: any) => 中文(item.strategy_key))
+        .join("、")
+    : "未命中";
 }
 
 async function load() {
-  [overview.value, sectors.value] = await Promise.all([getMarketOverview(), getSectors()]);
+  loading.value = true;
+  try {
+    [overview.value, sectors.value] = await Promise.all([
+      getMarketWorkspaceOverview(),
+      getMarketWorkspaceSectors(),
+    ]);
+    const first = sectors.value[0]?.sector;
+    if (first) await chooseSector(first, false);
+  } finally {
+    loading.value = false;
+  }
 }
 
-async function chooseSector(value: string) {
-  sector.value = value;
-  query.value = value;
+async function chooseSector(value: string, updateQuery = true) {
+  activeSector.value = value;
+  viewMode.value = "scan";
+  if (updateQuery) query.value = value;
   stocks.value = [];
-  detail.value = null;
-  chart.value = null;
-  symbol.value = '';
+  sectorPayload.value = {};
+  symbolPayload.value = null;
+  activeSymbol.value = "";
   sectorLoading.value = true;
   try {
-    stocks.value = await getSectorStocks(value);
+    const payload = await getMarketWorkspaceSectorStocks(value);
+    sectorPayload.value = payload;
+    stocks.value = payload.stocks || [];
   } finally {
     sectorLoading.value = false;
   }
 }
 
-async function chooseSymbol(value: string, updateQuery = true) {
-  symbol.value = value;
+async function chooseSymbol(
+  value: string,
+  updateQuery = true,
+  openVerification = true,
+) {
+  activeSymbol.value = value;
+  if (openVerification) viewMode.value = "verify";
   symbolLoading.value = true;
   try {
-    [detail.value, chart.value] = await Promise.all([getSymbol(value), getSymbolBars(value)]);
+    symbolPayload.value = await getMarketWorkspaceSymbol(value);
     if (updateQuery) query.value = `${detail.value?.name || value} ${value}`;
   } finally {
     symbolLoading.value = false;
   }
 }
 
-async function suggestions(value: string, callback: (items: SearchOption[]) => void) {
-  const keyword = value.trim();
-  if (!keyword) {
-    callback(
-      sectors.value.slice(0, 6).map((item: any) => ({
-        type: 'SECTOR',
-        value: item.sector,
-        label: item.sector,
-        sector: item.sector,
-        sample_size: item.sample_size
-      }))
-    );
-    return;
-  }
+async function verifyStrategy() {
+  if (!activeSymbol.value || !symbolPayload.value) return;
+  const symbol = activeSymbol.value;
+  strategyLoading.value = true;
   try {
-    callback(await searchMarket(keyword));
-  } catch {
-    callback([]);
+    const payload = await getMarketWorkspaceSymbolStrategy(symbol);
+    if (activeSymbol.value !== symbol || !symbolPayload.value) return;
+    symbolPayload.value = {
+      ...symbolPayload.value,
+      detail: {
+        ...symbolPayload.value.detail,
+        strategy_diagnostics: payload.strategy_diagnostics,
+      },
+      evidence_layers: payload.evidence_layers,
+    };
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || "策略核验失败");
+  } finally {
+    strategyLoading.value = false;
   }
+}
+
+async function suggestions(
+  value: string,
+  callback: (items: SearchOption[]) => void,
+) {
+  window.clearTimeout(suggestTimer);
+  suggestTimer = window.setTimeout(async () => {
+    const keyword = value.trim();
+    if (!keyword) {
+      callback(
+        sectors.value.slice(0, 8).map((item) => ({
+          type: "SECTOR",
+          value: item.sector,
+          label: item.sector,
+          sector: item.sector,
+          sample_size: item.sample_size,
+        })),
+      );
+      return;
+    }
+    try {
+      callback(await searchMarket(keyword));
+    } catch {
+      callback([]);
+    }
+  }, 180);
 }
 
 async function selectResult(item: SearchOption) {
   loading.value = true;
   try {
-    if (item.type === 'SECTOR') {
+    if (item.type === "SECTOR") {
       await chooseSector(item.sector || item.value);
       return;
     }
-    if (item.sector && item.sector !== sector.value) await chooseSector(item.sector);
+    if (item.sector && item.sector !== activeSector.value)
+      await chooseSector(item.sector);
     await chooseSymbol(item.symbol || item.value);
   } finally {
     loading.value = false;
@@ -142,9 +251,11 @@ async function search() {
   loading.value = true;
   try {
     const items: SearchOption[] = await searchMarket(value);
-    const exact = items.find(item => item.label === value || item.value === value) || items[0];
+    const exact =
+      items.find((item) => item.label === value || item.value === value) ||
+      items[0];
     if (!exact) {
-      ElMessage.warning('未找到板块或沪深主板股票');
+      ElMessage.warning("未找到板块或沪深主板股票");
       return;
     }
     await selectResult(exact);
@@ -158,633 +269,583 @@ onMounted(load);
 
 <template>
   <main class="market-workspace">
-    <section class="market-head">
-      <div class="market-title">
-        <span>市场地图</span>
-        <h1>板块强弱与成分角色</h1>
-        <p>按板块事实数据定位强弱、覆盖与个股相对位置。</p>
-      </div>
-      <div class="market-search">
-        <el-autocomplete
-          v-model="query"
-          :fetch-suggestions="suggestions"
-          value-key="label"
-          clearable
-          placeholder="搜索板块、股票名称或代码"
-          @select="selectResult"
-          @keyup.enter="search"
-        >
-          <template #default="{ item }">
-            <div class="search-option">
-              <span>{{ item.type === 'SECTOR' ? '板块' : '个股' }}</span>
-              <b>{{ item.label }}</b>
-              <small v-if="item.type === 'SECTOR'">{{ item.sample_size || 0 }} 只股票</small>
-              <small v-else>{{ item.symbol }} · {{ item.sector || '未归类' }}</small>
-            </div>
-          </template>
-        </el-autocomplete>
-        <el-button type="primary" :loading="loading" @click="search">查看</el-button>
-      </div>
-    </section>
+    <PageCommandHeader
+      kicker="板块与个股"
+      :title="
+        overview.regime === 'CRASH'
+          ? '市场冻结新增买入，先看强弱结构'
+          : `${activeSector || '全市场'}板块排位`
+      "
+      :description="
+        overview.workspace?.ranking_policy ||
+        '综合排位读取预计算快照，结构证据只做辅助。'
+      "
+      :status="中文(overview.regime)"
+      :tone="
+        overview.regime === 'CRASH'
+          ? 'danger'
+          : overview.regime === 'RISK_OFF'
+            ? 'warning'
+            : 'info'
+      "
+      :meta="[
+        { label: '交易日', value: overview.latest_trade_date || '--' },
+        { label: '上涨占比', value: 百分比((overview.breadth || 0) * 100, 0) },
+        { label: '快照股票', value: overview.workspace?.snapshot_count || 0 },
+      ]"
+    />
 
-    <section class="market-strip" aria-label="市场概要">
-      <article>
-        <span>交易日</span>
-        <strong>{{ overview.latest_trade_date || '--' }}</strong>
-      </article>
-      <article>
-        <span>市场状态</span>
-        <strong>{{ 中文(overview.regime) }}</strong>
-      </article>
-      <article>
-        <span>上涨占比</span>
-        <strong class="up">{{ 百分比((overview.breadth || 0) * 100, 0) }}</strong>
-      </article>
-      <article>
-        <span>有效覆盖</span>
-        <strong>{{ overview.coverage?.gte_120 || 0 }} 只</strong>
-      </article>
-    </section>
-
-    <section class="market-cockpit-grid">
-      <div class="map-panel">
-        <header class="panel-bar">
-          <div>
-            <span>板块热力图</span>
-            <h2>{{ sector || '全市场板块' }}</h2>
-          </div>
-          <dl>
-            <div>
-              <dt>分组</dt>
-              <dd>{{ selectedSector?.group || '全部' }}</dd>
-            </div>
-            <div>
-              <dt>覆盖</dt>
-              <dd>{{ sectorCoverage }}</dd>
-            </div>
-            <div>
-              <dt>强度</dt>
-              <dd>{{ sectorStrength }}</dd>
-            </div>
-          </dl>
-        </header>
-        <SectorHeatmap :sectors="sectors" :selected="sector" @select="chooseSector" />
-      </div>
-
-      <aside class="role-rail">
-        <header class="panel-bar compact">
-          <div>
-            <span>成分角色</span>
-            <h2>{{ sector || '未选择板块' }}</h2>
-          </div>
-          <dl v-if="stocks.length" class="role-summary">
-            <div>
-              <dt>股票</dt>
-              <dd>{{ stocks.length }} 只</dd>
-            </div>
-            <div>
-              <dt>成交额</dt>
-              <dd>{{ amountText(totalAmount) }}</dd>
-            </div>
-          </dl>
-          <b v-else>{{ stocks.length }} 只</b>
-        </header>
-
-        <div v-if="leadingStocks.length" class="leader-strip">
-          <button
-            v-for="item in leadingStocks"
-            :key="item.symbol"
-            type="button"
-            :class="{ active: item.symbol === symbol }"
-            @click="chooseSymbol(item.symbol)"
+    <section class="market-modebar">
+      <div class="market-commandrow">
+        <ModeSwitch
+          v-model="viewMode"
+          :options="[
+            { label: '板块扫描', value: 'scan' },
+            { label: '个股验证', value: 'verify' },
+          ]"
+        />
+        <div class="market-search">
+          <el-autocomplete
+            v-model="query"
+            :fetch-suggestions="suggestions"
+            value-key="label"
+            clearable
+            placeholder="搜索板块、股票名称或代码"
+            @select="selectResult"
+            @keyup.enter="search"
           >
-            <span>{{ item.name }}</span>
-            <strong>{{ 百分比(item.change_pct) }}</strong>
-          </button>
-        </div>
-
-        <div v-if="stocks.length" class="role-meter" aria-label="角色分布">
-          <span class="leader" :style="{ flex: roleCounts.LEADER || 0 }">领涨 {{ roleCounts.LEADER }}</span>
-          <span class="core" :style="{ flex: roleCounts.CORE || 0 }">中坚 {{ roleCounts.CORE }}</span>
-          <span class="follower" :style="{ flex: roleCounts.FOLLOWER || 0 }">跟随 {{ roleCounts.FOLLOWER }}</span>
-          <span class="risk" :style="{ flex: roleCounts.RISK || 0 }">风险 {{ roleCounts.RISK }}</span>
-        </div>
-
-        <div class="stock-table-wrap" :class="{ loading: sectorLoading }">
-          <div v-if="sectorLoading" class="inline-status">正在加载成分股</div>
-          <el-table
-            :data="stocks"
-            height="350"
-            empty-text="点击热力图板块后加载成分股"
-            row-key="symbol"
-            table-layout="fixed"
-            :fit="false"
-            :row-class-name="({ row }: any) => row.symbol === symbol ? 'is-active-stock' : ''"
-            @row-click="(row: any) => chooseSymbol(row.symbol)"
+            <template #default="{ item }">
+              <div class="search-option">
+                <span>{{ item.type === "SECTOR" ? "板块" : "个股" }}</span>
+                <b>{{ item.label }}</b>
+                <small v-if="item.type === 'SECTOR'"
+                  >{{ item.sample_size || 0 }} 只</small
+                >
+                <small v-else
+                  >{{ item.symbol }} · {{ item.sector || "未归类" }}</small
+                >
+              </div>
+            </template>
+          </el-autocomplete>
+          <el-button type="primary" :loading="loading" @click="search"
+            >查看</el-button
           >
-            <el-table-column label="#" width="54" align="center">
-              <template #default="s">{{ s.$index + 1 }}</template>
-            </el-table-column>
-            <el-table-column label="名称 / 代码" width="120">
-              <template #default="s">
-                <div class="stock-name-cell">
-                  <b>{{ s.row.name }}</b>
-                  <small>{{ s.row.symbol }}</small>
-                </div>
-              </template>
-            </el-table-column>
-            <el-table-column label="角色" width="120" align="center">
-              <template #default="s">
-                <span class="role-pill" :class="roleClass(s.row.role)">{{ 中文(s.row.role) }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="涨跌" width="120" align="right">
-              <template #default="s">
-                <span :class="(s.row.change_pct || 0) >= 0 ? 'positive' : 'negative'">{{ 百分比(s.row.change_pct) }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="成交额" width="120" align="right">
-              <template #default="s">{{ amountText(s.row.amount) }}</template>
-            </el-table-column>
-          </el-table>
         </div>
-      </aside>
-    </section>
-
-    <section v-if="symbol || symbolLoading" class="evidence-panel" aria-label="个股结构证据">
-      <div v-if="symbolLoading" class="evidence-loading">正在加载结构证据</div>
-      <header class="panel-bar evidence-head">
-        <div>
-          <span>结构证据</span>
-          <h2>{{ detail?.name || symbol || '个股' }}</h2>
-          <p class="evidence-source">来源：通用日线结构诊断，不是策略组合；策略组合命中以策略诊断为准。</p>
-        </div>
-        <dl v-if="detail">
+      </div>
+      <dl>
+        <template v-if="viewMode === 'scan'">
           <div>
-            <dt>诊断</dt>
-            <dd>{{ 中文(chart?.diagnostics?.status) }}</dd>
+            <dt>当前板块</dt>
+            <dd>{{ activeSector || "未选择" }}</dd>
           </div>
           <div>
-            <dt>策略命中</dt>
-            <dd>{{ matchedStrategies.length ? matchedStrategies.slice(0, 2).join('、') : '未命中' }}</dd>
+            <dt>强度</dt>
+            <dd>{{ 百分比((selectedSector?.strength || 0) * 100, 0) }}</dd>
           </div>
+          <div>
+            <dt>量能</dt>
+            <dd>{{ ratioText(selectedSector?.average_volume_ratio) }}</dd>
+          </div>
+          <div>
+            <dt>成交额</dt>
+            <dd>{{ amountText(totalAmount) }}</dd>
+          </div>
+          <div>
+            <dt>成分股</dt>
+            <dd>{{ stocks.length }} 只</dd>
+          </div>
+        </template>
+        <template v-else>
           <div>
             <dt>代码</dt>
-            <dd>{{ detail.symbol }}</dd>
+            <dd>{{ detail?.symbol || activeSymbol || "--" }}</dd>
           </div>
           <div>
             <dt>板块</dt>
-            <dd>{{ detail.sector || '未归类' }}</dd>
-          </div>
-          <div>
-            <dt>日线</dt>
-            <dd>{{ detail.history_bars }} 根</dd>
+            <dd>{{ detail?.sector || snapshot?.sector || "--" }}</dd>
           </div>
           <div>
             <dt>收盘</dt>
-            <dd>{{ 数值(detail.baseline?.close, 3) }}</dd>
+            <dd>{{ 数值(snapshot?.close || detail?.baseline?.close, 3) }}</dd>
           </div>
-        </dl>
-      </header>
-      <KlineChart :data="chart" />
+          <div>
+            <dt>策略</dt>
+            <dd>{{ matchedStrategyText() }}</dd>
+          </div>
+          <div>
+            <dt>证据层级</dt>
+            <dd>{{ authorityLabel(snapshot?.evidence_authority) }}</dd>
+          </div>
+        </template>
+      </dl>
+    </section>
+
+    <section class="market-workbench">
+      <aside class="panel ranking-panel market-ranking-rail">
+        <header class="panel-headline">
+          <div>
+            <span>板块内排位</span>
+            <h2>{{ activeSector || "未选择板块" }}</h2>
+          </div>
+          <b>{{ stocks.length }}只</b>
+        </header>
+
+        <div class="rank-policy">
+          {{ sectorPayload.ranking_policy || "点击板块后读取预计算快照。" }}
+        </div>
+
+        <div class="stock-list" :class="{ loading: sectorLoading }">
+          <div class="stock-list-head">
+            <span>位次</span><span>股票</span><span>涨跌 / 量能 / 结构</span>
+          </div>
+          <div v-if="sectorLoading" class="inline-status">正在加载板块快照</div>
+          <button
+            v-for="item in sortedStocks"
+            :key="item.symbol"
+            type="button"
+            class="stock-row"
+            :class="[rowTone(item), { active: item.symbol === activeSymbol }]"
+            @click="chooseSymbol(item.symbol)"
+          >
+            <span class="rank">{{ rankText(item.composite_rank) }}</span>
+            <span class="identity"
+              ><b>{{ item.name }}</b
+              ><small>{{ item.symbol }}</small></span
+            >
+            <span class="rank-evidence">
+              <b
+                class="change"
+                :class="(item.change_pct || 0) >= 0 ? 'positive' : 'negative'"
+                >{{ 百分比(item.change_pct) }}</b
+              >
+              <span class="volume-line">
+                <i :style="{ width: barWidth(item) }"></i>
+                <b>{{ ratioText(item.volume_ratio) }}</b>
+              </span>
+              <small
+                >{{ structureLabel(item.structure_status) }} · 量
+                {{ rankText(item.volume_rank) }} · 额
+                {{ rankText(item.amount_rank) }}</small
+              >
+            </span>
+          </button>
+          <SmartEmptyState
+            v-if="!sectorLoading && !stocks.length"
+            title="当前板块没有可排位成分股"
+            description="热力图仍可用于查看板块强弱，但没有足够快照完成个股比较。"
+            next="选择其他板块或等待快照更新"
+          />
+        </div>
+      </aside>
+
+      <div class="market-research-stage">
+        <div v-show="viewMode === 'scan'" class="panel heatmap-panel">
+          <header class="panel-headline">
+            <div>
+              <span>全市场板块热力</span>
+              <h2>涨跌强弱分布</h2>
+            </div>
+          </header>
+          <SectorHeatmap
+            :sectors="sectors"
+            :selected="activeSector"
+            @select="chooseSector"
+          />
+        </div>
+
+        <section
+          v-if="viewMode === 'verify' && (activeSymbol || symbolLoading)"
+          class="symbol-grid"
+        >
+          <article class="panel evidence-panel">
+            <div v-if="symbolLoading" class="inline-status">
+              正在加载个股证据
+            </div>
+            <header class="symbol-head">
+              <div>
+                <span>个股证据</span>
+                <h2>{{ detail?.name || activeSymbol }}</h2>
+                <p>
+                  {{
+                    中文文本(
+                      snapshot?.evidence_note ||
+                        "结构证据仅辅助筛选，正式候选以今日计划为准。",
+                    )
+                  }}
+                </p>
+              </div>
+            </header>
+
+            <div class="evidence-stack">
+              <article v-for="layer in evidenceLayers" :key="layer.key">
+                <span>{{ layer.label }}</span>
+                <strong>{{ structureLabel(layer.status) }}</strong>
+                <p>{{ 中文文本(layer.message) }}</p>
+                <el-button
+                  v-if="
+                    layer.key === 'STRATEGY_MATCH' &&
+                    layer.status === 'DEFERRED'
+                  "
+                  text
+                  type="primary"
+                  :loading="strategyLoading"
+                  @click="verifyStrategy"
+                  >核验策略</el-button
+                >
+              </article>
+            </div>
+
+            <div class="ma-guide">
+              <article>
+                <span>二十日均线</span><b>{{ 数值(snapshot?.ma20, 3) }}</b>
+                <p>{{ 中文文本(symbolPayload?.ma_explainer?.ma20) }}</p>
+              </article>
+              <article>
+                <span>五十日均线</span><b>{{ 数值(snapshot?.ma50, 3) }}</b>
+                <p>{{ 中文文本(symbolPayload?.ma_explainer?.ma50) }}</p>
+              </article>
+              <article>
+                <span>量能倍数</span
+                ><b>{{ ratioText(snapshot?.volume_ratio) }}</b>
+                <p>
+                  成交柱越长，代表相对六十日均量越活跃；过热时只作为风险提醒。
+                </p>
+              </article>
+              <article>
+                <span>证据层级</span
+                ><b>{{ authorityLabel(snapshot?.evidence_authority) }}</b>
+                <p>图形结构不能替代策略命中、成熟样本或今日计划。</p>
+              </article>
+            </div>
+          </article>
+
+          <article class="panel chart-panel">
+            <KlineChart :data="chart" />
+          </article>
+        </section>
+        <SmartEmptyState
+          v-else-if="viewMode === 'verify'"
+          title="尚未选择验证标的"
+          description="从左侧板块排位或上方搜索中选择股票后，再核对结构、均线、量能和策略证据。"
+          next="先从左侧排位选择股票"
+        />
+      </div>
     </section>
   </main>
 </template>
 
 <style scoped>
 .market-workspace {
-  --market-blue: #002FA7;
-  --market-red: #E4002B;
-  --market-neutral: #F7F7F8;
-  --market-line: #D7DCE2;
+  --terminal-bg: var(--aq-surface);
+  --terminal-panel: var(--aq-surface);
+  --terminal-panel-2: var(--aq-surface-subtle);
+  --terminal-line: var(--aq-border);
+  --terminal-text: var(--aq-text);
+  --terminal-muted: var(--aq-text-muted);
+  --terminal-amber: var(--aq-primary);
+  --terminal-green: var(--aq-market-down);
+  --terminal-red: var(--aq-market-up);
   display: grid;
   gap: 12px;
-  color: #111827;
-  font-family: "Helvetica Neue", Arial, sans-serif;
+  max-width: 100%;
+  overflow-x: hidden;
+  color: var(--terminal-text);
+  font-family: inherit;
 }
 
-.market-head {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(360px, 520px);
-  gap: 18px;
-  align-items: end;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--market-line);
+.panel {
+  background: var(--terminal-bg);
+  border: 1px solid var(--terminal-line);
 }
 
-.market-title span,
-.panel-bar span {
-  color: var(--market-blue);
+.panel-headline span,
+.symbol-head span {
+  color: var(--terminal-amber);
   font-size: 11px;
   font-weight: 800;
 }
 
-.market-title h1,
-.panel-bar h2 {
-  margin: 3px 0 0;
-  color: #0B1220;
+.panel-headline h2,
+.symbol-head h2 {
+  margin: 4px 0 0;
+  color: var(--terminal-text);
+  font-size: 28px;
   letter-spacing: 0;
+  overflow-wrap: anywhere;
 }
 
-.market-title h1 {
-  font-size: 32px;
-  line-height: 1.08;
-}
-
-.market-title p {
+.rank-policy,
+.symbol-head p,
+.evidence-stack p,
+.ma-guide p {
   margin: 6px 0 0;
-  color: #58657A;
-  font-size: 13px;
+  color: var(--terminal-muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
 }
 
 .market-search {
   display: flex;
   gap: 8px;
+  width: min(560px, 42vw);
   min-width: 0;
 }
 
 .market-search :deep(.el-autocomplete) {
   flex: 1;
-  min-width: 0;
-}
-
-.market-search :deep(.el-input__wrapper),
-.market-search :deep(.el-button) {
-  border-radius: 0;
-  box-shadow: none;
-}
-
-.market-search :deep(.el-button--primary) {
-  background: var(--market-blue);
 }
 
 .search-option {
   display: grid;
-  grid-template-columns: 38px minmax(0, 1fr) auto;
-  align-items: center;
+  grid-template-columns: 42px minmax(0, 1fr) auto;
   gap: 8px;
-  min-width: 330px;
+  align-items: center;
+  width: min(330px, 82vw);
+  min-width: 0;
 }
 
-.search-option > span {
-  color: var(--market-blue);
+.search-option span {
+  color: var(--terminal-amber);
   font-size: 10px;
   font-weight: 800;
 }
 
-.search-option b {
+.search-option b,
+.search-option small {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.search-option small {
-  color: #647085;
-  font-size: 11px;
-  white-space: nowrap;
-}
-
-.market-strip {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  border: 1px solid var(--market-line);
-  background: #FFFFFF;
-}
-
-.market-strip article {
-  min-width: 0;
-  padding: 13px 15px 12px;
-  border-right: 1px solid var(--market-line);
-}
-
-.market-strip article:last-child {
-  border-right: 0;
-}
-
-.market-strip span,
-.panel-bar dt {
-  color: #647085;
+.panel-headline dt,
+.symbol-head dt {
+  color: var(--terminal-muted);
   font-size: 11px;
 }
 
-.market-strip strong {
+.panel-headline dd,
+.symbol-head dd {
   display: block;
-  margin-top: 4px;
-  color: #0B1220;
-  font-size: 25px;
-  line-height: 1;
+  margin: 4px 0 0;
+  color: var(--terminal-text);
   font-variant-numeric: tabular-nums;
 }
 
-.market-strip strong.up {
-  color: var(--market-red);
-}
-
-.market-cockpit-grid {
+.workspace-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.28fr) minmax(390px, 0.72fr);
-  min-height: 520px;
-  border: 1px solid var(--market-line);
-  background: #FFFFFF;
+  grid-template-columns: minmax(0, 7fr) minmax(480px, 5fr);
+  gap: 12px;
 }
 
-.map-panel,
-.role-rail,
-.evidence-panel {
-  min-width: 0;
-  background: #FFFFFF;
+.heatmap-panel,
+.ranking-panel {
+  height: clamp(560px, 68vh, 760px);
 }
 
-.map-panel {
-  border-right: 1px solid var(--market-line);
-}
-
-.panel-bar {
+.heatmap-panel,
+.ranking-panel {
   display: flex;
-  align-items: end;
+  flex-direction: column;
+}
+
+.heatmap-panel :deep(.map-shell),
+.heatmap-panel :deep(.sector-map) {
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+}
+
+.panel {
+  min-width: 0;
+  background: var(--terminal-panel);
+}
+
+.panel-headline,
+.symbol-head {
+  display: flex;
   justify-content: space-between;
   gap: 14px;
-  min-height: 78px;
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--market-line);
+  padding: 14px;
+  border-bottom: 1px solid var(--terminal-line);
 }
 
-.panel-bar.compact {
-  min-height: 72px;
-}
-
-.panel-bar dl {
+.panel-headline dl,
+.symbol-head dl {
   display: grid;
   grid-auto-flow: column;
-  gap: 0;
+  gap: 12px;
   margin: 0;
-  border-left: 1px solid var(--market-line);
 }
 
-.panel-bar dl div {
-  min-width: 86px;
-  padding: 0 12px;
-  border-right: 1px solid var(--market-line);
+.panel-headline b {
+  color: var(--terminal-amber);
+  font-size: 20px;
 }
 
-.panel-bar dl div:last-child {
-  border-right: 0;
-}
-
-.panel-bar dl.role-summary {
-  grid-auto-flow: column;
-}
-
-.panel-bar dl.role-summary div {
-  min-width: 76px;
-}
-
-.panel-bar dd {
-  margin: 3px 0 0;
-  color: #0B1220;
-  font-size: 13px;
-  font-weight: 800;
-  white-space: nowrap;
-}
-
-.panel-bar > b {
-  color: var(--market-blue);
-  font-size: 18px;
-  font-variant-numeric: tabular-nums;
-}
-
-.leader-strip {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  border-bottom: 1px solid var(--market-line);
-}
-
-.leader-strip button {
-  min-width: 0;
-  padding: 10px 11px;
-  color: #0B1220;
-  background: var(--market-neutral);
+.stock-row {
+  color: var(--terminal-text);
+  background: var(--terminal-panel-2);
   border: 0;
-  border-right: 1px solid var(--market-line);
-  text-align: left;
   cursor: pointer;
 }
 
-.leader-strip button:last-child {
-  border-right: 0;
+.stock-row.active {
+  background: var(--aq-primary-soft);
+  box-shadow: inset 3px 0 0 var(--terminal-amber);
 }
 
-.leader-strip button.active {
-  color: #FFFFFF;
-  background: var(--market-blue);
+.identity small,
+.volume-cell small {
+  color: var(--terminal-muted);
+  font-size: 10px;
 }
 
-.leader-strip span,
-.leader-strip strong {
-  display: block;
+.rank-policy {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--terminal-line);
+}
+
+.stock-list {
+  position: relative;
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+}
+
+.stock-row {
+  display: grid;
+  grid-template-columns: 48px minmax(86px, 1fr) 72px minmax(140px, 1fr) 78px;
+  align-items: center;
+  gap: 8px;
+  min-height: 54px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--terminal-line);
+  text-align: left;
+}
+
+.stock-row.focus {
+  box-shadow: inset 2px 0 0 var(--terminal-green);
+}
+
+.stock-row.risk {
+  box-shadow: inset 2px 0 0 var(--terminal-red);
+}
+
+.rank {
+  color: var(--terminal-amber);
+  font-size: 16px;
+  font-weight: 900;
+}
+
+.identity,
+.volume-cell {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.identity b,
+.identity small,
+.structure {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.leader-strip span {
-  font-size: 12px;
-}
-
-.leader-strip strong {
-  margin-top: 3px;
-  color: var(--market-red);
-  font-size: 18px;
+.change,
+.volume-cell b,
+.structure {
   font-variant-numeric: tabular-nums;
 }
 
-.leader-strip button.active strong {
-  color: #FFFFFF;
+.positive {
+  color: var(--terminal-red);
 }
 
-.role-meter {
-  display: flex;
-  gap: 2px;
-  min-height: 30px;
-  padding: 7px 10px;
-  border-bottom: 1px solid var(--market-line);
-  background: #FFFFFF;
+.negative {
+  color: var(--terminal-green);
 }
 
-.role-meter span {
+.volume-cell i {
+  display: block;
+  height: 7px;
+  background: var(--terminal-amber);
+}
+
+.volume-cell b {
+  color: var(--terminal-amber);
+  font-size: 13px;
+}
+
+.structure {
+  color: var(--terminal-muted);
+  font-size: 12px;
+}
+
+.symbol-grid {
   display: grid;
-  place-items: center;
-  min-width: 34px;
-  overflow: hidden;
-  color: #FFFFFF;
-  font-size: 10px;
-  font-weight: 800;
-  white-space: nowrap;
+  grid-template-columns: minmax(360px, 0.85fr) minmax(0, 1.15fr);
+  gap: 12px;
 }
 
-.role-meter .leader,
-.role-pill.leader {
-  background: var(--market-red);
-}
-
-.role-meter .core,
-.role-pill.core {
-  background: #FF4F00;
-}
-
-.role-meter .follower,
-.role-pill.follower {
-  background: #8FA3BF;
-}
-
-.role-meter .risk,
-.role-pill.risk {
-  background: #056E4F;
-}
-
-.stock-table-wrap {
+.evidence-panel,
+.chart-panel {
   position: relative;
+  overflow: hidden;
 }
 
-.inline-status,
-.evidence-loading {
+.evidence-stack,
+.ma-guide {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+}
+
+.evidence-stack {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.evidence-stack article,
+.ma-guide article {
+  min-width: 0;
+  padding: 11px;
+  background: var(--terminal-bg);
+  border: 1px solid var(--terminal-line);
+}
+
+.evidence-stack strong,
+.ma-guide b {
+  display: block;
+  margin-top: 4px;
+  color: var(--terminal-text);
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ma-guide {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-top: 1px solid var(--terminal-line);
+}
+
+.inline-status {
   position: absolute;
-  z-index: 3;
+  z-index: 4;
   top: 0;
   right: 0;
   left: 0;
   height: 3px;
   overflow: hidden;
   color: transparent;
-  background: linear-gradient(90deg, transparent, var(--market-blue), transparent);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--terminal-amber),
+    transparent
+  );
   animation: status-line 1s linear infinite;
-}
-
-.stock-table-wrap :deep(.el-table) {
-  --el-table-header-bg-color: #F7F7F8;
-  --el-table-row-hover-bg-color: #F7F7F8;
-  --el-table-border-color: #E5E9EF;
-  width: 100%;
-  font-size: 11px;
-}
-
-.stock-table-wrap :deep(.el-table__inner-wrapper),
-.stock-table-wrap :deep(.el-table__header),
-.stock-table-wrap :deep(.el-table__body) {
-  width: 100% !important;
-}
-
-.stock-table-wrap :deep(.el-table__header col:nth-child(1)),
-.stock-table-wrap :deep(.el-table__body col:nth-child(1)) {
-  width: 12% !important;
-}
-
-.stock-table-wrap :deep(.el-table__header col:nth-child(2)),
-.stock-table-wrap :deep(.el-table__body col:nth-child(2)) {
-  width: 22% !important;
-}
-
-.stock-table-wrap :deep(.el-table__header col:nth-child(3)),
-.stock-table-wrap :deep(.el-table__body col:nth-child(3)) {
-  width: 22% !important;
-}
-
-.stock-table-wrap :deep(.el-table__header col:nth-child(4)),
-.stock-table-wrap :deep(.el-table__body col:nth-child(4)) {
-  width: 22% !important;
-}
-
-.stock-table-wrap :deep(.el-table__header col:nth-child(5)),
-.stock-table-wrap :deep(.el-table__body col:nth-child(5)) {
-  width: 22% !important;
-}
-
-.stock-table-wrap :deep(.el-table th.el-table__cell) {
-  height: 36px;
-  color: #647085;
-  font-weight: 800;
-}
-
-.stock-table-wrap :deep(.el-table td.el-table__cell) {
-  height: 42px;
-}
-
-.stock-table-wrap :deep(.el-table .cell) {
-  padding: 0 8px;
-}
-
-.stock-table-wrap :deep(.el-table__row) {
-  cursor: pointer;
-}
-
-.stock-table-wrap :deep(.is-active-stock td.el-table__cell) {
-  color: var(--market-blue);
-  background: #F7F7F8;
-}
-
-.stock-name-cell {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-
-.stock-name-cell b,
-.stock-name-cell small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.stock-name-cell b {
-  color: #0B1220;
-  font-size: 12px;
-}
-
-.stock-name-cell small {
-  color: #647085;
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
-
-.role-pill {
-  display: inline-grid;
-  place-items: center;
-  min-width: 38px;
-  height: 20px;
-  padding: 0 6px;
-  color: #FFFFFF;
-  font-size: 10px;
-  font-weight: 800;
-}
-
-.positive {
-  color: var(--market-red);
-}
-
-.negative {
-  color: #056E4F;
-}
-
-.evidence-panel {
-  position: relative;
-  overflow: hidden;
-  border: 1px solid var(--market-line);
-}
-
-.evidence-head {
-  min-height: 72px;
-}
-
-.evidence-source {
-  max-width: 520px;
-  margin: 5px 0 0;
-  color: #647085;
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.evidence-panel :deep(.el-empty) {
-  min-height: 220px;
 }
 
 @keyframes status-line {
@@ -796,69 +857,370 @@ onMounted(load);
   }
 }
 
-@media (max-width: 1180px) {
-  .market-head,
-  .market-cockpit-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .map-panel {
-    border-right: 0;
-    border-bottom: 1px solid var(--market-line);
-  }
+.stock-row:hover {
+  background: var(--aq-surface-hover);
 }
-
-@media (max-width: 760px) {
-  .market-head,
-  .market-search {
-    display: grid;
-    grid-template-columns: 1fr;
-  }
-
-  .market-title h1 {
-    font-size: 26px;
-  }
-
-  .market-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .market-strip article:nth-child(2) {
-    border-right: 0;
-  }
-
-  .market-strip article:nth-child(-n + 2) {
-    border-bottom: 1px solid var(--market-line);
-  }
-
-  .panel-bar,
-  .evidence-head {
-    display: grid;
-    align-items: start;
-  }
-
-  .panel-bar dl {
-    grid-auto-flow: row;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    border-left: 0;
-  }
-
-  .panel-bar dl div {
-    min-width: 0;
-    padding: 0 8px 0 0;
-  }
-
-  .leader-strip {
-    grid-template-columns: 1fr;
-  }
-
-  .leader-strip button {
-    border-right: 0;
-    border-bottom: 1px solid var(--market-line);
-  }
-
-  .search-option {
-    min-width: 260px;
-  }
+.stock-row:focus-visible {
+  position: relative;
+  z-index: 1;
+  outline: 0;
+  box-shadow: var(--aq-focus-ring);
+}
+.stock-row.active:focus-visible {
+  box-shadow:
+    inset 3px 0 0 var(--aq-primary),
+    var(--aq-focus-ring);
+}
+.symbol-grid {
+  min-height: 0;
+  align-items: start;
+}
+.symbol-grid > .panel {
+  align-self: start;
+}
+.market-workspace {
+  gap: 12px;
+  min-width: 1040px;
+}
+.market-modebar {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: stretch;
+  border-top: 1px solid var(--aq-border);
+  border-bottom: 1px solid var(--aq-border);
+}
+.market-modebar > :deep(.mode-switch) {
+  align-self: center;
+  margin-right: 18px;
+}
+.market-modebar dl {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  margin: 0;
+  border-left: 1px solid var(--aq-border);
+}
+.market-modebar dl div {
+  padding: 9px 14px;
+  border-left: 1px solid var(--aq-border);
+}
+.market-modebar dl div:first-child {
+  border-left: 0;
+}
+.market-modebar dt {
+  color: var(--aq-text-muted);
+  font-size: 9px;
+}
+.market-modebar dd {
+  margin: 4px 0 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+.workspace-grid {
+  min-height: 680px;
+}
+.stock-list-head,
+.stock-row {
+  grid-template-columns: 64px minmax(110px, 1fr) 78px minmax(150px, 1fr) 90px;
+}
+.stock-list-head {
+  display: grid;
+  align-items: center;
+  min-height: 32px;
+  border-top: 1px solid var(--aq-border);
+  border-bottom: 1px solid var(--aq-border);
+  color: var(--aq-text-muted);
+  font-size: 9px;
+}
+.stock-list-head span {
+  padding: 0 10px;
+  border-left: 1px solid var(--aq-border-subtle);
+}
+.stock-list-head span:first-child {
+  border-left: 0;
+}
+.rank-policy {
+  padding: 9px 12px;
+}
+.stock-row .rank {
+  color: var(--aq-text-secondary);
+  font-size: 12px;
+}
+.stock-row.active .rank {
+  color: var(--aq-primary);
+}
+.stock-row.focus:not(.active) {
+  box-shadow: none;
+}
+.stock-row.focus:not(.active) .rank,
+.stock-row.focus:not(.active) .volume-cell b {
+  color: var(--aq-text);
+}
+.volume-cell i {
+  background: var(--aq-text);
+}
+.stock-row.active .volume-cell i {
+  background: var(--aq-primary);
+}
+.symbol-grid {
+  grid-template-columns: minmax(360px, 4fr) minmax(0, 8fr);
+  min-height: 680px;
+}
+.evidence-stack {
+  display: grid;
+  gap: 0;
+}
+.evidence-stack article {
+  display: grid;
+  grid-template-columns: 44px 140px minmax(0, 1fr);
+  gap: 0;
+  padding: 0;
+  border: 0;
+  border-top: 1px solid var(--aq-border);
+}
+.evidence-stack article span,
+.evidence-stack article strong,
+.evidence-stack article p {
+  margin: 0;
+  padding: 12px;
+  border-left: 1px solid var(--aq-border-subtle);
+}
+.evidence-stack article span {
+  border-left: 0;
+  color: var(--aq-primary);
+  font-size: 10px;
+}
+.evidence-stack article strong {
+  font-size: 12px;
+}
+.evidence-stack article p {
+  font-size: 11px;
+  line-height: 1.5;
+}
+.ma-guide {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0;
+  border-top: 1px solid var(--aq-border);
+}
+.ma-guide article {
+  padding: 12px;
+  border: 0;
+  border-left: 1px solid var(--aq-border);
+  border-radius: 0;
+  background: transparent;
+}
+.ma-guide article:first-child {
+  border-left: 0;
+}
+.ma-guide p {
+  font-size: 10px;
+}
+.panel,
+.evidence-panel,
+.chart-panel {
+  border-radius: 2px;
+}
+.workspace-grid,
+.symbol-grid {
+  min-height: 0;
+}
+.symbol-grid {
+  align-items: start;
+}
+.symbol-grid > .evidence-panel {
+  display: flex;
+  height: auto;
+  flex-direction: column;
+}
+.symbol-grid > .chart-panel {
+  display: block;
+}
+.symbol-grid .evidence-stack {
+  display: grid;
+  height: auto;
+  flex: none;
+  grid-template-columns: 1fr;
+  align-content: start;
+}
+.symbol-grid .evidence-stack article {
+  height: auto;
+  min-width: 0;
+  align-self: auto;
+}
+.symbol-grid .ma-guide {
+  height: auto;
+  flex: none;
+  align-content: start;
+}
+.stock-row:hover {
+  background: var(--aq-surface-hover);
+}
+.stock-row:focus-visible {
+  position: relative;
+  z-index: 1;
+  outline: 0;
+  box-shadow: var(--aq-focus-ring);
+}
+.market-workspace {
+  min-width: 0;
+}
+.market-modebar {
+  overflow: hidden;
+  border: 1px solid var(--aq-border-subtle);
+  border-radius: var(--aq-radius-panel);
+  background: var(--aq-surface);
+}
+.panel,
+.evidence-panel,
+.chart-panel {
+  border-radius: var(--aq-radius-panel);
+}
+.market-modebar {
+  grid-template-columns: 1fr;
+}
+.market-commandrow {
+  display: grid;
+  grid-template-columns: auto minmax(420px, 1fr);
+  align-items: center;
+  gap: 18px;
+  padding: 8px 10px;
+}
+.market-commandrow > :deep(.mode-switch) {
+  margin: 0;
+}
+.market-commandrow .market-search {
+  justify-self: stretch;
+  width: 100%;
+}
+.market-modebar dl {
+  border-top: 1px solid var(--aq-border);
+  border-left: 0;
+}
+.stock-list {
+  --stock-columns: 56px minmax(112px, 1fr) 72px minmax(126px, 1.15fr) 76px;
+  align-content: start;
+  overflow: auto;
+}
+.stock-list-head,
+.stock-row {
+  grid-template-columns: var(--stock-columns);
+  gap: 0;
+  padding: 0;
+}
+.stock-list-head > span,
+.stock-row > span {
+  display: grid;
+  align-content: center;
+  min-width: 0;
+  padding: 8px 9px;
+  border-left: 1px solid var(--aq-border-subtle);
+}
+.stock-list-head > span:first-child,
+.stock-row > span:first-child {
+  border-left: 0;
+}
+.rank-policy {
+  margin: 0;
+}
+.symbol-head {
+  display: block;
+}
+.evidence-stack,
+.ma-guide {
+  padding: 0;
+}
+.ma-guide {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.ma-guide article:nth-child(3) {
+  border-top: 1px solid var(--aq-border);
+  border-left: 0;
+}
+.ma-guide article:nth-child(4) {
+  border-top: 1px solid var(--aq-border);
+}
+.market-workbench {
+  display: grid;
+  grid-template-columns: minmax(300px, 0.62fr) minmax(0, 2fr);
+  gap: 12px;
+  height: calc(100vh - 357px);
+  min-height: 560px;
+  max-height: 680px;
+}
+.market-ranking-rail,
+.market-research-stage,
+.market-research-stage > .heatmap-panel,
+.market-research-stage > .symbol-grid {
+  height: 100%;
+  min-height: 0;
+}
+.market-ranking-rail,
+.market-research-stage {
+  min-width: 0;
+}
+.market-research-stage > .heatmap-panel {
+  width: 100%;
+}
+.market-ranking-rail .stock-list {
+  --stock-columns: 48px minmax(92px, 0.78fr) minmax(142px, 1.22fr);
+}
+.market-ranking-rail .stock-row {
+  min-height: 72px;
+}
+.rank-evidence {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 8px;
+  min-width: 0;
+}
+.rank-evidence .change {
+  font-size: 12px;
+  font-weight: 800;
+}
+.volume-line {
+  display: grid;
+  grid-template-columns: minmax(24px, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+}
+.volume-line i {
+  display: block;
+  height: 5px;
+  background: var(--aq-text);
+}
+.stock-row.active .volume-line i {
+  background: var(--aq-primary);
+}
+.volume-line b {
+  color: var(--aq-primary);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.rank-evidence small {
+  grid-column: 1 / -1;
+  overflow: hidden;
+  color: var(--aq-text-muted);
+  font-size: 9px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.market-research-stage .symbol-grid {
+  grid-template-columns: minmax(260px, 0.7fr) minmax(0, 1.7fr);
+  gap: 12px;
+}
+.market-research-stage .symbol-grid > .panel {
+  height: 100%;
+  min-height: 0;
+}
+.market-research-stage .evidence-panel {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.market-research-stage .chart-panel,
+.market-research-stage .chart-panel :deep(.kline-shell) {
+  height: 100%;
+  min-height: 0;
 }
 </style>

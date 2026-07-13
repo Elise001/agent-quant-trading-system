@@ -1,7 +1,9 @@
+import hashlib
 import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 from typing import Any, ClassVar
 
 import httpx
@@ -9,11 +11,12 @@ import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel
 
-from app.schemas.agent_research import FollowUpResponse, StockResearchReport
+from app.schemas.agent_research import FollowUpResponse, ResearchHypothesisDraft, StockResearchReport
 
 STRUCTURED_SCHEMAS: dict[str, type[BaseModel]] = {
     "StockResearchReport": StockResearchReport,
     "FollowUpResponse": FollowUpResponse,
+    "ResearchHypothesisDraft": ResearchHypothesisDraft,
 }
 
 RESPONSE_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
@@ -133,14 +136,34 @@ class ModelRouter:
                 continue
             for attempt in range(max(config.max_retries, 1)):
                 try:
+                    started = perf_counter()
                     if config.wire_api == "responses":
-                        return await self._responses_completion(
+                        result = await self._responses_completion(
                             config,
                             prompt=prompt,
                             schema_name=schema_name,
                             context=context,
                         )
-                    return await self._chat_completion(config, prompt=prompt, schema_name=schema_name, context=context)
+                    else:
+                        result = await self._chat_completion(
+                            config,
+                            prompt=prompt,
+                            schema_name=schema_name,
+                            context=context,
+                        )
+                    result["model_trace"] = {
+                        "provider": config.provider,
+                        "model": config.model,
+                        "prompt_version": config.prompt_version,
+                        "input_hash": hashlib.sha256(
+                            json.dumps(context, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+                        ).hexdigest(),
+                        "latency_ms": int((perf_counter() - started) * 1000),
+                        "attempt": attempt + 1,
+                        "status": "COMPLETED",
+                        "fallback_chain": provider_errors,
+                    }
+                    return result
                 except Exception as exc:
                     last_error = exc
                     provider_errors.append(
@@ -179,7 +202,8 @@ class ModelRouter:
                 "role": "system",
                 "content": (
                     "你是本地量化辅助决策系统中的结构化分析 Agent。"
-                    "只输出 JSON，不输出 Markdown。可以给出交易决策枚举，但不得承诺收益或假设账户已自动下单。"
+                    "只输出 JSON，不输出 Markdown。禁止生成买卖指令、改变候选排序、仓位、目标价、止损、"
+                    "策略参数或晋级状态；本地确定性结论必须保持不变。"
                 ),
             },
             {
@@ -239,7 +263,8 @@ class ModelRouter:
                     "role": "system",
                     "content": (
                         "你是本地量化辅助决策系统中的结构化分析 Agent。"
-                        "只输出 JSON，不输出 Markdown。可以给出交易决策枚举，但不得承诺收益或假设账户已自动下单。"
+                        "只输出 JSON，不输出 Markdown。禁止生成买卖指令、改变候选排序、仓位、目标价、止损、"
+                        "策略参数或晋级状态；本地确定性结论必须保持不变。"
                     ),
                 },
                 {

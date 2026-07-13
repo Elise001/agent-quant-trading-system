@@ -27,6 +27,11 @@ class StrategyContext:
 
 
 @dataclass(frozen=True)
+class StrategyEvaluationOptions:
+    ignore_route_status: bool = False
+
+
+@dataclass(frozen=True)
 class StrategySignal:
     strategy_key: str
     strategy_version: str
@@ -149,18 +154,24 @@ class StrategyEngine:
         context: StrategyContext,
         include_shadow: bool = False,
         allowed_strategy_keys: set[str] | None = None,
+        ignore_route_status: bool = False,
     ) -> list[StrategySignal]:
         df = self._prepare(frame)
         if len(df) < self.minimum_bars:
             return []
         features = self._features(df)
         signals = []
-        for evaluation in self._evaluate(features, context):
+        options = StrategyEvaluationOptions(ignore_route_status=ignore_route_status)
+        for evaluation in self._evaluate(features, context, options=options):
             if allowed_strategy_keys is not None and evaluation.key not in allowed_strategy_keys:
                 continue
             if not evaluation.matched or evaluation.rule.status == "DISABLED":
                 continue
-            effective_status = self._effective_status(evaluation.rule, context)
+            effective_status = self._effective_status(
+                evaluation.rule,
+                context,
+                ignore_route_status=ignore_route_status,
+            )
             if effective_status == "DISABLED":
                 continue
             if effective_status == "SHADOW" and not include_shadow:
@@ -381,12 +392,19 @@ class StrategyEngine:
             "long_structure_ready": len(df) >= cfg.data.long_structure_bars,
         }
 
-    def _evaluate(self, features: dict[str, Any], context: StrategyContext) -> list[StrategyEvaluation]:
+    def _evaluate(
+        self,
+        features: dict[str, Any],
+        context: StrategyContext,
+        *,
+        options: StrategyEvaluationOptions | None = None,
+    ) -> list[StrategyEvaluation]:
+        options = options or StrategyEvaluationOptions()
         return [
             self._trend_evaluation(features, context),
             self._weak_support_reclaim_evaluation(features, context),
             self._repair_strong_lowvol_reclaim_evaluation(features, context),
-            self._defensive_replacement_evaluation(features, context),
+            self._defensive_replacement_evaluation(features, context, options=options),
         ]
 
     def _trend_evaluation(self, f: dict[str, Any], context: StrategyContext) -> StrategyEvaluation:
@@ -524,7 +542,14 @@ class StrategyEngine:
         )
         return StrategyEvaluation("REPAIR_STRONG_LOWVOL_RECLAIM", rule, (path,))
 
-    def _defensive_replacement_evaluation(self, f: dict[str, Any], context: StrategyContext) -> StrategyEvaluation:
+    def _defensive_replacement_evaluation(
+        self,
+        f: dict[str, Any],
+        context: StrategyContext,
+        *,
+        options: StrategyEvaluationOptions | None = None,
+    ) -> StrategyEvaluation:
+        options = options or StrategyEvaluationOptions()
         rule = self.profile.strategies["DEFENSIVE_REPLACEMENT"]
         breadth = context.market_breadth_60 if context.market_breadth_60 is not None else 0.0
         path = ConditionPath(
@@ -532,7 +557,11 @@ class StrategyEngine:
             label="弱市低波防守替代路径",
             mode="ALL",
             conditions=(
-                ConditionResult("WEAK_ROUTE", "当前路由处于弱市防守区", context.route_regime in rule.allowed_route_regimes),
+                ConditionResult(
+                    "WEAK_ROUTE",
+                    "当前路由处于弱市防守区",
+                    options.ignore_route_status or context.route_regime in rule.allowed_route_regimes,
+                ),
                 ConditionResult("WEAK_NOT_EXTREME", "弱市广度未进入极端冰点", breadth >= rule.minimum_market_breadth_60),
                 ConditionResult("ABOVE_MA20", "最新价站上二十日均线", f["close"] > f["ma20"]),
                 ConditionResult("RPS_FAST", "短周期相对强度达到防守替代门槛", context.rps_fast >= rule.minimum_rps_fast),
@@ -808,7 +837,15 @@ class StrategyEngine:
     def _lowvol_rank(self, context: StrategyContext) -> float:
         return float(getattr(context, "lowvol_rank", 1.0))
 
-    def _effective_status(self, rule: StrategyRuleConfig, context: StrategyContext) -> str:
+    def _effective_status(
+        self,
+        rule: StrategyRuleConfig,
+        context: StrategyContext,
+        *,
+        ignore_route_status: bool = False,
+    ) -> str:
+        if ignore_route_status:
+            return rule.status
         if context.route_regime in rule.allowed_route_regimes:
             return rule.status
         if context.route_regime in rule.shadow_route_regimes:

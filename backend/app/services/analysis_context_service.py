@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
+from threading import Lock
+from time import monotonic
 
 import pandas as pd
 from sqlalchemy import func, select
@@ -35,6 +37,32 @@ SECTOR_GROUP_RULES = (
     ("农业基础", ("农业", "种植", "养殖", "饲料", "渔业")),
 )
 
+_SHARED_CROSS_SECTION_TTL_SECONDS = 300.0
+_shared_cross_section_cache: dict[tuple, tuple[float, dict[str, dict[str, float]]]] = {}
+_shared_regime_cache: dict[tuple, tuple[float, str]] = {}
+_shared_route_cache: dict[tuple, tuple[float, dict]] = {}
+_shared_momentum_cache: dict[tuple, tuple[float, dict]] = {}
+_shared_cross_section_lock = Lock()
+
+
+def _read_shared(cache: dict, key: tuple | None):
+    if key is None:
+        return None
+    now = monotonic()
+    with _shared_cross_section_lock:
+        cached = cache.get(key)
+        if cached and cached[0] > now:
+            return cached[1]
+        cache.pop(key, None)
+    return None
+
+
+def _write_shared(cache: dict, key: tuple | None, value) -> None:
+    if key is None:
+        return
+    with _shared_cross_section_lock:
+        cache[key] = (monotonic() + _SHARED_CROSS_SECTION_TTL_SECONDS, value)
+
 
 class AnalysisContextService:
     """Build point-in-time strategy inputs shared by every decision path."""
@@ -47,6 +75,7 @@ class AnalysisContextService:
         self._cross_section_cache: dict[date, dict[str, dict[str, float]]] = {}
         self._regime_cache: dict[date, str] = {}
         self._route_cache: dict[date, dict] = {}
+        self._momentum_cache: dict[date, dict] = {}
         self._sector_cache: dict[tuple[date, str], SectorStateRecord | None] = {}
 
     def latest_signal_date(self, requested_date: date) -> date | None:
@@ -65,11 +94,19 @@ class AnalysisContextService:
     def strategy_context(self, symbol: str, sector: str | None, signal_date: date) -> StrategyContext:
         regime = self._regime_cache.get(signal_date)
         if regime is None:
-            regime = self.market.calculate(signal_date).regime
+            shared_key = self._recent_shared_key(signal_date, "regime")
+            regime = _read_shared(_shared_regime_cache, shared_key)
+            if regime is None:
+                regime = self.market.calculate(signal_date).regime
+                _write_shared(_shared_regime_cache, shared_key, regime)
             self._regime_cache[signal_date] = regime
         route = self._route_cache.get(signal_date)
         if route is None:
-            route = self.market.selection_route(signal_date)
+            shared_key = self._recent_shared_key(signal_date, "route")
+            route = _read_shared(_shared_route_cache, shared_key)
+            if route is None:
+                route = self.market.selection_route(signal_date)
+                _write_shared(_shared_route_cache, shared_key, route)
             self._route_cache[signal_date] = route
         market_momentum = self._market_momentum(signal_date, route.get("breadth_60"))
         cross_section = self.cross_section(signal_date).get(symbol)
@@ -130,6 +167,14 @@ class AnalysisContextService:
         )
 
     def _market_momentum(self, signal_date: date, current_breadth_60: float | None) -> dict:
+        cached = self._momentum_cache.get(signal_date)
+        if cached is not None:
+            return cached
+        shared_key = self._recent_shared_key(signal_date, "momentum", current_breadth_60)
+        shared = _read_shared(_shared_momentum_cache, shared_key)
+        if shared is not None:
+            self._momentum_cache[signal_date] = shared
+            return shared
         dates = list(
             self.db.scalars(
                 select(DailyBarRecord.trade_date)
@@ -159,10 +204,43 @@ class AnalysisContextService:
         breadth_delta = None
         if current_breadth_60 is not None and breadth_values:
             breadth_delta = float(current_breadth_60) - sum(breadth_values) / len(breadth_values)
-        return {
+        result = {
             "recent_risk_off_count_3d": risk_off_count,
             "breadth_60_delta_3d": breadth_delta,
         }
+        self._momentum_cache[signal_date] = result
+        _write_shared(_shared_momentum_cache, shared_key, result)
+        return result
+
+    def prewarm(self, signal_date: date) -> None:
+        self.cross_section(signal_date)
+        route = self._route_cache.get(signal_date)
+        if route is None:
+            shared_key = self._recent_shared_key(signal_date, "route")
+            route = _read_shared(_shared_route_cache, shared_key)
+            if route is None:
+                route = self.market.selection_route(signal_date)
+                _write_shared(_shared_route_cache, shared_key, route)
+            self._route_cache[signal_date] = route
+        regime = self._regime_cache.get(signal_date)
+        if regime is None:
+            shared_key = self._recent_shared_key(signal_date, "regime")
+            regime = _read_shared(_shared_regime_cache, shared_key)
+            if regime is None:
+                regime = self.market.calculate(signal_date).regime
+                _write_shared(_shared_regime_cache, shared_key, regime)
+            self._regime_cache[signal_date] = regime
+        self._market_momentum(signal_date, route.get("breadth_60"))
+
+    def _recent_shared_key(self, signal_date: date, *parts) -> tuple | None:
+        bind = self.db.get_bind()
+        if (
+            bind is None
+            or bind.dialect.name != "postgresql"
+            or not date.today() - timedelta(days=10) <= signal_date <= date.today()
+        ):
+            return None
+        return (id(bind), signal_date, *parts)
 
     @staticmethod
     def _sector_group(sector: str | None) -> str | None:
@@ -182,6 +260,31 @@ class AnalysisContextService:
         if signal_date in self._cross_section_cache:
             return self._cross_section_cache[signal_date]
         relative = self.profile.relative_strength
+        shared_key = self._recent_shared_key(
+            signal_date,
+            "cross-section",
+            relative.fast_window,
+            relative.slow_window,
+        )
+        if shared_key is not None:
+            now = monotonic()
+            with _shared_cross_section_lock:
+                cached = _shared_cross_section_cache.get(shared_key)
+                if cached and cached[0] > now:
+                    self._cross_section_cache[signal_date] = cached[1]
+                    return cached[1]
+
+        def remember(result: dict[str, dict[str, float]]) -> dict[str, dict[str, float]]:
+            self._cross_section_cache[signal_date] = result
+            if shared_key is not None:
+                expires_at = monotonic() + _SHARED_CROSS_SECTION_TTL_SECONDS
+                with _shared_cross_section_lock:
+                    expired = [key for key, value in _shared_cross_section_cache.items() if value[0] <= monotonic()]
+                    for key in expired:
+                        _shared_cross_section_cache.pop(key, None)
+                    _shared_cross_section_cache[shared_key] = (expires_at, result)
+            return result
+
         maximum_window = max(relative.fast_window, relative.slow_window)
         dates = list(
             self.db.scalars(
@@ -196,8 +299,7 @@ class AnalysisContextService:
             ).all()
         )
         if len(dates) <= maximum_window:
-            self._cross_section_cache[signal_date] = {}
-            return {}
+            return remember({})
         earliest = dates[maximum_window]
         rows = self.db.execute(
             select(
@@ -214,8 +316,7 @@ class AnalysisContextService:
         ).all()
         frame = pd.DataFrame(rows, columns=["symbol", "trade_date", "close"])
         if frame.empty:
-            self._cross_section_cache[signal_date] = {}
-            return {}
+            return remember({})
         returns: list[dict[str, float | str]] = []
         for symbol, group in frame.groupby("symbol", sort=False):
             symbol_frame = group.sort_values("trade_date").drop_duplicates("trade_date", keep="last")
@@ -234,8 +335,7 @@ class AnalysisContextService:
             )
         ranked = pd.DataFrame(returns)
         if ranked.empty:
-            self._cross_section_cache[signal_date] = {}
-            return {}
+            return remember({})
         ranked["rps_fast"] = ranked["fast_return"].rank(method="average", pct=True) * 100
         ranked["rps_slow"] = ranked["slow_return"].rank(method="average", pct=True) * 100
         ranked["lowvol_rank"] = ranked["vol20"].rank(method="average", pct=True, ascending=False)
@@ -247,5 +347,4 @@ class AnalysisContextService:
             }
             for row in ranked.itertuples()
         }
-        self._cross_section_cache[signal_date] = result
-        return result
+        return remember(result)

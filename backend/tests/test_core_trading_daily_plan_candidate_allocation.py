@@ -218,6 +218,7 @@ def test_daily_plan_research_combo_allocation_experiment_marks_replacement_slots
     result = service.research_combo_allocation_experiment(
         start=signal_date,
         end=signal_date + timedelta(days=5),
+        total_limit=4,
     )
 
     variants = {item["name"]: item for item in result["variants"]}
@@ -429,6 +430,7 @@ def test_daily_plan_candidate_allocation_experiment_compares_cash_and_active_leg
     result = service.research_combo_candidate_allocation_experiment(
         start=signal_date,
         end=signal_date + timedelta(days=1),
+        total_limit=4,
     )
 
     assert result["decision"]["status"] == "CANDIDATE_ALLOCATION_READY_FOR_DAILY_PLAN_TRIAL"

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import date
+from html import unescape
 from typing import Any
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 import yaml
 from sqlalchemy import select
@@ -24,8 +28,21 @@ class BasicSymbolInitResult:
     seed_version: str | None
 
 
+@dataclass
+class DelistedSymbolImportResult:
+    fetched: int
+    upserted: int
+    created: int
+    updated: int
+    exchanges: dict[str, int]
+
+
 class BasicSymbolInitializer:
     source_name = "BAOSTOCK_ALL_STOCK"
+    sse_delisted_url = "https://query.sse.com.cn/commonQuery.do"
+    sse_delisted_page = "https://www.sse.com.cn/assortment/stock/list/delisting/"
+    szse_delisted_url = "https://www.szse.cn/api/report/ShowReport/data"
+    szse_delisted_page = "https://www.szse.cn/market/stock/suspend/index.html"
 
     def __init__(self, db: Session, *, seed_payload: dict[str, Any] | None = None):
         self.db = db
@@ -87,6 +104,210 @@ class BasicSymbolInitializer:
             upserted += 1
         self.db.commit()
         return BasicSymbolInitResult(len(rows), upserted, delisted, missing_industry_board, missing_theme, seed_version)
+
+    def sync_delisted_from_exchanges(
+        self,
+        *,
+        sse_rows: list[dict[str, Any]] | None = None,
+        szse_rows: list[dict[str, Any]] | None = None,
+    ) -> DelistedSymbolImportResult:
+        """One-time point-in-time universe repair from official exchange lists."""
+
+        fetched_sse = self._fetch_sse_delisted() if sse_rows is None else sse_rows
+        fetched_szse = self._fetch_szse_delisted() if szse_rows is None else szse_rows
+        normalized = [
+            *[self._normalize_sse_delisted(row) for row in fetched_sse],
+            *[self._normalize_szse_delisted(row) for row in fetched_szse],
+        ]
+        rows = [row for row in normalized if row is not None]
+        if not rows:
+            raise RuntimeError("Official exchange delisted-symbol sources returned no main-board A-share rows")
+        by_symbol = {row["symbol"]: row for row in rows}
+        existing = {
+            row.symbol: row
+            for row in self.db.scalars(
+                select(SymbolUniverseRecord).where(SymbolUniverseRecord.symbol.in_(sorted(by_symbol)))
+            ).all()
+        }
+        created = updated = 0
+        imported_at = beijing_now()
+        for symbol, payload in sorted(by_symbol.items()):
+            record = existing.get(symbol)
+            if record is None:
+                record = SymbolUniverseRecord(
+                    symbol=symbol,
+                    asset_type=AssetType.A_SHARE.value,
+                    source=payload["source"],
+                    metadata_json={},
+                )
+                self.db.add(record)
+                created += 1
+            else:
+                updated += 1
+            record.name = payload["name"] or record.name
+            record.exchange = payload["exchange"]
+            record.listed_status = "DELISTED"
+            record.ts_code = f"{symbol}.{payload['exchange']}"
+            record.market = "主板"
+            record.list_date = payload["listed_on"].isoformat()
+            record.listed_on = payload["listed_on"]
+            record.delisted_on = payload["delisted_on"]
+            record.source = payload["source"]
+            record.metadata_json = {
+                **(record.metadata_json or {}),
+                "delisted_offline_import": {
+                    "source_page": payload["source_page"],
+                    "source_api": payload["source_api"],
+                    "exchange": payload["exchange"],
+                    "imported_at": imported_at.isoformat(),
+                    "raw": payload["raw"],
+                },
+            }
+            record.updated_at = imported_at
+        self.db.commit()
+        return DelistedSymbolImportResult(
+            fetched=len(fetched_sse) + len(fetched_szse),
+            upserted=len(by_symbol),
+            created=created,
+            updated=updated,
+            exchanges={
+                "SSE": sum(row["exchange"] == "SH" for row in by_symbol.values()),
+                "SZSE": sum(row["exchange"] == "SZ" for row in by_symbol.values()),
+            },
+        )
+
+    def _fetch_sse_delisted(self) -> list[dict[str, Any]]:
+        params = {
+            "sqlId": "COMMON_SSE_CP_GPJCTPZ_GPLB_GP_L",
+            "isPagination": "true",
+            "STOCK_CODE": "",
+            "CSRC_CODE": "",
+            "REG_PROVINCE": "",
+            "STOCK_TYPE": "1",
+            "COMPANY_STATUS": "3",
+            "type": "inParams",
+            "pageHelp.cacheSize": "1",
+            "pageHelp.beginPage": "1",
+            "pageHelp.pageSize": "500",
+            "pageHelp.pageNo": "1",
+            "jsonCallBack": "exchangeDelistedCallback",
+        }
+        text = self._http_text(
+            f"{self.sse_delisted_url}?{urlencode(params)}",
+            referer=self.sse_delisted_page,
+        )
+        start, end = text.find("("), text.rfind(")")
+        if start < 0 or end <= start:
+            raise RuntimeError("SSE delisted-symbol response is not valid JSONP")
+        payload = json.loads(text[start + 1 : end])
+        return list(payload.get("result") or [])
+
+    def _fetch_szse_delisted(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        page_no, page_count = 1, 1
+        while page_no <= page_count:
+            params = {
+                "SHOWTYPE": "JSON",
+                "CATALOGID": "1793_ssgs",
+                "TABKEY": "tab2",
+                "PAGENO": str(page_no),
+                "selectModule": "main",
+            }
+            payload = json.loads(
+                self._http_text(
+                    f"{self.szse_delisted_url}?{urlencode(params)}",
+                    referer=self.szse_delisted_page,
+                )
+            )
+            report = next(
+                (item for item in payload if (item.get("metadata") or {}).get("tabkey") == "tab2"),
+                None,
+            )
+            if report is None:
+                raise RuntimeError("SZSE delisted-symbol response does not contain tab2")
+            metadata = report.get("metadata") or {}
+            page_count = max(1, int(metadata.get("pagecount") or 1))
+            rows.extend(report.get("data") or [])
+            page_no += 1
+        return rows
+
+    def _normalize_sse_delisted(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        symbol = str(row.get("A_STOCK_CODE") or "").strip()
+        if not symbol.startswith(("600", "601", "603", "605")):
+            return None
+        name = str(row.get("SEC_NAME_CN") or "").strip()
+        if not name or name == "-":
+            name = str(row.get("COMPANY_ABBR") or "").strip()
+        return self._delisted_payload(
+            symbol=symbol,
+            name=name,
+            listed_on=row.get("LIST_DATE"),
+            delisted_on=row.get("DELIST_DATE"),
+            exchange="SH",
+            source="SSE_DELISTED_OFFLINE",
+            source_page=self.sse_delisted_page,
+            source_api=self.sse_delisted_url,
+            raw=row,
+        )
+
+    def _normalize_szse_delisted(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        symbol = str(row.get("zqdm") or "").strip()
+        if not symbol.startswith(("000", "001", "002")):
+            return None
+        return self._delisted_payload(
+            symbol=symbol,
+            name=unescape(str(row.get("zqjc") or "")).replace("\xa0", " "),
+            listed_on=row.get("ssrq"),
+            delisted_on=row.get("zzrq"),
+            exchange="SZ",
+            source="SZSE_DELISTED_OFFLINE",
+            source_page=self.szse_delisted_page,
+            source_api=self.szse_delisted_url,
+            raw=row,
+        )
+
+    def _delisted_payload(
+        self,
+        *,
+        symbol: str,
+        name: Any,
+        listed_on: Any,
+        delisted_on: Any,
+        exchange: str,
+        source: str,
+        source_page: str,
+        source_api: str,
+        raw: dict[str, Any],
+    ) -> dict[str, Any]:
+        listed_date = self._date(listed_on)
+        delisted_date = self._date(delisted_on)
+        if listed_date is None or delisted_date is None:
+            raise RuntimeError(f"Official delisted-symbol row has an invalid date: {exchange}.{symbol}")
+        return {
+            "symbol": symbol,
+            "name": self._text(name),
+            "listed_on": listed_date,
+            "delisted_on": delisted_date,
+            "exchange": exchange,
+            "source": source,
+            "source_page": source_page,
+            "source_api": source_api,
+            "raw": self._json_safe_record(raw),
+        }
+
+    @staticmethod
+    def _http_text(url: str, *, referer: str) -> str:
+        request = Request(
+            url,
+            headers={
+                "Accept": "application/json,text/javascript,*/*;q=0.01",
+                "Referer": referer,
+                "User-Agent": "Mozilla/5.0 AgentQuantTradingSystem/1.0",
+                "X-Requested-With": "XMLHttpRequest",
+            },
+        )
+        with urlopen(request, timeout=30) as response:
+            return response.read().decode("utf-8")
 
     def _fetch_baostock_symbols(self) -> list[dict[str, Any]]:
         import baostock as bs

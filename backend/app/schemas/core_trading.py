@@ -46,5 +46,5 @@ class DeepAnalysisQuestionRequest(ContractModel):
     question: str = Field(min_length=2, max_length=1000)
 
 
-class EventRefreshRequest(ContractModel):
-    limit_per_source: int = Field(default=8, ge=1, le=30)
+class ThemeRefreshRequest(ContractModel):
+    limit_per_theme: int = Field(default=5, ge=1, le=20)

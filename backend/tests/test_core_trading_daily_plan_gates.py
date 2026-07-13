@@ -3,9 +3,18 @@ from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import pandas as pd
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
-from app.db.models import DailyBarRecord, DailyPlanRunRecord, SymbolUniverseRecord, TradeThesisRecord
+from app.db.models import (
+    DailyBarRecord,
+    DailyPlanComboRunRecord,
+    DailyPlanRunRecord,
+    StrategyComboComponentRecord,
+    StrategyComboRecord,
+    SymbolUniverseRecord,
+    TradeThesisRecord,
+)
+from app.services.combo_execution_engine import ComboExecutionEngine
 from app.services.daily_plan_service import DailyPlanService
 from app.services.review_service import ReviewService
 from tests.core_trading_helpers import thesis
@@ -97,7 +106,7 @@ def patch_basic_scan_dependencies(service: DailyPlanService, monkeypatch, signal
     )
     monkeypatch.setattr(service.market, "calculate", lambda _date: SimpleNamespace(regime="NEUTRAL", evidence_json={}))
     monkeypatch.setattr(service.market, "selection_route", lambda _date: {"route_regime": "WEAK"})
-    monkeypatch.setattr(service.news, "selection_adjustments", lambda _symbols: {})
+    monkeypatch.setattr(service.themes, "selection_adjustments", lambda _symbols: {})
     monkeypatch.setattr(
         service,
         "_prefilter_symbols_for_production",
@@ -111,6 +120,25 @@ def patch_basic_scan_dependencies(service: DailyPlanService, monkeypatch, signal
         "_supplement_sector_route_research_symbols",
         lambda symbols, source_symbols, **_kwargs: (symbols, {"enabled": False}),
     )
+
+
+def ensure_combo_schema(db) -> None:
+    for table in (
+        StrategyComboRecord.__table__,
+        StrategyComboComponentRecord.__table__,
+        DailyPlanComboRunRecord.__table__,
+    ):
+        table.create(bind=db.get_bind(), checkfirst=True)
+    for column, ddl in {
+        "candidate_layer": "VARCHAR(32)",
+        "execution_combo_key": "VARCHAR(128)",
+        "execution_combo_version": "VARCHAR(32)",
+        "component_strategy_key": "VARCHAR(64)",
+        "component_role": "VARCHAR(64)",
+        "selection_policy": "VARCHAR(64)",
+        "selection_rank": "INTEGER",
+    }.items():
+        db.execute(text(f"ALTER TABLE trade_theses ADD COLUMN IF NOT EXISTS {column} {ddl}"))
 
 
 def test_daily_plan_quality_gate_blocks_capital_failed_strategy(db):
@@ -244,7 +272,7 @@ def test_daily_plan_success_clears_previous_error_message(db, monkeypatch):
     monkeypatch.setattr(service, "_recent_daily_plan_check", lambda _date: {"status": "READY"})
     monkeypatch.setattr(service, "_prepare_history_backfill", lambda: {"status": "READY"})
     monkeypatch.setattr(ReviewService, "mature", lambda _self, _date, **_kwargs: {"updated": 0, "mature": 0})
-    monkeypatch.setattr(service.news, "refresh", lambda: {"created": 0, "failed": 0})
+    monkeypatch.setattr(service.themes, "refresh", lambda: {"created": 0, "failed": 0})
     monkeypatch.setattr(service.contexts, "latest_signal_date", lambda _date: date(2098, 1, 31))
     monkeypatch.setattr(
         service.market,
@@ -280,7 +308,7 @@ def test_daily_plan_recomputes_report_after_backfill_changes(monkeypatch, db):
     monkeypatch.setattr(service.data, "backfill", lambda **_: {"completed": 0, "failed": 0, "inserted": 1})
     monkeypatch.setattr(service.data, "coverage", lambda: {"gte_120": 0, "gte_320": 0})
     monkeypatch.setattr(ReviewService, "mature", lambda self, trade_date, **_kwargs: {"mature": 0, "updated": 0})
-    monkeypatch.setattr(service.news, "refresh", lambda limit_per_source=5: {"created": 0, "failed": 0, "summary": {}})
+    monkeypatch.setattr(service.themes, "refresh", lambda limit_per_theme=5: {"created": 0, "failed": 0, "summary": {}})
     monkeypatch.setattr(service.portfolio, "refresh_actions", lambda trade_date: [])
 
     def fake_scan(run, signal_date, **_kwargs):
@@ -309,6 +337,7 @@ def test_daily_plan_recomputes_report_after_backfill_changes(monkeypatch, db):
 
 
 def test_daily_plan_quality_gate_blocks_failed_walk_forward_strategy(db, monkeypatch):
+    ensure_combo_schema(db)
     service = DailyPlanService(db)
     signal_date = date(2098, 3, 1)
     run = DailyPlanRunRecord(
@@ -377,6 +406,140 @@ def test_daily_plan_quality_gate_blocks_failed_walk_forward_strategy(db, monkeyp
     assert db.scalar(select(func.count(TradeThesisRecord.id)).where(TradeThesisRecord.symbol == "009940")) == 0
 
 
+def test_combo_execution_seed_and_candidate_layers(db):
+    ensure_combo_schema(db)
+    service = DailyPlanService(db)
+    combo_engine = ComboExecutionEngine(db)
+    combo_plan = combo_engine.execution_plan(
+        signal_date=date(2026, 7, 6),
+        route={"route_regime": "WEAK"},
+        market_regime="CRASH",
+        market_blocked_for_formal_trading=True,
+    )
+    combo = db.scalar(select(StrategyComboRecord))
+    components = db.scalars(select(StrategyComboComponentRecord)).all()
+
+    assert combo.combo_key == ComboExecutionEngine.CURRENT_COMBO_KEY
+    assert combo.metrics_json["sample_count"] == 163
+    assert len(components) == 4
+    assert combo.policy_json["component_count_fixed"] is False
+    assert combo.policy_json["evolution_policy"]["mode"] == "EVIDENCE_DRIVEN_DYNAMIC_COMBO_EVOLUTION"
+    assert combo.policy_json["next_iteration_cycle"]["status"] == "READY_FOR_NEXT_RESEARCH_ITERATION"
+    successor = combo.policy_json["research_successor_candidates"][0]
+    assert successor["candidate_key"] == "trend_ex_cyclical_combo_local_new_context_172_100_v1"
+    assert successor["metrics"]["sample_count"] == 172
+    assert successor["switches_daily_plan_current"] is False
+    assert combo.policy_json["version_lineage"]["active_successor_candidate"] == successor["candidate_key"]
+    assert combo.policy_json["successor_promotion_gate"]["promotion_ready"] is False
+    assert combo.policy_json["successor_promotion_gate"]["passed_gate_count"] == 2
+    exit_actions = {
+        item["component_key"]: item
+        for item in combo.policy_json["component_exit_plan"]["actions"]
+    }
+    assert combo.policy_json["component_exit_plan"]["pending_exit_count"] == 2
+    assert exit_actions["REPAIR_STRONG_LOWVOL_RECLAIM"]["exit_state"] == (
+        "REPLACE_OR_DOWNGRADE_ON_NEXT_FAILED_LEFT_TAIL_REVIEW"
+    )
+    assert exit_actions["DEFENSIVE_REPLACEMENT"]["exit_state"] == "DOWNGRADE_OR_DELETE_ON_NEXT_FAILED_CASH_COMPARISON"
+    assert combo_plan["evolution_policy"]["decision_unit"] == "COMBO_LEVEL_MARGINAL_CONTRIBUTION"
+    assert combo_plan["iteration_loop"]["status"] == "ACTIVE_RESEARCH_LOOP"
+    assert combo_plan["research_successor_candidates"][0]["passes_163_93_baseline_gate"] is True
+    assert combo_plan["research_successor_candidates"][0]["passes_pit_roe_gate"] is False
+    assert combo_plan["version_lineage"]["versions"][0]["stage"] == "CURRENT_BASELINE"
+    assert combo_plan["successor_promotion_gate"]["gate_items"][2]["key"] == "pit_roe_reference_gate"
+    assert combo_plan["successor_promotion_gate"]["gate_items"][2]["passed"] is False
+    assert combo_plan["component_exit_plan"]["pending_exit_count"] == 2
+    assert combo_plan["next_iteration_cycle"]["queue"][0]["component_key"] == "LOCAL_NEW_CONTEXT_SOURCE"
+    assert combo_plan["next_iteration_cycle"]["queue"][0]["top_visible_guard_candidate"]["rule_key"] == "regime==RISK_ON"
+    assert combo_plan["next_iteration_cycle"]["queue"][0]["top_visible_guard_candidate"]["retained_new_row_count"] == 8
+    assert combo_plan["next_iteration_cycle"]["queue"][0]["failure_action"] == (
+        "RUN_VISIBLE_GUARD_REPLAY_OR_PIVOT_TO_NEW_SOURCE_IF_SAMPLE_DATE_GATES_BREAK"
+    )
+    assert combo_plan["next_iteration_cycle"]["queue"][0]["safe_to_trade"] is False
+    assert combo_plan["next_iteration_cycle"]["queue"][0]["switches_daily_plan_current"] is False
+    assert combo_plan["component_by_key"]["DEFENSIVE_REPLACEMENT"]["evolution_tier"] == "OBSERVATION_VALIDATION"
+    tiers = {item["evolution_tier"] for item in combo_plan["component_registry"]}
+    assert {"FORMAL_CANDIDATE", "OBSERVATION_VALIDATION", "REPLACEMENT_CANDIDATE", "ARCHIVED_STOP_REPAIR"} <= tiers
+    assert combo_plan["formal_recommender"]["key"] == ComboExecutionEngine.CURRENT_COMBO_KEY
+    assert combo_plan["formal_strategy_keys"] == []
+    assert combo_plan["formal_component_keys"] == []
+    assert combo_plan["baseline_component_input_keys"] == ["TREND_PULLBACK", "WEAK_SUPPORT_RECLAIM"]
+    assert combo_plan["formal_execution_spec"]["input_time_rule"] == "SIGNAL_DATE_VISIBLE_ONLY"
+    assert set(combo_plan["component_strategy_keys"]) == {
+        "DEFENSIVE_REPLACEMENT",
+        "REPAIR_STRONG_LOWVOL_RECLAIM",
+        "TREND_PULLBACK",
+        "WEAK_SUPPORT_RECLAIM",
+    }
+
+    plan_trade_date = date(2099, 7, 7)
+    signal_date = date(2099, 7, 6)
+    run = DailyPlanRunRecord(
+        run_id="combo-layer-run",
+        trade_date=plan_trade_date,
+        status="COMPLETED",
+        completed_steps_json=[],
+        summary_json={"signal_date": signal_date.isoformat(), "execution_combo": combo_plan},
+    )
+    db.add(run)
+    db.add(
+        TradeThesisRecord(
+            thesis_id="combo-layer-thesis",
+            symbol="001965",
+            name="招商公路",
+            sector="公用运输",
+            origin="DAILY_PLAN",
+            strategy_key="DEFENSIVE_REPLACEMENT",
+            strategy_version="2026.10",
+            strategy_family="DEFENSIVE_REPLACEMENT",
+            candidate_layer="OBSERVATION",
+            execution_combo_key=ComboExecutionEngine.CURRENT_COMBO_KEY,
+            execution_combo_version=ComboExecutionEngine.CURRENT_COMBO_VERSION,
+            component_strategy_key="DEFENSIVE_REPLACEMENT",
+            component_role="DEFENSIVE_OBSERVATION",
+            selection_policy="CURRENT_MAIN_COMBO_COMPONENT_QUALITY_RANKING",
+            selection_rank=1,
+            route_regime="WEAK",
+            signal_date=signal_date,
+            status="TRIGGERABLE",
+            score=110,
+            reference_price=10,
+            entry_low=9.8,
+            entry_high=10.1,
+            stop_loss=9,
+            take_profit_1=11,
+            max_holding_days=15,
+            valid_until=date(2099, 7, 14),
+            reasons_json=[],
+            counter_evidence_json=[],
+            features_json={"recommendation_tier": "RESEARCH_TRIAL"},
+        )
+    )
+    db.flush()
+
+    combo_engine.upsert_daily_plan_combo_run(
+        daily_plan_run_id=run.run_id,
+        execution_plan=combo_plan,
+        formal_count=0,
+        observation_count=1,
+        decision={"risk_off_formal_blocked": True},
+    )
+    combo_run = db.scalar(
+        select(DailyPlanComboRunRecord).where(DailyPlanComboRunRecord.daily_plan_run_id == run.run_id)
+    )
+    plan = service.get(plan_trade_date)
+
+    assert combo_run.formal_count == 0
+    assert combo_run.observation_count == 1
+    assert plan["execution_combo"]["combo_key"] == ComboExecutionEngine.CURRENT_COMBO_KEY
+    assert plan["candidate_layers"]["formal"]["count"] == 0
+    assert plan["candidate_layers"]["observation"]["count"] == 1
+    row = plan["candidate_layers"]["observation"]["items"][0]
+    assert row["candidate_layer"] == "OBSERVATION"
+    assert row["execution_combo_name"] == "当前主策略组合"
+    assert row["component_strategy_name"] == "弱市低波防守替代"
+
+
 def test_daily_plan_scan_uses_production_prefilter_before_context_build(db, monkeypatch):
     service = DailyPlanService(db)
     signal_date = date(2098, 3, 8)
@@ -393,7 +556,7 @@ def test_daily_plan_scan_uses_production_prefilter_before_context_build(db, monk
     patch_universe_query(service, monkeypatch, [kept, rejected])
     monkeypatch.setattr(service.market, "calculate", lambda _date: SimpleNamespace(regime="NEUTRAL", evidence_json={}))
     monkeypatch.setattr(service.market, "selection_route", lambda _date: {"route_regime": "WEAK"})
-    monkeypatch.setattr(service.news, "selection_adjustments", lambda _symbols: {})
+    monkeypatch.setattr(service.themes, "selection_adjustments", lambda _symbols: {})
     monkeypatch.setattr(service, "_strategy_quality_gates", lambda: {"WEAK_SUPPORT_RECLAIM": {}})
     monkeypatch.setattr(service, "_passes_strategy_quality_gate", lambda _gate: True)
     monkeypatch.setattr(
@@ -560,16 +723,16 @@ def test_daily_plan_quality_gate_routes_insufficient_replay_strategy_to_research
 
     row = db.scalar(select(TradeThesisRecord).where(TradeThesisRecord.symbol == "009941"))
     assert run.summary_json["scan"]["selected"] == 1
-    assert run.summary_json["scan"]["research_recommendations"] == 1
-    assert "WEAK_SUPPORT_RECLAIM" in run.summary_json["scan"]["research_recommendation_keys"]
+    assert run.summary_json["scan"]["production_recommendations"] == 1
+    assert run.summary_json["scan"]["production_strategy_keys"] == [ComboExecutionEngine.CURRENT_COMBO_KEY]
     assert row is not None
     assert row.origin == "DAILY_PLAN"
     assert row.status == "WAITING"
-    assert row.features_json["recommendation_tier"] == "RESEARCH_TRIAL"
-    assert row.features_json["forward_validation_eligible"] is False
-    assert row.features_json["forward_validation_source"] == "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY"
-    assert row.features_json["forward_validation_base_source"] == "HISTORICAL_PLAN_REPLAY"
-    assert row.features_json["forward_validation_base_eligible"] is False
+    assert row.strategy_key == ComboExecutionEngine.CURRENT_COMBO_KEY
+    assert row.component_strategy_key == "WEAK_SUPPORT_RECLAIM"
+    assert row.candidate_layer == "FORMAL"
+    assert row.features_json["recommendation_tier"] == "PRODUCTION"
+    assert row.features_json["execution_spec_version"] == ComboExecutionEngine.FORMAL_EXECUTION_SPEC_VERSION
 
 
 def test_daily_plan_research_trial_live_plan_source_remains_distinct(db, monkeypatch):
@@ -616,10 +779,10 @@ def test_daily_plan_research_trial_live_plan_source_remains_distinct(db, monkeyp
 
     row = db.scalar(select(TradeThesisRecord).where(TradeThesisRecord.symbol == "009940"))
     assert row is not None
-    assert row.features_json["recommendation_tier"] == "RESEARCH_TRIAL"
-    assert row.features_json["forward_validation_source"] == "DAILY_PLAN_RESEARCH_TRIAL"
-    assert row.features_json["forward_validation_base_source"] == "LIVE_DAILY_PLAN"
-    assert row.features_json["forward_validation_base_eligible"] is True
+    assert row.strategy_key == ComboExecutionEngine.CURRENT_COMBO_KEY
+    assert row.component_strategy_key == "WEAK_SUPPORT_RECLAIM"
+    assert row.candidate_layer == "FORMAL"
+    assert row.features_json["recommendation_tier"] == "PRODUCTION"
 
 
 def test_daily_plan_get_exposes_research_trial_recommendation_for_regime_combo(db):
@@ -717,10 +880,12 @@ def test_daily_plan_quality_gate_routes_pending_walk_forward_strategy_to_researc
 
     row = db.scalar(select(TradeThesisRecord).where(TradeThesisRecord.symbol == "009942"))
     assert run.summary_json["scan"]["selected"] == 1
-    assert run.summary_json["scan"]["research_recommendations"] == 1
+    assert run.summary_json["scan"]["production_recommendations"] == 1
     assert row is not None
-    assert row.features_json["recommendation_tier"] == "RESEARCH_TRIAL"
-    assert row.features_json["forward_validation_eligible"] is False
+    assert row.strategy_key == ComboExecutionEngine.CURRENT_COMBO_KEY
+    assert row.component_strategy_key == "WEAK_SUPPORT_RECLAIM"
+    assert row.candidate_layer == "FORMAL"
+    assert row.features_json["recommendation_tier"] == "PRODUCTION"
 
 
 def test_market_gate_cancels_unconfirmed_recommendation(db):
@@ -756,7 +921,7 @@ def test_cancelled_thesis_is_not_counted_as_active_recommendation(db):
     assert len(result["inactive_recommendations"]) == 1
 
 
-def test_daily_plan_crash_keeps_research_scan_but_blocks_formal_trading(db, monkeypatch):
+def test_daily_plan_components_remain_observation_inputs_in_crash(db, monkeypatch):
     service = DailyPlanService(db)
     signal_date = date(2098, 3, 6)
     run = DailyPlanRunRecord(
@@ -798,7 +963,7 @@ def test_daily_plan_crash_keeps_research_scan_but_blocks_formal_trading(db, monk
         ),
     )
     monkeypatch.setattr(service.market, "selection_route", lambda _date: {"route_regime": "WEAK", "breadth_60": 0.25})
-    monkeypatch.setattr(service.news, "selection_adjustments", lambda _symbols: {})
+    monkeypatch.setattr(service.themes, "selection_adjustments", lambda _symbols: {})
     monkeypatch.setattr(
         service,
         "_prefilter_symbols_for_production",
@@ -818,31 +983,39 @@ def test_daily_plan_crash_keeps_research_scan_but_blocks_formal_trading(db, monk
         lambda: {
             "WEAK_SUPPORT_RECLAIM": {
                 "strategy_status": "ACTIVE",
-                "walk_forward_status": "MANUAL_REVIEW_REQUIRED",
+                "walk_forward_status": "PASSED",
                 "shadow_gate": "PASSED",
-                "capital_gate_status": "CAPITAL_SAMPLE_PENDING",
-                "recent_capital_gate_status": "CAPITAL_SAMPLE_PENDING",
+                "capital_gate_status": "PASSED",
+                "recent_capital_gate_status": "PASSED",
             }
         },
     )
-    monkeypatch.setattr(service.engine, "analyze", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(service.engine, "analyze", lambda *_args, **_kwargs: [weak_signal(service, signal_date)])
 
     service._scan(run, signal_date)
 
     rows = db.scalars(select(TradeThesisRecord).where(TradeThesisRecord.symbol == "009946")).all()
     scan = run.summary_json["scan"]
-    assert scan["market_research_only"] is True
-    assert scan["market_block_reason"] == "CRASH"
-    assert scan["formal_trading_blocked"] is True
-    assert scan["production_strategy_keys"] == []
-    assert scan["production_recommendations"] == 0
-    assert scan["research_fallback_used"] is True
+    assert scan["market_research_only"] is False
+    assert scan["market_status_diagnostic_only"] is True
+    assert scan["route_status_diagnostic_only"] is True
+    assert scan["market_block_reason"] is None
+    assert scan["formal_trading_blocked"] is False
+    assert scan["production_strategy_keys"] == [ComboExecutionEngine.CURRENT_COMBO_KEY]
+    assert scan["formal_recommender"]["key"] == ComboExecutionEngine.CURRENT_COMBO_KEY
+    assert scan["formal_component_keys"] == []
+    assert scan["production_recommendations"] == 1
+    assert scan["candidate_layers"]["formal"]["count"] == 1
+    assert scan["candidate_layers"]["observation"]["count"] == 0
+    assert scan["research_fallback_used"] is False
     assert scan["selected"] == 1
-    assert scan["strategy_combo"]["market_blocked"] is True
+    assert scan["strategy_combo"]["market_blocked"] is False
     assert scan["block_stage"] != "MARKET_GATE"
     assert len(rows) == 1
-    assert rows[0].features_json["recommendation_tier"] == "RESEARCH_TRIAL"
-    assert rows[0].features_json["forward_validation_eligible"] is False
+    assert rows[0].strategy_key == ComboExecutionEngine.CURRENT_COMBO_KEY
+    assert rows[0].component_strategy_key == "WEAK_SUPPORT_RECLAIM"
+    assert rows[0].candidate_layer == "FORMAL"
+    assert rows[0].features_json["recommendation_tier"] == "PRODUCTION"
 
 
 def test_daily_plan_repair_route_scans_when_production_sleeve_is_ready(db, monkeypatch):
@@ -858,7 +1031,7 @@ def test_daily_plan_repair_route_scans_when_production_sleeve_is_ready(db, monke
     db.add(run)
     universe = SimpleNamespace(symbol="009957", name="修复正式候选", industry_board="元器件")
     patch_universe_query(service, monkeypatch, [universe])
-    monkeypatch.setattr(service.news, "selection_adjustments", lambda _symbols: {})
+    monkeypatch.setattr(service.themes, "selection_adjustments", lambda _symbols: {})
     monkeypatch.setattr(
         service.market,
         "calculate",
@@ -938,10 +1111,17 @@ def test_daily_plan_repair_route_scans_when_production_sleeve_is_ready(db, monke
     assert scan["selected"] == 1
     assert scan["block_stage"] == "STRATEGY_FILTER"
     assert scan["primary_reason"] == "候选已生成"
-    assert scan["production_strategy_keys"] == ["REPAIR_STRONG_LOWVOL_RECLAIM"]
+    assert scan["production_strategy_keys"] == []
+    assert {
+        "DEFENSIVE_REPLACEMENT",
+        "REPAIR_STRONG_LOWVOL_RECLAIM",
+    } <= set(scan["research_recommendation_keys"])
+    assert scan["candidate_layers"]["formal"]["count"] == 0
+    assert scan["candidate_layers"]["observation"]["count"] == 1
     combo_by_role = {item["role"]: item for item in scan["strategy_combo"]["sleeves"]}
-    assert combo_by_role["WEAK_REPAIR"]["status"] == "PRODUCTION_ROUTE_READY"
+    assert combo_by_role["WEAK_REPAIR"]["status"] == "OBSERVATION_COMPONENT_READY"
     assert thesis_row is not None
     assert thesis_row.origin == "DAILY_PLAN"
     assert thesis_row.strategy_key == "REPAIR_STRONG_LOWVOL_RECLAIM"
+    assert thesis_row.candidate_layer == "OBSERVATION"
     assert thesis_row.route_regime == "REPAIR"

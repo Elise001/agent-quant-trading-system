@@ -117,6 +117,49 @@ class BaoStockDailyFetcher(MarketDataFetcher):
         finally:
             bs.logout()
 
+    def fetch_history_ranges(
+        self,
+        ranges: dict[str, tuple[date, date]],
+    ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+        if not ranges:
+            return {}, {}
+        try:
+            import baostock as bs
+        except ImportError as exc:
+            raise BaoStockDataFetchError("baostock dependency is not installed") from exc
+        self._login(bs)
+        rows_by_symbol: dict[str, list[dict[str, Any]]] = {}
+        errors: dict[str, str] = {}
+        try:
+            for symbol, (start_date, end_date) in ranges.items():
+                if start_date > end_date:
+                    rows_by_symbol[symbol] = []
+                    continue
+                try:
+                    rows_by_symbol[symbol] = self._fetch_history_range_logged_in(
+                        bs,
+                        symbol,
+                        start_date=start_date,
+                        end_date=end_date,
+                    )
+                except Exception as exc:
+                    if "用户未登录" in str(exc):
+                        try:
+                            self._login(bs)
+                            rows_by_symbol[symbol] = self._fetch_history_range_logged_in(
+                                bs,
+                                symbol,
+                                start_date=start_date,
+                                end_date=end_date,
+                            )
+                            continue
+                        except Exception as retry_exc:
+                            exc = retry_exc
+                    errors[symbol] = str(exc)[:180]
+            return rows_by_symbol, errors
+        finally:
+            bs.logout()
+
     def _fetch_history_logged_in(
         self,
         bs: Any,

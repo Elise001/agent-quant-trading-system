@@ -110,6 +110,39 @@ class SectorStateRecord(Base, TimestampMixin):
     evidence_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
 
 
+class MarketSymbolFactorSnapshotRecord(Base, TimestampMixin):
+    __tablename__ = "market_symbol_factor_snapshots"
+    __table_args__ = (
+        UniqueConstraint("symbol", "trade_date", name="uq_market_symbol_factor_snapshots_symbol_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    trade_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
+    name: Mapped[str | None] = mapped_column(String(128))
+    sector: Mapped[str | None] = mapped_column(String(128), index=True)
+    close: Mapped[float | None] = mapped_column(Float)
+    change_pct: Mapped[float | None] = mapped_column(Float)
+    volume: Mapped[float | None] = mapped_column(Float)
+    amount: Mapped[float | None] = mapped_column(Float)
+    turnover_rate: Mapped[float | None] = mapped_column(Float)
+    ma20: Mapped[float | None] = mapped_column(Float)
+    ma50: Mapped[float | None] = mapped_column(Float)
+    ma20_slope: Mapped[float | None] = mapped_column(Float)
+    ma50_slope: Mapped[float | None] = mapped_column(Float)
+    volume_ma60: Mapped[float | None] = mapped_column(Float)
+    volume_ratio: Mapped[float | None] = mapped_column(Float)
+    amount_rank: Mapped[int | None] = mapped_column(Integer)
+    volume_rank: Mapped[int | None] = mapped_column(Integer)
+    change_rank: Mapped[int | None] = mapped_column(Integer)
+    composite_rank: Mapped[int | None] = mapped_column(Integer)
+    composite_score: Mapped[float | None] = mapped_column(Float)
+    structure_status: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="UNKNOWN")
+    evidence_authority: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="STRUCTURE_AUXILIARY")
+    evidence_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=beijing_now, nullable=False)
+
+
 class StrategyVersionRecord(Base, TimestampMixin):
     __tablename__ = "strategy_versions"
     __table_args__ = (
@@ -135,6 +168,54 @@ class StrategyVersionRecord(Base, TimestampMixin):
     retired_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
+class StrategyComboRecord(Base, TimestampMixin):
+    __tablename__ = "strategy_combos"
+    __table_args__ = (
+        UniqueConstraint("combo_key", "version", name="uq_strategy_combos_key_version"),
+        Index(
+            "uq_strategy_combos_current_key",
+            "combo_key",
+            unique=True,
+            postgresql_where=text("retired_at IS NULL"),
+            sqlite_where=text("retired_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    combo_key: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    version: Mapped[str] = mapped_column(String(32), nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    metrics_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    gate_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    policy_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    effective_from: Mapped[datetime | None] = mapped_column(Date)
+    retired_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class StrategyComboComponentRecord(Base, TimestampMixin):
+    __tablename__ = "strategy_combo_components"
+    __table_args__ = (
+        UniqueConstraint(
+            "combo_key",
+            "combo_version",
+            "component_strategy_key",
+            name="uq_strategy_combo_components_identity",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    combo_key: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    combo_version: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    component_strategy_key: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    component_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    role: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    route_regimes_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    candidate_layer: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    slot_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+
+
 class DailyPlanRunRecord(Base, TimestampMixin):
     __tablename__ = "daily_plan_runs"
 
@@ -149,6 +230,56 @@ class DailyPlanRunRecord(Base, TimestampMixin):
     error_message: Mapped[str | None] = mapped_column(Text)
 
 
+class DailyPlanComboRunRecord(Base, TimestampMixin):
+    __tablename__ = "daily_plan_combo_runs"
+    __table_args__ = (
+        UniqueConstraint("daily_plan_run_id", name="uq_daily_plan_combo_runs_plan_run"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    daily_plan_run_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    combo_key: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    combo_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    signal_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
+    route_regime: Mapped[str | None] = mapped_column(String(32), index=True)
+    market_regime: Mapped[str | None] = mapped_column(String(32), index=True)
+    formal_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    observation_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    formal_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    observation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    decision_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+
+
+class DailyPlanShadowRunRecord(Base, TimestampMixin):
+    __tablename__ = "daily_plan_shadow_runs"
+    __table_args__ = (
+        UniqueConstraint("shadow_run_id"),
+        UniqueConstraint(
+            "daily_plan_run_id",
+            "challenger_combo_key",
+            name="uq_daily_plan_shadow_runs_plan_challenger",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    shadow_run_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    daily_plan_run_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    signal_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
+    baseline_combo_key: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    baseline_combo_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    challenger_combo_key: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    challenger_combo_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    execution_spec_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    baseline_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    challenger_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    added_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    removed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    unchanged_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ledger_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    summary_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+
+
 class TradeThesisRecord(Base, TimestampMixin):
     __tablename__ = "trade_theses"
 
@@ -161,6 +292,13 @@ class TradeThesisRecord(Base, TimestampMixin):
     strategy_key: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     strategy_version: Mapped[str] = mapped_column(String(32), nullable=False)
     strategy_family: Mapped[str | None] = mapped_column(String(64), index=True)
+    candidate_layer: Mapped[str | None] = mapped_column(String(32), index=True)
+    execution_combo_key: Mapped[str | None] = mapped_column(String(128), index=True)
+    execution_combo_version: Mapped[str | None] = mapped_column(String(32), index=True)
+    component_strategy_key: Mapped[str | None] = mapped_column(String(64), index=True)
+    component_role: Mapped[str | None] = mapped_column(String(64), index=True)
+    selection_policy: Mapped[str | None] = mapped_column(String(64), index=True)
+    selection_rank: Mapped[int | None] = mapped_column(Integer)
     route_regime: Mapped[str | None] = mapped_column(String(32), index=True)
     filter_version: Mapped[str | None] = mapped_column(String(32), index=True)
     market_breadth_60: Mapped[float | None] = mapped_column(Float)
@@ -307,94 +445,93 @@ class DeepAnalysisMessageRecord(Base, TimestampMixin):
     answer_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
 
 
-class NewsMaterialRecord(Base, TimestampMixin):
-    __tablename__ = "news_materials"
+class TrackedThemeRecord(Base, TimestampMixin):
+    __tablename__ = "tracked_themes"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    material_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
-    discovery_url: Mapped[str] = mapped_column(Text, nullable=False)
-    canonical_url: Mapped[str] = mapped_column(Text, unique=True, index=True, nullable=False)
-    publisher_name: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
-    publisher_domain: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
-    source_level: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
-    content_role: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
-    title: Mapped[str] = mapped_column(Text, nullable=False)
-    summary: Mapped[str | None] = mapped_column(Text)
-    body_text: Mapped[str | None] = mapped_column(Text)
-    content_type: Mapped[str] = mapped_column(String(32), nullable=False, default="HTML")
-    published_at: Mapped[datetime] = mapped_column(DateTime, index=True, nullable=False)
-    discovered_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=beijing_now)
-    fetched_at: Mapped[datetime | None] = mapped_column(DateTime)
-    fetch_status: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="DISCOVERED")
-    body_status: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="MISSING")
-    content_hash: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
-    raw_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    theme_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    theme_key: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    category: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="WATCHING")
+    core_claim: Mapped[str] = mapped_column(Text, nullable=False)
+    keywords_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    assets_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    sectors_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    trigger_variables_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    counter_variables_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    query_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    daily_plan_relation_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    last_evidence_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=beijing_now, nullable=False)
 
 
-class NewsEventRecord(Base, TimestampMixin):
-    __tablename__ = "news_events"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    event_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
-    event_key: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
-    title: Mapped[str] = mapped_column(Text, nullable=False)
-    summary: Mapped[str | None] = mapped_column(Text)
-    event_type: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
-    published_at: Mapped[datetime] = mapped_column(DateTime, index=True, nullable=False)
-    occurred_at: Mapped[datetime | None] = mapped_column(DateTime)
-    source_name: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
-    source_url: Mapped[str] = mapped_column(Text, nullable=False)
-    source_level: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
-    source_type: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
-    original_publisher: Mapped[str | None] = mapped_column(String(128))
-    discovered_by: Mapped[str | None] = mapped_column(String(64))
-    official_source_url: Mapped[str | None] = mapped_column(Text)
-    verification_status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
-    verification_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    content_role: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="DISCOVERY")
-    evidence_grade: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="DISCOVERY")
-    available_at: Mapped[datetime] = mapped_column(DateTime, index=True, nullable=False, default=beijing_now)
-    selection_eligible: Mapped[bool] = mapped_column(Boolean, index=True, nullable=False, default=False)
-    risk_level: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="LOW")
-    effective_until: Mapped[datetime | None] = mapped_column(DateTime)
-    raw_content_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
-    fact_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
-    expectation_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
-    causal_chain_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
-    counter_evidence_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
-    raw_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
-
-
-class EventImpactRecord(Base, TimestampMixin):
-    __tablename__ = "event_impacts"
-    __table_args__ = (UniqueConstraint("event_id", "symbol", "sector", name="uq_event_impact_target"),)
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    event_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
-    symbol: Mapped[str | None] = mapped_column(String(32), index=True)
-    sector: Mapped[str | None] = mapped_column(String(128), index=True)
-    impact_direction: Mapped[str] = mapped_column(String(32), nullable=False, default="NEUTRAL")
-    impact_level: Mapped[str] = mapped_column(String(32), nullable=False, default="LOW")
-    confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.5)
-    reason: Mapped[str] = mapped_column(Text, nullable=False)
-    is_hard_risk: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-
-
-class EventEvidenceRecord(Base, TimestampMixin):
-    __tablename__ = "event_evidence"
+class ThemeEvidenceRecord(Base, TimestampMixin):
+    __tablename__ = "theme_evidence"
+    __table_args__ = (UniqueConstraint("theme_id", "content_hash", name="uq_theme_evidence_theme_hash"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     evidence_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
-    event_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
-    material_id: Mapped[str | None] = mapped_column(String(64), index=True)
-    source_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    theme_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str | None] = mapped_column(Text)
+    source_name: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
     source_url: Mapped[str] = mapped_column(Text, nullable=False)
-    published_at: Mapped[datetime | None] = mapped_column(DateTime)
-    evidence_type: Mapped[str] = mapped_column(String(32), nullable=False)
-    verification_result: Mapped[str] = mapped_column(String(32), nullable=False)
+    canonical_url: Mapped[str] = mapped_column(Text, index=True, nullable=False)
+    source_level: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    evidence_role: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    direction: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="SUPPORT")
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.5)
+    published_at: Mapped[datetime] = mapped_column(DateTime, index=True, nullable=False)
+    discovered_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=beijing_now)
     content_hash: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     excerpt_text: Mapped[str | None] = mapped_column(Text)
-    locator: Mapped[str | None] = mapped_column(String(256))
+    raw_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+
+
+class ThemeCausalChainRecord(Base, TimestampMixin):
+    __tablename__ = "theme_causal_chains"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    chain_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    theme_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    step_order: Mapped[int] = mapped_column(Integer, nullable=False)
+    step_type: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    title: Mapped[str] = mapped_column(String(256), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence_id: Mapped[str | None] = mapped_column(String(64), index=True)
+
+
+class ThemeMarketImpactRecord(Base, TimestampMixin):
+    __tablename__ = "theme_market_impacts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    impact_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    theme_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    target_type: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    target_name: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    direction: Mapped[str] = mapped_column(String(32), nullable=False, default="MIXED")
+    strength: Mapped[float] = mapped_column(Float, nullable=False, default=0.5)
+    relation: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="WATCH")
+    rationale: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class ThemeRefreshRunRecord(Base, TimestampMixin):
+    __tablename__ = "theme_refresh_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime, index=True, nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    themes_checked: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rejected_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    source_results_json: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    quality_repair_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    error_message: Mapped[str | None] = mapped_column(Text)
 
 
 class MarketDataBackfillEventRecord(Base, TimestampMixin):

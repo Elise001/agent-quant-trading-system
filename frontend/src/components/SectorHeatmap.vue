@@ -1,33 +1,43 @@
 <script setup lang="ts">
-import * as echarts from 'echarts';
+import * as echarts from 'echarts/core';
+import type { ECharts } from 'echarts/core';
+import { TreemapChart } from 'echarts/charts';
+import { TooltipComponent } from 'echarts/components';
+import { CanvasRenderer } from 'echarts/renderers';
 import { Aim, Minus, Plus } from '@element-plus/icons-vue';
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+
+echarts.use([CanvasRenderer, TooltipComponent, TreemapChart]);
 
 const props = defineProps<{ sectors: any[]; selected?: string }>();
 const emit = defineEmits<{ select: [sector: string] }>();
 
 const host = ref<HTMLElement>();
-let chart: echarts.ECharts | null = null;
+let chart: ECharts | null = null;
 let observer: ResizeObserver | null = null;
+const token = (name: string, fallback: string) =>
+  getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
 
 function color(item: any) {
-  if (item.state === 'SECTOR_DATA_INSUFFICIENT') return '#F7F7F8';
+  if (item.state === 'SECTOR_DATA_INSUFFICIENT') return token('--aq-surface-hover', '#f0f3f8');
   const breadth = Number(item.breadth || 0);
   const meanReturn = Number(item.mean_return || 0);
-  if (item.strength >= 0.72 || breadth >= 0.72) return '#E4002B';
-  if (item.strength >= 0.6 || meanReturn > 1.2) return '#FF4F00';
-  if (item.strength >= 0.52) return '#F04A55';
-  if (item.strength <= 0.28 || breadth <= 0.28) return '#056E4F';
-  if (item.strength <= 0.4 || meanReturn < -1.2) return '#2F8A6B';
-  return '#8FA3BF';
+  if (item.strength >= 0.72 || breadth >= 0.72) return token('--aq-market-up', '#d92d20');
+  if (item.strength >= 0.6 || meanReturn > 1.2) return '#e5675e';
+  if (item.strength >= 0.52) return '#efaaa5';
+  if (item.strength <= 0.28 || breadth <= 0.28) return token('--aq-market-down', '#07885a');
+  if (item.strength <= 0.4 || meanReturn < -1.2) return '#52a884';
+  return token('--aq-info', '#41607f');
 }
 
 function labelColor(item: any) {
-  return item.state === 'SECTOR_DATA_INSUFFICIENT' ? '#647085' : '#FFFFFF';
+  return item.state === 'SECTOR_DATA_INSUFFICIENT'
+    ? token('--aq-text-muted', '#687386')
+    : token('--aq-text-inverse', '#ffffff');
 }
 
 function interactionState(item: any, selected = false) {
-  const baseColor = selected ? '#002FA7' : color(item);
+  const baseColor = color(item);
   const opacity = item.state === 'SECTOR_DATA_INSUFFICIENT' && !selected ? 0.54 : 1;
   return {
     itemStyle: {
@@ -35,7 +45,7 @@ function interactionState(item: any, selected = false) {
       opacity
     },
     label: {
-      color: selected ? '#FFFFFF' : labelColor(item),
+      color: labelColor(item),
       opacity: 1
     },
     upperLabel: {
@@ -61,7 +71,7 @@ function groupedData() {
   return [...groups.entries()].map(([group, items]) => ({
     name: group,
     value: items.reduce((sum, item) => sum + Math.max(item.sample_size || 1, 1), 0),
-    itemStyle: { borderColor: '#FFFFFF', borderWidth: 0, gapWidth: 5 },
+    itemStyle: { borderColor: token('--aq-surface', '#ffffff'), borderWidth: 0, gapWidth: 5 },
     children: items.map((item: any) => {
       const selected = item.sector === props.selected;
       return {
@@ -74,15 +84,15 @@ function groupedData() {
         state: item.state,
         showLabel: shouldShowLabel(item, selected),
         itemStyle: {
-          color: selected ? '#002FA7' : color(item),
-          borderColor: selected ? '#002FA7' : '#FFFFFF',
+          color: color(item),
+          borderColor: selected ? token('--aq-primary', '#002fa7') : token('--aq-surface', '#ffffff'),
           borderWidth: selected ? 4 : 2,
           opacity: item.state === 'SECTOR_DATA_INSUFFICIENT' && !selected ? 0.54 : 1
         },
         label: {
-          color: selected ? '#FFFFFF' : labelColor(item),
+          color: labelColor(item),
           fontWeight: selected ? 900 : 800,
-          textBorderColor: 'rgba(0,0,0,.18)',
+          textBorderColor: 'rgba(0,0,0,.24)',
           textBorderWidth: selected ? 2 : 1
         },
         blur: interactionState(item, selected),
@@ -103,21 +113,25 @@ function groupedData() {
 function render() {
   if (!host.value) return;
   chart ||= echarts.init(host.value, undefined, { renderer: 'canvas' });
+  const surface = token('--aq-surface', '#ffffff');
+  const subtle = token('--aq-surface-subtle', '#f7f7f8');
+  const border = token('--aq-border', '#d9dee8');
+  const text = token('--aq-text', '#111827');
+  const muted = token('--aq-text-muted', '#687386');
   chart.setOption({
     animationDuration: 280,
-    backgroundColor: '#FFFFFF',
+    backgroundColor: surface,
     tooltip: {
       confine: true,
-      backgroundColor: '#FFFFFF',
-      borderColor: '#D7DCE2',
+      backgroundColor: surface,
+      borderColor: border,
       borderWidth: 1,
       padding: [9, 11],
       textStyle: {
-        color: '#111827',
-        fontFamily: 'Helvetica Neue, Arial, sans-serif',
+        color: text,
         fontSize: 12
       },
-      extraCssText: 'box-shadow:none;border-radius:0;',
+      extraCssText: 'box-shadow:0 8px 24px rgba(16,24,40,.12);border-radius:6px;',
       formatter: (p: any) => {
         if (p.data.children) return `${p.name}<br/>${p.data.children.length} 个行业板块`;
         if (p.data.state === 'SECTOR_DATA_INSUFFICIENT') {
@@ -149,13 +163,13 @@ function render() {
           height: 22,
           bottom: 0,
           itemStyle: {
-            color: '#FFFFFF',
-            borderColor: '#D7DCE2',
+            color: subtle,
+            borderColor: border,
             borderWidth: 1,
             shadowBlur: 0,
-            textStyle: { color: '#58657A' }
+            textStyle: { color: muted }
           },
-          emphasis: { itemStyle: { color: '#F7F7F8' } }
+          emphasis: { itemStyle: { color: subtle } }
         },
         blur: {
           disabled: true,
@@ -179,28 +193,28 @@ function render() {
           minMargin: 4,
           fontSize: 11,
           lineHeight: 14,
-          fontFamily: 'Helvetica Neue, Arial, sans-serif'
+          fontFamily: 'Helvetica Neue, PingFang SC, Microsoft YaHei, sans-serif'
         },
         upperLabel: {
           show: true,
           height: 26,
-          color: '#111827',
+          color: text,
           fontSize: 12,
           fontWeight: 900,
-          backgroundColor: '#FFFFFF',
-          borderColor: '#D7DCE2',
+          backgroundColor: subtle,
+          borderColor: border,
           borderWidth: 1,
           padding: [4, 7]
         },
         itemStyle: {
-          borderColor: '#FFFFFF',
+          borderColor: surface,
           borderWidth: 1,
           gapWidth: 2
         },
         levels: [
           {
             itemStyle: {
-              borderColor: '#FFFFFF',
+              borderColor: surface,
               borderWidth: 0,
               gapWidth: 6
             },
@@ -208,7 +222,7 @@ function render() {
           },
           {
             itemStyle: {
-              borderColor: '#FFFFFF',
+              borderColor: surface,
               borderWidth: 2,
               gapWidth: 5
             },
@@ -216,7 +230,7 @@ function render() {
           },
           {
             itemStyle: {
-              borderColor: '#FFFFFF',
+              borderColor: surface,
               borderWidth: 2,
               gapWidth: 3
             }
@@ -290,8 +304,11 @@ onBeforeUnmount(() => {
 <style scoped>
 .map-shell {
   position: relative;
+  width: 100%;
+  max-width: 100%;
   min-height: 448px;
-  background: #FFFFFF;
+  overflow: hidden;
+  background: var(--aq-surface);
 }
 
 .map-tools {
@@ -302,22 +319,22 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(3, 28px);
   overflow: hidden;
-  border: 1px solid #D7DCE2;
-  background: #FFFFFF;
+  border: 1px solid var(--aq-border);
+  background: var(--aq-surface);
 }
 
 .map-tools :deep(.el-button) {
   width: 28px;
   min-height: 28px;
   padding: 0;
-  color: #002FA7;
+  color: var(--aq-primary);
   border-radius: 0;
   box-shadow: none;
 }
 
 .map-tools :deep(.el-button + .el-button) {
   margin-left: 0;
-  border-left: 1px solid #D7DCE2;
+  border-left: 1px solid var(--aq-border);
 }
 
 .map-scale {
@@ -329,32 +346,19 @@ onBeforeUnmount(() => {
   grid-template-columns: auto 86px auto;
   align-items: center;
   gap: 7px;
-  color: #647085;
+  color: var(--aq-text-muted);
   font-size: 10px;
 }
 
 .map-scale i {
   height: 6px;
-  background: linear-gradient(90deg, #056E4F, #7B8794, #E4002B);
+  background: linear-gradient(90deg,var(--aq-market-down),var(--aq-info),var(--aq-market-up));
 }
 
 .sector-map {
   width: 100%;
+  max-width: 100%;
   height: 448px;
 }
 
-@media (max-width: 760px) {
-  .map-shell {
-    min-height: 420px;
-  }
-
-  .sector-map {
-    height: 420px;
-  }
-
-  .map-scale {
-    left: 12px;
-    right: auto;
-  }
-}
 </style>

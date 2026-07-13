@@ -8,18 +8,18 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from itertools import pairwise
 from operator import itemgetter
-from pathlib import Path
 from statistics import mean
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.orm import Session
 
 from app.core.time import beijing_now, beijing_today
 from app.db.models import (
     DailyBarRecord,
     DailyPlanRunRecord,
+    DailyPlanShadowRunRecord,
     MarketDataBackfillEventRecord,
     PositionRecord,
     QuoteSnapshotRecord,
@@ -30,31 +30,34 @@ from app.db.models import (
 )
 from app.schemas.common import new_run_id
 from app.services.analysis_context_service import AnalysisContextService
+from app.services.candidate_quality_service import CandidateQualityService
+from app.services.combo_execution_engine import ComboExecutionEngine
 from app.services.core_market_data_service import CoreMarketDataService
+from app.services.daily_plan_trace import DailyPlanTraceRecorder
 from app.services.data_fetcher.tickflow_realtime import TickFlowRealtimeFetcher
 from app.services.market_state_service import MarketStateService
-from app.services.news_event_service import NewsEventService
 from app.services.portfolio_service import (
     MAX_POSITIONS,
     MAX_SECTOR_POSITION_PCT,
     MAX_SINGLE_POSITION_PCT,
     PortfolioService,
 )
-from app.services.tickflow_quota_service import TickFlowQuotaService
 from app.services.research_data_config import load_research_data_config
 from app.services.research_workspace_service import ResearchWorkspaceService
 from app.services.review_service import ReviewService
 from app.services.strategy_engine import StrategyEngine, valid_until
 from app.services.strategy_research_service import StrategyResearchService
+from app.services.theme_tracking_service import ThemeTrackingService
 
 
 class DailyPlanService:
+    THEME_REASON_PREFIXES: ClassVar[tuple[str, ...]] = ("主题观察：", "主题支持：", "主题反证：")
     RECENT_DAILY_MIN_COVERAGE = 0.95
     RECENT_DAILY_BATCH_LIMIT = 50
     RECENT_DAILY_WINDOW_DAYS = 8
     QUICK_SCAN_SYMBOL_LIMIT = 600
     QUICK_SCAN_TIME_BUDGET_SECONDS = 45.0
-    RESEARCH_TRIAL_RECOMMENDATION_LIMIT = 4
+    RESEARCH_TRIAL_RECOMMENDATION_LIMIT = 2
     RESEARCH_TRIAL_SLEEVE_LIMITS: ClassVar[dict[str, int]] = {
         "DEFENSIVE_REPLACEMENT": 2,
         "SECTOR_ROUTE": 2,
@@ -69,130 +72,6 @@ class DailyPlanService:
         "sector_first_loss_reclaim_3d_wait"
     )
     RESEARCH_SELECTION_STABILITY_PREVIEW_SECTOR_RULE = "sector_first_loss_reclaim_3d_wait"
-    REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/trend_capped_slot_left_tail_recent_review_20260629.json"
-    )
-    SIMULATED_COMBO_SLOT_VALIDATION_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/simulated_combo_slot_impact_validation_20260629.json"
-    )
-    TREND_EX_CYCLICAL_SELECTED_AUDIT_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/trend_ex_cyclical_selected_audit_20260629.json"
-    )
-    TREND_EX_CYCLICAL_CONCENTRATION_MITIGATION_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/trend_ex_cyclical_concentration_mitigation_20260629.json"
-    )
-    WYCKOFF_STRUCTURAL_CAPACITY_SLOT_AUDIT_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/wyckoff_structural_capacity_slot_audit_20260701.json"
-    )
-    WYCKOFF_STRUCTURAL_SHADOW_SOURCE_AUDIT_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/wyckoff_structural_shadow_source_audit_20260701.json"
-    )
-    IFIND_PIT_ROE_EXECUTABLE_ABSORPTION_PRECHECK_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_pit_roe_executable_absorption_precheck_20260703.json"
-    )
-    IFIND_PIT_ROE_RESEARCH_WIRING_PROPOSAL_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_pit_roe_research_wiring_proposal_20260703.json"
-    )
-    IFIND_PIT_ROE_PAPER_REVIEW_AUDIT_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_pit_roe_paper_review_audit_20260703.json"
-    )
-    IFIND_PIT_ROE_FORMAL_REVIEW_PREFLIGHT_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_pit_roe_formal_review_preflight_20260703.json"
-    )
-    IFIND_PIT_ROE_MANUAL_REVIEW_PACKET_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_pit_roe_manual_review_packet_20260703.json"
-    )
-    IFIND_BREAKTHROUGH_QUOTA_PLAN_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_breakthrough_quota_plan_20260703.json"
-    )
-    IFIND_PIT_ROE_SIGNOFF_READINESS_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_pit_roe_signoff_readiness_20260703.json"
-    )
-    IFIND_PIT_ROE_ABSORPTION_DRAFT_PRECHECK_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_pit_roe_absorption_draft_precheck_20260703.json"
-    )
-    IFIND_PIT_ROE_FORMAL_APPROVAL_GATE_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_pit_roe_formal_approval_gate_20260706.json"
-    )
-    IFIND_PIT_ROE_FINAL_APPLICATION_AUDIT_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_pit_roe_final_application_audit_20260706.json"
-    )
-    IFIND_PIT_ROE_FORMAL_APPROVAL_INPUT_PACK_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_pit_roe_formal_approval_input_pack_20260706.json"
-    )
-    IFIND_PIT_ROE_ABSORPTION_APPLICATION_REVIEW_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_pit_roe_absorption_application_review_20260706.json"
-    )
-    IFIND_REPLACEMENT_SUPPLY_SUMMARY_AUDIT_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_replacement_supply_summary_audit_20260706.json"
-    )
-    IFIND_603501_EVENT_EXCEPTION_AUDIT_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_603501_event_exception_audit_20260703.json"
-    )
-    IFIND_603501_INDUSTRY_SHOCK_AUDIT_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_603501_industry_shock_audit_20260703.json"
-    )
-    IFIND_603501_INDUSTRY_PRECISION_REQUEST_AUDIT_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_603501_industry_precision_request_audit_indicator_attempt_20260706.json"
-    )
-    IFIND_PIT_CONCEPT_FULL_COMBO_AUDIT_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_pit_concept_full_combo_audit_20260706.json"
-    )
-    IFIND_PIT_ROE_DISCLOSURE_VISIBILITY_AUDIT_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_pit_roe_disclosure_visibility_audit_merged_20260703.json"
-    )
-    IFIND_PIT_ROE_DISCLOSURE_VISIBILITY_SUPPLEMENT_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_pit_roe_disclosure_visibility_supplement_20260703.json"
-    )
-    IFIND_HALF_MONTH_BREAKTHROUGH_PLAN_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_half_month_breakthrough_plan_20260703.json"
-    )
-    IFIND_P1_LEFT_TAIL_FACTOR_COVERAGE_AUDIT_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_p1_left_tail_factor_coverage_audit_20260703.json"
-    )
-    IFIND_NEXT_PRECISION_REQUEST_PACK_PATH = (
-        Path(__file__).resolve().parents[3]
-        / "logs/ifind_temp_next_precision_request_pack_20260703.json"
-    )
-    REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS = (
-        TREND_EX_CYCLICAL_SELECTED_AUDIT_PATH,
-        TREND_EX_CYCLICAL_CONCENTRATION_MITIGATION_PATH,
-        REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATH,
-        Path(__file__).resolve().parents[3]
-        / "logs/repair_split_capped_2slot_research_review_package_20260629.json",
-        Path(__file__).resolve().parents[3]
-        / "logs/daily_plan_research_surface_guarded_candidate_comparison_20260629.json",
-        Path(__file__).resolve().parents[3]
-        / "logs/replacement_event_strict_quality_guard_coverage_left_tail_audit_20260629.json",
-        SIMULATED_COMBO_SLOT_VALIDATION_PATH,
-    )
     PRODUCTION_WALK_FORWARD_STATUSES: ClassVar[set[str]] = {"MANUAL_REVIEW_REQUIRED", "PASSED"}
 
     def __init__(self, db: Session):
@@ -202,7 +81,8 @@ class DailyPlanService:
         self.portfolio = PortfolioService(db)
         self.engine = StrategyEngine()
         self.contexts = AnalysisContextService(db)
-        self.news = NewsEventService(db)
+        self.themes = ThemeTrackingService(db)
+        self._daily_plan_theme_names_cache: set[str] | None = None
 
     def run(
         self,
@@ -224,54 +104,117 @@ class DailyPlanService:
             self.db.add(run)
             self.db.commit()
         steps = set(run.completed_steps_json or [])
+        trace = DailyPlanTraceRecorder(run)
         try:
             if refresh_history and "RECENT_DAILY_BACKFILL" not in steps:
-                recent_backfill = self._recent_daily_plan_check(trade_date)
-                run.summary_json = {**run.summary_json, "recent_daily_backfill": recent_backfill}
-                self._complete(run, steps, "RECENT_DAILY_BACKFILL")
+                with trace.stage(
+                    "RECENT_DAILY_BACKFILL",
+                    "最近交易日数据检查",
+                    source="CORE_MARKET_DATA",
+                    input_payload={"trade_date": trade_date},
+                ) as stage:
+                    recent_backfill = self._recent_daily_plan_check(trade_date)
+                    trace.annotate(stage, output_payload=recent_backfill, counts={"covered": recent_backfill.get("covered", 0), "missing": recent_backfill.get("missing", 0)})
+                    run.summary_json = {**run.summary_json, "recent_daily_backfill": recent_backfill}
+                    self._complete(run, steps, "RECENT_DAILY_BACKFILL")
+            else:
+                trace.skip("RECENT_DAILY_BACKFILL", "最近交易日数据检查", reason="DISABLED_OR_ALREADY_COMPLETED")
             if refresh_history and "HISTORY_BACKFILL" not in steps:
-                backfill = self._prepare_history_backfill()
-                run.summary_json = {**run.summary_json, "backfill": backfill}
-                if backfill.get("inserted", 0) > 0 or backfill.get("improved", 0) > 0:
-                    self._invalidate_steps(run, steps, "MARKET_REGIME", "STRATEGY_SCAN", "POSITION_PLAN")
-                self._complete(run, steps, "HISTORY_BACKFILL")
-            if "OUTCOME_REVIEW" not in steps:
-                review = ReviewService(self.db).mature(trade_date, backfill_missing=False)
-                run.summary_json = {**run.summary_json, "review": review}
-                self._complete(run, steps, "OUTCOME_REVIEW")
+                with trace.stage("HISTORY_BACKFILL", "历史数据补齐", source="CORE_MARKET_DATA") as stage:
+                    backfill = self._prepare_history_backfill()
+                    trace.annotate(stage, output_payload=backfill, counts={"inserted": backfill.get("inserted", 0), "improved": backfill.get("improved", 0)})
+                    run.summary_json = {**run.summary_json, "backfill": backfill}
+                    if backfill.get("inserted", 0) > 0 or backfill.get("improved", 0) > 0:
+                        self._invalidate_steps(run, steps, "MARKET_REGIME", "STRATEGY_SCAN", "POSITION_PLAN")
+                    self._complete(run, steps, "HISTORY_BACKFILL")
+            else:
+                trace.skip("HISTORY_BACKFILL", "历史数据补齐", reason="DISABLED_OR_ALREADY_COMPLETED")
             if "EVENT_REFRESH" not in steps:
-                event_result = self._event_refresh_result(trade_date)
-                run.summary_json = {**run.summary_json, "events": event_result}
-                self._complete(run, steps, "EVENT_REFRESH")
-            latest_bar_date = self.contexts.latest_signal_date(trade_date)
+                with trace.stage("EVENT_REFRESH", "主题事件刷新", source="THEME_TRACKING") as stage:
+                    event_result = self._event_refresh_result(trade_date)
+                    trace.annotate(stage, output_payload=event_result)
+                    run.summary_json = {**run.summary_json, "events": event_result}
+                    self._complete(run, steps, "EVENT_REFRESH")
+            else:
+                trace.skip("EVENT_REFRESH", "主题事件刷新", reason="ALREADY_COMPLETED")
+            with trace.stage("SIGNAL_DATE", "信号日期解析", source="LOCAL_DAILY_BARS") as stage:
+                latest_bar_date = self.contexts.latest_signal_date(trade_date)
+                trace.annotate(stage, output_payload={"signal_date": latest_bar_date}, counts={"resolved": int(latest_bar_date is not None)})
             if latest_bar_date:
-                regime = self.market.calculate(latest_bar_date)
-                run.summary_json = {**run.summary_json, "market_regime": self._regime_row(regime)}
-                self._apply_market_gate(latest_bar_date, regime.regime)
-                if "MARKET_REGIME" not in steps:
-                    self._complete(run, steps, "MARKET_REGIME")
+                with trace.stage(
+                    "MARKET_REGIME",
+                    "市场状态计算",
+                    source="MARKET_STATE_SERVICE",
+                    input_payload={"signal_date": latest_bar_date},
+                ) as stage:
+                    regime = self.market.calculate(latest_bar_date)
+                    regime_row = self._regime_row(regime)
+                    trace.annotate(stage, output_payload=regime_row)
+                    run.summary_json = {**run.summary_json, "market_regime": regime_row}
+                    self._apply_market_gate(latest_bar_date, regime.regime)
+                    if "MARKET_REGIME" not in steps:
+                        self._complete(run, steps, "MARKET_REGIME")
+            else:
+                trace.skip("MARKET_REGIME", "市场状态计算", reason="NO_SIGNAL_DATE")
             if latest_bar_date:
-                self._scan(run, latest_bar_date, preserve_paper_observations=preserve_paper_observations)
-                if "STRATEGY_SCAN" not in steps:
-                    self._complete(run, steps, "STRATEGY_SCAN")
+                with trace.stage(
+                    "STRATEGY_SCAN",
+                    "主组合与 Shadow 扫描",
+                    source="DETERMINISTIC_STRATEGY_ENGINE",
+                    input_payload={"signal_date": latest_bar_date},
+                ) as stage:
+                    self._scan(run, latest_bar_date, preserve_paper_observations=preserve_paper_observations)
+                    scan_summary = (run.summary_json or {}).get("scan") or {}
+                    trace.annotate(
+                        stage,
+                        output_payload=scan_summary,
+                        counts={
+                            "eligible": scan_summary.get("eligible", 0),
+                            "selected": scan_summary.get("selected", 0),
+                            "shadow_matched": scan_summary.get("shadow_matched", 0),
+                        },
+                    )
+                    if "STRATEGY_SCAN" not in steps:
+                        self._complete(run, steps, "STRATEGY_SCAN")
+            else:
+                trace.skip("STRATEGY_SCAN", "主组合与 Shadow 扫描", reason="NO_SIGNAL_DATE")
+            # Refresh outcomes after the scan so recommendations created by a
+            # historical rebuild or the current plan are immediately visible
+            # to the review path. A pre-market run simply creates a pending
+            # outcome until later valid daily bars become available.
+            if "OUTCOME_REVIEW" not in steps:
+                with trace.stage("OUTCOME_REVIEW", "成熟结果刷新", source="REVIEW_SERVICE") as stage:
+                    review = ReviewService(self.db).mature(trade_date, backfill_missing=False)
+                    trace.annotate(stage, output_payload=review, counts={"updated": review.get("updated", 0), "mature": review.get("mature", 0)})
+                    run.summary_json = {**run.summary_json, "review": review}
+                    self._complete(run, steps, "OUTCOME_REVIEW")
+            else:
+                trace.skip("OUTCOME_REVIEW", "成熟结果刷新", reason="ALREADY_COMPLETED")
             if "POSITION_PLAN" not in steps:
-                positions = self.portfolio.refresh_actions(trade_date)
-                run.summary_json = {
-                    **run.summary_json,
-                    "position_plan": {
-                        "count": len(positions),
-                        "actions": {item["symbol"]: item["latest_action"] for item in positions},
-                    },
-                }
-                self._complete(run, steps, "POSITION_PLAN")
+                with trace.stage("POSITION_PLAN", "持仓动作计划", source="PORTFOLIO_SERVICE") as stage:
+                    positions = self.portfolio.refresh_actions(trade_date)
+                    trace.annotate(stage, output_payload=positions, counts={"positions": len(positions)})
+                    run.summary_json = {
+                        **run.summary_json,
+                        "position_plan": {
+                            "count": len(positions),
+                            "actions": {item["symbol"]: item["latest_action"] for item in positions},
+                        },
+                    }
+                    self._complete(run, steps, "POSITION_PLAN")
+            else:
+                trace.skip("POSITION_PLAN", "持仓动作计划", reason="ALREADY_COMPLETED")
             run.status, run.finished_at, run.error_message = "COMPLETED", beijing_now(), None
             run.summary_json = {**run.summary_json, "coverage": self.data.coverage()}
             run.summary_json = {**run.summary_json, "execution_report": self._execution_report(run.summary_json)}
+            trace.finish("COMPLETED")
             self.db.commit()
         except Exception as exc:
             self.db.rollback()
             run = self.db.scalar(select(DailyPlanRunRecord).where(DailyPlanRunRecord.trade_date == trade_date))
-            run.status, run.error_message = "FAILED", str(exc)[:1000]
+            trace.bind(run)
+            trace.fail(exc)
+            run.status, run.finished_at, run.error_message = "FAILED", beijing_now(), str(exc)[:1000]
             self.db.commit()
             raise
         return self.get(trade_date)
@@ -378,2487 +321,6 @@ class DailyPlanService:
             "outcome_summary": outcome_summary,
             "runs_detail": runs,
             "note": "历史 Daily Plan research replay 仅用于组合研究，所有历史 research trial 均不解锁正式前向门禁。",
-        }
-
-    def research_selection_downshift_preview(
-        self,
-        *,
-        signal_date: date,
-        trade_date: date | None = None,
-        symbol_limit: int | None = None,
-    ) -> dict[str, Any]:
-        candidate_payload = self._daily_plan_research_fallback_candidate_rows(
-            signal_date=signal_date,
-            symbol_limit=symbol_limit,
-        )
-        rows = list(candidate_payload.get("rows") or [])
-        limit = self._research_recommendation_limit()
-        after_dynamic = self._apply_dynamic_defensive_research_selection(rows)
-        downshifted_rows = [
-            row
-            for row in after_dynamic
-            if self._is_sector_route_research_downshift_candidate(row)
-        ]
-        after_downshift = self._apply_sector_route_research_downshift_gate(after_dynamic)
-        research_maturity_gate = self._research_selection_maturity_gate(signal_date=signal_date)
-        effective_sleeve_limits = self._research_selection_effective_sleeve_limits(research_maturity_gate)
-        after_maturity_gate = self._apply_research_maturity_gate(after_downshift, effective_sleeve_limits)
-        actionability = (
-            self._fallback_intraday_actionability(trade_date, rows)
-            if trade_date is not None
-            else {}
-        )
-        selected = self._diversified_research_fallback_rows(
-            rows,
-            limit=limit,
-            actionability=actionability,
-            sleeve_limits=effective_sleeve_limits,
-        )
-        execution_actionability = self._research_selection_execution_actionability_summary(
-            rows=rows,
-            selected_rows=selected,
-            actionability=actionability,
-            trade_date=trade_date,
-            snapshot_diagnostics=self._quote_snapshot_diagnostics(
-                trade_date=trade_date,
-                rows=rows,
-                selected_rows=selected,
-            ),
-        )
-        stability_preview = self._research_selection_allocation_stability_preview(
-            rows=after_dynamic,
-            signal_date=signal_date,
-            production_selected_rows=selected,
-            production_downshifted_rows=downshifted_rows,
-        )
-        selected_stock_slots = len(selected)
-        cash_reserve_slots = max(0, limit - selected_stock_slots)
-        forward_validation = (
-            self._research_trial_forward_validation(
-                self._forward_validation_eligibility(trade_date, signal_date)
-            )
-            if trade_date is not None
-            else {
-                "eligible": False,
-                "source": "PREVIEW_ONLY",
-                "base_source": None,
-                "base_eligible": False,
-                "note": "研究选择预览不生成 thesis，不计入正式前向门禁。",
-            }
-        )
-        strategy_gates = self._strategy_quality_gates()
-        replacement_research_trial_candidates = self._replacement_research_trial_candidate_summaries(
-            strategy_gates,
-            signal_date=signal_date,
-            trade_date=trade_date,
-            horizon_days=int(self.engine.profile.research.horizon_days or 20),
-        )
-        return {
-            "status": "COMPLETED",
-            "signal_date": signal_date.isoformat(),
-            "trade_date": trade_date.isoformat() if trade_date else None,
-            "route_regime": candidate_payload.get("route_regime"),
-            "market_regime": candidate_payload.get("market_regime"),
-            "source_eligible": candidate_payload.get("source_eligible"),
-            "scanned_symbols": candidate_payload.get("scanned_symbols"),
-            "raw_fallback_candidates": len(rows),
-            "after_dynamic_defensive_candidates": len(after_dynamic),
-            "downshifted_candidates": len(downshifted_rows),
-            "after_downshift_candidates": len(after_downshift),
-            "after_maturity_gate_candidates": len(after_maturity_gate),
-            "selected_stock_slots": selected_stock_slots,
-            "cash_reserve_slots": cash_reserve_slots,
-            "target_slots": limit,
-            "raw_sleeve_counts": self._count_fallback_row_sleeves(rows),
-            "after_downshift_sleeve_counts": self._count_fallback_row_sleeves(after_downshift),
-            "after_maturity_gate_sleeve_counts": self._count_fallback_row_sleeves(after_maturity_gate),
-            "selected_sleeve_counts": self._count_fallback_row_sleeves(selected),
-            "research_maturity_gate": research_maturity_gate,
-            "allocation_stability_preview": stability_preview,
-            "research_launch_candidate": self._research_launch_candidate_summary(
-                stability_preview,
-                signal_date=signal_date,
-                trade_date=trade_date,
-                horizon_days=int(self.engine.profile.research.horizon_days or 20),
-            ),
-            "replacement_research_trial_candidate": self._replacement_research_trial_candidate_summary(
-                strategy_gates,
-                signal_date=signal_date,
-                trade_date=trade_date,
-                horizon_days=int(self.engine.profile.research.horizon_days or 20),
-            ),
-            "replacement_research_trial_candidates": replacement_research_trial_candidates,
-            "execution_actionability": execution_actionability,
-            "forward_validation": forward_validation,
-            "downshifted_symbols": [
-                self._fallback_preview_symbol_row(row)
-                for row in downshifted_rows[:12]
-            ],
-            "selected_symbols": [
-                self._fallback_preview_symbol_row(row)
-                for row in selected[:12]
-            ],
-            "note": "Daily Plan research selection preview only; no trade thesis, position, or broker action is created.",
-        }
-
-    @staticmethod
-    def _research_launch_candidate_summary(
-        stability_preview: dict[str, Any],
-        *,
-        signal_date: date,
-        trade_date: date | None,
-        horizon_days: int,
-    ) -> dict[str, Any]:
-        selected_symbols = list(stability_preview.get("selected_symbols") or [])
-        selected_stock_slots = int(stability_preview.get("selected_stock_slots") or 0)
-        cash_reserve_slots = int(stability_preview.get("cash_reserve_slots") or 0)
-        target_slots = int(stability_preview.get("target_slots") or 0)
-        status = "PAPER_LAUNCH_CANDIDATE" if selected_stock_slots > 0 else "NO_PAPER_LAUNCH_CANDIDATE"
-        expected_review_date = signal_date + timedelta(days=max(1, horizon_days))
-        return {
-            "status": status,
-            "launch_scope": "RESEARCH_PAPER_ONLY",
-            "source": "ALLOCATION_STABILITY_PREVIEW",
-            "preview_only": True,
-            "safe_to_trade": False,
-            "forward_validation_eligible": False,
-            "creates_trade_thesis": False,
-            "creates_position": False,
-            "places_order": False,
-            "requires_manual_execution": True,
-            "selected_stock_slots": selected_stock_slots,
-            "cash_reserve_slots": cash_reserve_slots,
-            "target_slots": target_slots,
-            "selected_sleeve_counts": stability_preview.get("selected_sleeve_counts") or {},
-            "selected_symbols": selected_symbols[:12],
-            "blockers": stability_preview.get("blockers") or [],
-            "production_gate_overridden": False,
-            "paper_review_plan": {
-                "status": "SCHEDULED" if selected_stock_slots > 0 else "NOT_SCHEDULED",
-                "source": "RESEARCH_PAPER_ONLY",
-                "signal_date": signal_date.isoformat(),
-                "trade_date": trade_date.isoformat() if trade_date else None,
-                "horizon_days": horizon_days,
-                "expected_review_date": expected_review_date.isoformat(),
-                "review_metrics": [
-                    "paper_trigger_status",
-                    "managed_return",
-                    "win_rate",
-                    "worst_return",
-                    "mae",
-                    "exit_reason",
-                    "cash_reserve_effect",
-                ],
-                "failure_actions": [
-                    "downgrade_candidate_if_not_triggerable",
-                    "replace_blocked_sleeve_if_managed_return_or_win_rate_fails",
-                    "keep_cash_reserve_for_unfilled_or_left_tail_slots",
-                ],
-                "creates_outcome": False,
-                "counts_as_formal_forward": False,
-            },
-            "note": "研究纸面上线候选仅用于观察与手工复盘，不写入正式前向样本，也不触发实盘交易。",
-        }
-
-    @staticmethod
-    def _replacement_research_trial_candidate_summary(
-        strategy_gates: dict[str, dict],
-        *,
-        signal_date: date,
-        trade_date: date | None,
-        horizon_days: int,
-    ) -> dict[str, Any]:
-        candidates = DailyPlanService._replacement_research_trial_candidate_summaries(
-            strategy_gates,
-            signal_date=signal_date,
-            trade_date=trade_date,
-            horizon_days=horizon_days,
-        )
-        if candidates:
-            return candidates[0]
-        return DailyPlanService._empty_replacement_research_trial_candidate_summary(
-            signal_date=signal_date,
-            trade_date=trade_date,
-            horizon_days=horizon_days,
-        )
-
-    @staticmethod
-    def _empty_replacement_research_trial_candidate_summary(
-        *,
-        signal_date: date,
-        trade_date: date | None,
-        horizon_days: int,
-    ) -> dict[str, Any]:
-        expected_review_date = signal_date + timedelta(days=max(1, horizon_days))
-        return {
-            "status": "NO_REPLACEMENT_RESEARCH_TRIAL_CANDIDATE",
-            "launch_scope": "RESEARCH_PAPER_ONLY",
-            "source": "STRATEGY_TRIAL_CANDIDATE_GATE",
-            "preview_only": True,
-            "safe_to_trade": False,
-            "forward_validation_eligible": False,
-            "creates_trade_thesis": False,
-            "creates_position": False,
-            "places_order": False,
-            "production_gate_overridden": False,
-            "recommended_research_slots": 0,
-            "max_research_slots": 0,
-            "full_slot_restore_supported": False,
-            "blockers": ["NO_TRIAL_CANDIDATE_EXPOSED_BY_STRATEGY_GATES"],
-            "paper_review_plan": {
-                "status": "NOT_SCHEDULED",
-                "source": "RESEARCH_PAPER_ONLY",
-                "signal_date": signal_date.isoformat(),
-                "trade_date": trade_date.isoformat() if trade_date else None,
-                "horizon_days": horizon_days,
-                "expected_review_date": expected_review_date.isoformat(),
-                "creates_outcome": False,
-                "counts_as_formal_forward": False,
-            },
-            "note": "当前策略门禁未暴露可替代 blocked sleeve 的研究候选。",
-        }
-
-    @staticmethod
-    def _replacement_research_trial_candidate_summaries(
-        strategy_gates: dict[str, dict],
-        *,
-        signal_date: date,
-        trade_date: date | None,
-        horizon_days: int,
-    ) -> list[dict[str, Any]]:
-        ranked: list[dict[str, Any]] = []
-        for strategy_key, gate in strategy_gates.items():
-            for candidate in gate.get("trial_candidates") or []:
-                if candidate.get("evidence_role") not in {"FORWARD_TRIAL", "EXPAND_SAMPLE"}:
-                    continue
-                ranked.append(
-                    {
-                        "strategy_key": strategy_key,
-                        "candidate": candidate,
-                        "score": (
-                            0,
-                            float(candidate.get("managed_average_return") or -999.0),
-                            float(candidate.get("managed_win_rate") or -999.0),
-                            int(candidate.get("selected_sample_count") or 0),
-                        ),
-                    }
-                )
-        for combo_strategy_key, combo_candidate, combo_score_tier in (
-            *DailyPlanService._trend_ex_cyclical_combo_trial_candidates_from_artifacts(),
-            (
-                "COMBO_WEAK_REPAIR_FILTERED",
-                DailyPlanService._simulated_combo_trial_candidate_from_artifact(),
-                1,
-            ),
-        ):
-            if combo_candidate is None or any(
-                str(item["candidate"].get("candidate_key") or "") == str(combo_candidate.get("candidate_key") or "")
-                for item in ranked
-            ):
-                continue
-            ranked.append(
-                {
-                    "strategy_key": combo_strategy_key,
-                    "candidate": combo_candidate,
-                    "score": (
-                        combo_score_tier,
-                        float(combo_candidate.get("managed_average_return") or -999.0),
-                        float(combo_candidate.get("managed_win_rate") or -999.0),
-                        int(combo_candidate.get("selected_sample_count") or 0),
-                    ),
-                }
-            )
-        ranked.sort(key=itemgetter("score"), reverse=True)
-        expected_review_date = signal_date + timedelta(days=max(1, horizon_days))
-        summaries: list[dict[str, Any]] = []
-        for item in ranked:
-            candidate = item["candidate"]
-            slot_review = DailyPlanService._replacement_research_slot_review(candidate.get("candidate_key"))
-            slot_policy = (slot_review or {}).get("slot_policy") or {}
-            recommended_slots = int(slot_policy.get("recommended_research_slots") or 2)
-            max_slots = int(slot_policy.get("max_research_slots") or recommended_slots)
-            slot_review_metrics = (slot_review or {}).get("selected_slot_review") or {}
-            review_flags = list(slot_policy.get("review_flags") or ["LEFT_TAIL_REVIEW_REQUIRED"])
-            blockers = list(slot_policy.get("blockers") or [])
-            if not blockers:
-                blockers = ["FULL_4_SLOT_RESTORE_NOT_SUPPORTED_WITHOUT_LIVE_OR_WIDER_COMBO_EVIDENCE"]
-            requires_left_tail_review = bool(slot_policy.get("requires_left_tail_review", True))
-            metrics = {
-                "sample_count": candidate.get("sample_count"),
-                "selected_sample_count": candidate.get("selected_sample_count"),
-                "signal_date_count": candidate.get("signal_date_count"),
-                "managed_win_rate": candidate.get("managed_win_rate"),
-                "managed_average_return": candidate.get("managed_average_return"),
-                "win_rate_20d": candidate.get("win_rate_20d"),
-                "average_return_20d": candidate.get("average_return_20d"),
-                "date_win_rate": candidate.get("date_win_rate"),
-                "average_date_return": candidate.get("average_date_return"),
-                "worst_date_return": candidate.get("worst_date_return"),
-                "worst_trade_return": candidate.get("worst_trade_return"),
-                "worst_mae": candidate.get("worst_mae"),
-            }
-            summaries.append(
-                {
-                    "status": "RESEARCH_TRIAL_SLOT_CANDIDATE",
-                    "launch_scope": "RESEARCH_PAPER_ONLY",
-                    "source": "STRATEGY_TRIAL_CANDIDATE_GATE",
-                    "preview_only": True,
-                    "safe_to_trade": False,
-                    "forward_validation_eligible": False,
-                    "creates_trade_thesis": False,
-                    "creates_position": False,
-                    "places_order": False,
-                    "production_gate_overridden": False,
-                    "strategy_key": item["strategy_key"],
-                    "candidate_key": candidate.get("candidate_key"),
-                    "candidate_type": candidate.get("candidate_type"),
-                    "label": candidate.get("label"),
-                    "evidence_role": candidate.get("evidence_role"),
-                    "gate_tier": candidate.get("gate_tier"),
-                    "next_action": candidate.get("next_action"),
-                    "base_rank_mode": candidate.get("base_rank_mode"),
-                    "metrics": metrics,
-                    "slot_review": slot_review,
-                    "recommended_research_slots": recommended_slots,
-                    "max_research_slots": max_slots,
-                    "full_slot_restore_supported": False,
-                    "requires_left_tail_review": requires_left_tail_review,
-                    "blockers": blockers,
-                    "review_flags": review_flags,
-                    "evidence_artifacts": candidate.get("evidence_artifacts") or [],
-                    "concentration_warning": (slot_review or {}).get("concentration_warning")
-                    or candidate.get("concentration_warning")
-                    or {},
-                    "historical_evidence": candidate.get("historical_evidence") or {},
-                    "failure_conditions": candidate.get("failure_conditions") or [
-                        "downgrade_if_combo_level_return_win_left_tail_or_sample_maturity_fails",
-                        "switch_to_stronger_alternative_after_two_non_improving_combo_reviews",
-                    ],
-                    "paper_review_plan": {
-                        "status": "SCHEDULED",
-                        "source": "RESEARCH_PAPER_ONLY",
-                        "signal_date": signal_date.isoformat(),
-                        "trade_date": trade_date.isoformat() if trade_date else None,
-                        "horizon_days": horizon_days,
-                        "expected_review_date": expected_review_date.isoformat(),
-                        "review_metrics": [
-                            "paper_trigger_status",
-                            "managed_return",
-                            "win_rate",
-                            "worst_return",
-                            "mae",
-                            "slot_fill",
-                            "candidate_vs_cash",
-                            "left_tail_monitor",
-                            "concentration_warning",
-                            "sample_maturity_speed",
-                            "replacement_event_evidence",
-                        ],
-                        "slot_policy": {
-                            "recommended_research_slots": recommended_slots,
-                            "max_research_slots": max_slots,
-                            "selected_slot_gate": slot_review_metrics.get("gate"),
-                            "requires_left_tail_review": requires_left_tail_review,
-                            "full_slot_restore_supported": False,
-                        },
-                        "failure_actions": [
-                            "downgrade_to_one_research_slot_if_left_tail_fails",
-                            "keep_cash_reserve_for_unfilled_or_left_tail_slots",
-                            "replace_candidate_if_offline_selected_edge_decays",
-                            "switch_to_backup_or_stronger_combo_if_concentration_persists",
-                        ],
-                        "creates_outcome": False,
-                        "counts_as_formal_forward": False,
-                    },
-                    "note": "替代研究候选只用于 capped research trial 预览；不得视为生产恢复、正式前向或真实持仓。",
-                }
-            )
-        return summaries
-
-    @staticmethod
-    def _trend_ex_cyclical_combo_trial_candidates_from_artifacts() -> list[tuple[str, dict[str, Any] | None, int]]:
-        primary_path = DailyPlanService.TREND_EX_CYCLICAL_SELECTED_AUDIT_PATH
-        mitigation_path = DailyPlanService.TREND_EX_CYCLICAL_CONCENTRATION_MITIGATION_PATH
-        if (
-            primary_path not in DailyPlanService.REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS
-            and mitigation_path not in DailyPlanService.REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS
-        ):
-            return []
-        try:
-            primary = json.loads(primary_path.read_text(encoding="utf-8")) if primary_path.exists() else {}
-            mitigation = json.loads(mitigation_path.read_text(encoding="utf-8")) if mitigation_path.exists() else {}
-        except (OSError, json.JSONDecodeError):
-            return []
-        candidates: list[tuple[str, dict[str, Any] | None, int]] = []
-        if primary.get("artifact") == "TREND_EX_CYCLICAL_SELECTED_AUDIT":
-            candidates.append(
-                (
-                    "COMBO_TREND_EX_CYCLICAL_RESEARCH",
-                    DailyPlanService._trend_ex_cyclical_combo_candidate(
-                        candidate_key="trend_ex_cyclical_combo_primary_150_90_v1",
-                        candidate_type="TREND_EX_CYCLICAL_SELECTED_RESEARCH_COMBO",
-                        label="TREND 非周期 3槽 150/90 研究组合",
-                        gate_tier="PRIMARY_150_90_NUMERIC_PASS_CONCENTRATION_REVIEW",
-                        next_action="SHOW_IN_DAILY_PLAN_RESEARCH_PREVIEW_WITH_CONCENTRATION_AUDIT",
-                        metrics=primary.get("metrics") or {},
-                        concentration=primary.get("concentration") or {},
-                        config=primary.get("primary_config") or {},
-                        filter_config=primary.get("primary_filter") or {},
-                        decision=primary.get("decision"),
-                        artifact_path=primary_path,
-                        backup_key="trend_ex_cyclical_combo_mitigation_157_90_v1",
-                    ),
-                    3,
-                )
-            )
-        best4 = (((mitigation.get("search_space") or {}).get("by_slots") or {}).get("4") or {}).get("best") or {}
-        if mitigation.get("artifact") == "TREND_EX_CYCLICAL_CONCENTRATION_MITIGATION" and best4:
-            candidates.append(
-                (
-                    "COMBO_TREND_EX_CYCLICAL_RESEARCH",
-                    DailyPlanService._trend_ex_cyclical_combo_candidate(
-                        candidate_key="trend_ex_cyclical_combo_mitigation_157_90_v1",
-                        candidate_type="TREND_EX_CYCLICAL_CONCENTRATION_MITIGATION_COMBO",
-                        label="TREND 非周期 4槽 157/90 风险缓解备选组合",
-                        gate_tier="BACKUP_157_90_CONCENTRATION_MITIGATION_REVIEW",
-                        next_action="KEEP_AS_BACKUP_IF_PRIMARY_CONCENTRATION_OR_LEFT_TAIL_BLOCKS",
-                        metrics=best4.get("metrics") or {},
-                        concentration=best4.get("concentration") or {},
-                        config=best4.get("config") or {},
-                        filter_config=best4.get("filter") or {},
-                        decision=mitigation.get("decision"),
-                        artifact_path=mitigation_path,
-                        backup_key=None,
-                    ),
-                    2,
-                )
-            )
-        return candidates
-
-    @staticmethod
-    def _trend_ex_cyclical_combo_candidate(
-        *,
-        candidate_key: str,
-        candidate_type: str,
-        label: str,
-        gate_tier: str,
-        next_action: str,
-        metrics: dict[str, Any],
-        concentration: dict[str, Any],
-        config: dict[str, Any],
-        filter_config: dict[str, Any],
-        decision: Any,
-        artifact_path: Path,
-        backup_key: str | None,
-    ) -> dict[str, Any]:
-        return {
-            "candidate_key": candidate_key,
-            "candidate_type": candidate_type,
-            "label": label,
-            "evidence_role": "EXPAND_SAMPLE",
-            "gate_tier": gate_tier,
-            "next_action": next_action,
-            "base_rank_mode": config.get("mode") or "score",
-            "sample_count": metrics.get("selected_trades"),
-            "selected_sample_count": metrics.get("selected_trades"),
-            "signal_date_count": metrics.get("signal_dates"),
-            "managed_win_rate": metrics.get("trade_win_rate_pct"),
-            "managed_average_return": metrics.get("average_trade_return_pct"),
-            "win_rate_20d": metrics.get("trade_win_rate_pct"),
-            "average_return_20d": metrics.get("average_trade_return_pct"),
-            "date_win_rate": metrics.get("date_win_rate_pct"),
-            "average_date_return": metrics.get("average_date_return_pct"),
-            "worst_date_return": metrics.get("worst_date_return_pct"),
-            "worst_trade_return": metrics.get("worst_trade_return_pct"),
-            "worst_mae": metrics.get("worst_mae_pct"),
-            "historical_evidence": {
-                "source": "HISTORICAL_REPLAY_SELECTED_ROW_COMBO_AUDIT",
-                "decision": decision,
-                "selected_by_sleeve": metrics.get("selected_by_sleeve") or {},
-                "config": config,
-                "filter": filter_config,
-                "provenance": "historical replay / simulated combo audit only",
-            },
-            "concentration_warning": DailyPlanService._trend_ex_cyclical_concentration_warning(concentration),
-            "failure_conditions": [
-                "downgrade_if_max_year_share_stays_ge_45pct_without_new_diversifying_evidence",
-                "downgrade_if_left_tail_breaks_worst_date_minus8_or_worst_mae_minus22_research_floor",
-                "downgrade_if_trade_win_or_average_return_falls_below_primary_combo_baseline",
-                "switch_to_backup_or_stronger_combo_after_two_non_improving_combo_level_reviews",
-            ],
-            "evidence_artifacts": [str(artifact_path)],
-            "backup_candidate_key": backup_key,
-        }
-
-    @staticmethod
-    def _trend_ex_cyclical_concentration_warning(concentration: dict[str, Any]) -> dict[str, Any]:
-        dates_with_two = concentration.get("dates_with_two_trend")
-        dates_with_two_count = concentration.get("dates_with_two_trend_count")
-        if dates_with_two_count is None and isinstance(dates_with_two, list):
-            dates_with_two_count = len(dates_with_two)
-        top_quarters = concentration.get("top_quarters")
-        if not top_quarters and isinstance(concentration.get("by_quarter_trades"), dict):
-            top_quarters = [
-                {"key": key, "count": count}
-                for key, count in sorted(
-                    concentration.get("by_quarter_trades", {}).items(),
-                    key=lambda item: int(item[1] or 0),
-                    reverse=True,
-                )[:8]
-            ]
-        return {
-            "flags": concentration.get("flags") or [],
-            "max_year_share_pct": concentration.get("max_year_share_pct"),
-            "max_quarter_share_pct": concentration.get("max_quarter_share_pct"),
-            "max_month_share_pct": concentration.get("max_month_share_pct"),
-            "dates_with_two_trend_count": dates_with_two_count,
-            "unique_symbols": concentration.get("unique_symbols"),
-            "repeated_symbol_count": concentration.get("repeated_symbol_count"),
-            "max_symbol_repeat": concentration.get("max_symbol_repeat"),
-            "by_year_trades": concentration.get("by_year_trades") or {},
-            "top_quarters": top_quarters or [],
-            "top_months": concentration.get("top_months") or [],
-        }
-
-    @staticmethod
-    def _wyckoff_structural_fifth_watch_from_artifact() -> dict[str, Any] | None:
-        path = DailyPlanService.WYCKOFF_STRUCTURAL_CAPACITY_SLOT_AUDIT_PATH
-        if not path.exists():
-            return None
-        try:
-            artifact = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-        if artifact.get("artifact") != "WYCKOFF_STRUCTURAL_CAPACITY_SLOT_AUDIT":
-            return None
-        decision = artifact.get("decision") or {}
-        watch = artifact.get("best_watch_package") or {}
-        metrics = watch.get("watch_metrics") or {}
-        rows = list(watch.get("watch_rows") or [])
-        if not metrics or not rows:
-            return None
-        return {
-            "candidate_key": "WYCKOFF_STRUCTURAL_FIFTH_WATCH",
-            "label": "Wyckoff 结构第五观察位",
-            "status": "RESEARCH_SHADOW_ONLY",
-            "launch_scope": "RESEARCH_SHADOW_ONLY",
-            "source": "LOCAL_HISTORICAL_REPLAY_CAPACITY_SLOT_AUDIT",
-            "source_artifact": str(path),
-            "supporting_artifacts": [
-                str(DailyPlanService.WYCKOFF_STRUCTURAL_SHADOW_SOURCE_AUDIT_PATH),
-                str(path),
-            ],
-            "base_combo_key": artifact.get("candidate_key"),
-            "filter_label": (watch.get("visible_source_filter") or {}).get("label"),
-            "strategy_keys": (watch.get("visible_source_filter") or {}).get("strategies") or [],
-            "metrics": {
-                "rows": metrics.get("rows"),
-                "signal_dates": metrics.get("signal_dates"),
-                "symbols": metrics.get("symbols"),
-                "win_rate_20d_pct": metrics.get("win_rate_20d_pct"),
-                "average_return_20d_pct": metrics.get("average_return_20d_pct"),
-                "worst_return_20d_pct": metrics.get("worst_return_20d_pct"),
-                "worst_mae_pct": metrics.get("worst_mae_pct"),
-                "top_year_share_pct": metrics.get("top_year_share_pct"),
-                "by_year": metrics.get("by_year") or {},
-            },
-            "source_metrics": watch.get("source_metrics") or {},
-            "rows": rows[:12],
-            "decision": {
-                "status": decision.get("status"),
-                "primary_action": decision.get("primary_action"),
-                "candidate_spec_count": decision.get("candidate_spec_count"),
-                "capacity_package_count": decision.get("capacity_package_count"),
-                "passing_capacity_package_count": decision.get("passing_capacity_package_count"),
-                "watch_candidate_count": decision.get("watch_candidate_count"),
-            },
-            "safe_to_trade": False,
-            "forward_validation_eligible": False,
-            "creates_trade_thesis": False,
-            "creates_position": False,
-            "places_order": False,
-            "counts_as_formal_forward": False,
-            "switch_daily_plan_current": False,
-            "affects_candidate_ranking": False,
-            "fills_capacity_slot": False,
-            "can_confirm_buy": False,
-            "blockers": [
-                "NOT_PRIMARY_COMBO",
-                "CAPACITY_FILL_GATE_FAILED",
-                "RESEARCH_SHADOW_ONLY",
-            ],
-            "note": "仅作为第五观察位展示 Wyckoff 结构样本，不替代主组合，不补正式槽位，不生成 thesis、position 或订单。",
-        }
-
-    @staticmethod
-    def _ifind_pit_roe_research_candidate_from_artifact() -> dict[str, Any] | None:
-        path = DailyPlanService.IFIND_PIT_ROE_EXECUTABLE_ABSORPTION_PRECHECK_PATH
-        if not path.exists():
-            return None
-        try:
-            artifact = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-        proposal_path = DailyPlanService.IFIND_PIT_ROE_RESEARCH_WIRING_PROPOSAL_PATH
-        proposal: dict[str, Any] = {}
-        if proposal_path.exists():
-            try:
-                proposal = json.loads(proposal_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                proposal = {}
-            if proposal.get("artifact") != "IFIND_TEMP_PIT_ROE_RESEARCH_WIRING_PROPOSAL":
-                proposal = {}
-        paper_review_path = DailyPlanService.IFIND_PIT_ROE_PAPER_REVIEW_AUDIT_PATH
-        paper_review: dict[str, Any] = {}
-        if paper_review_path.exists():
-            try:
-                paper_review = json.loads(paper_review_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                paper_review = {}
-            if paper_review.get("artifact") != "IFIND_TEMP_PIT_ROE_PAPER_REVIEW_AUDIT":
-                paper_review = {}
-        formal_preflight_path = DailyPlanService.IFIND_PIT_ROE_FORMAL_REVIEW_PREFLIGHT_PATH
-        formal_preflight: dict[str, Any] = {}
-        if formal_preflight_path.exists():
-            try:
-                formal_preflight = json.loads(formal_preflight_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                formal_preflight = {}
-            if formal_preflight.get("artifact") != "IFIND_TEMP_PIT_ROE_FORMAL_REVIEW_PREFLIGHT":
-                formal_preflight = {}
-        manual_review_path = DailyPlanService.IFIND_PIT_ROE_MANUAL_REVIEW_PACKET_PATH
-        manual_review: dict[str, Any] = {}
-        if manual_review_path.exists():
-            try:
-                manual_review = json.loads(manual_review_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                manual_review = {}
-            if manual_review.get("artifact") != "IFIND_TEMP_PIT_ROE_MANUAL_REVIEW_PACKET":
-                manual_review = {}
-        quota_plan_path = DailyPlanService.IFIND_BREAKTHROUGH_QUOTA_PLAN_PATH
-        quota_plan: dict[str, Any] = {}
-        if quota_plan_path.exists():
-            try:
-                quota_plan = json.loads(quota_plan_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                quota_plan = {}
-            if quota_plan.get("artifact") != "IFIND_TEMP_BREAKTHROUGH_QUOTA_PLAN":
-                quota_plan = {}
-        signoff_path = DailyPlanService.IFIND_PIT_ROE_SIGNOFF_READINESS_PATH
-        signoff_readiness: dict[str, Any] = {}
-        if signoff_path.exists():
-            try:
-                signoff_readiness = json.loads(signoff_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                signoff_readiness = {}
-            if signoff_readiness.get("artifact") != "IFIND_TEMP_PIT_ROE_SIGNOFF_READINESS":
-                signoff_readiness = {}
-        draft_path = DailyPlanService.IFIND_PIT_ROE_ABSORPTION_DRAFT_PRECHECK_PATH
-        absorption_draft: dict[str, Any] = {}
-        if draft_path.exists():
-            try:
-                absorption_draft = json.loads(draft_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                absorption_draft = {}
-            if absorption_draft.get("artifact") != "IFIND_TEMP_PIT_ROE_ABSORPTION_DRAFT_PRECHECK":
-                absorption_draft = {}
-        approval_gate_path = DailyPlanService.IFIND_PIT_ROE_FORMAL_APPROVAL_GATE_PATH
-        formal_approval_gate: dict[str, Any] = {}
-        if approval_gate_path.exists():
-            try:
-                formal_approval_gate = json.loads(approval_gate_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                formal_approval_gate = {}
-            if formal_approval_gate.get("artifact") != "IFIND_TEMP_PIT_ROE_FORMAL_APPROVAL_GATE":
-                formal_approval_gate = {}
-        final_application_path = DailyPlanService.IFIND_PIT_ROE_FINAL_APPLICATION_AUDIT_PATH
-        final_application_audit: dict[str, Any] = {}
-        if final_application_path.exists():
-            try:
-                final_application_audit = json.loads(final_application_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                final_application_audit = {}
-            if final_application_audit.get("artifact") != "IFIND_TEMP_PIT_ROE_FINAL_APPLICATION_AUDIT":
-                final_application_audit = {}
-        approval_input_path = DailyPlanService.IFIND_PIT_ROE_FORMAL_APPROVAL_INPUT_PACK_PATH
-        approval_input_pack: dict[str, Any] = {}
-        if approval_input_path.exists():
-            try:
-                approval_input_pack = json.loads(approval_input_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                approval_input_pack = {}
-            if approval_input_pack.get("artifact") != "IFIND_TEMP_PIT_ROE_FORMAL_APPROVAL_INPUT_PACK":
-                approval_input_pack = {}
-        application_review_path = DailyPlanService.IFIND_PIT_ROE_ABSORPTION_APPLICATION_REVIEW_PATH
-        absorption_application_review: dict[str, Any] = {}
-        if application_review_path.exists():
-            try:
-                absorption_application_review = json.loads(application_review_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                absorption_application_review = {}
-            if (
-                absorption_application_review.get("artifact")
-                != "IFIND_TEMP_PIT_ROE_ABSORPTION_APPLICATION_REVIEW"
-            ):
-                absorption_application_review = {}
-        event_exception_path = DailyPlanService.IFIND_603501_EVENT_EXCEPTION_AUDIT_PATH
-        event_exception_audit: dict[str, Any] = {}
-        if event_exception_path.exists():
-            try:
-                event_exception_audit = json.loads(event_exception_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                event_exception_audit = {}
-            if event_exception_audit.get("artifact") != "IFIND_TEMP_603501_EVENT_EXCEPTION_AUDIT":
-                event_exception_audit = {}
-        industry_shock_path = DailyPlanService.IFIND_603501_INDUSTRY_SHOCK_AUDIT_PATH
-        industry_shock_audit: dict[str, Any] = {}
-        if industry_shock_path.exists():
-            try:
-                industry_shock_audit = json.loads(industry_shock_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                industry_shock_audit = {}
-            if industry_shock_audit.get("artifact") != "IFIND_TEMP_603501_INDUSTRY_SHOCK_AUDIT":
-                industry_shock_audit = {}
-        industry_precision_path = DailyPlanService.IFIND_603501_INDUSTRY_PRECISION_REQUEST_AUDIT_PATH
-        industry_precision_audit: dict[str, Any] = {}
-        if industry_precision_path.exists():
-            try:
-                industry_precision_audit = json.loads(industry_precision_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                industry_precision_audit = {}
-            if industry_precision_audit.get("artifact") != "IFIND_TEMP_603501_INDUSTRY_PRECISION_REQUEST_AUDIT":
-                industry_precision_audit = {}
-        pit_concept_path = DailyPlanService.IFIND_PIT_CONCEPT_FULL_COMBO_AUDIT_PATH
-        pit_concept_audit: dict[str, Any] = {}
-        if pit_concept_path.exists():
-            try:
-                pit_concept_audit = json.loads(pit_concept_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                pit_concept_audit = {}
-            if pit_concept_audit.get("artifact") != "IFIND_TEMP_PIT_CONCEPT_FULL_COMBO_AUDIT":
-                pit_concept_audit = {}
-        disclosure_visibility_path = DailyPlanService.IFIND_PIT_ROE_DISCLOSURE_VISIBILITY_AUDIT_PATH
-        disclosure_visibility: dict[str, Any] = {}
-        if disclosure_visibility_path.exists():
-            try:
-                disclosure_visibility = json.loads(disclosure_visibility_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                disclosure_visibility = {}
-            if disclosure_visibility.get("artifact") != "IFIND_TEMP_PIT_ROE_DISCLOSURE_VISIBILITY_AUDIT":
-                disclosure_visibility = {}
-        disclosure_supplement_path = DailyPlanService.IFIND_PIT_ROE_DISCLOSURE_VISIBILITY_SUPPLEMENT_PATH
-        disclosure_supplement: dict[str, Any] = {}
-        if disclosure_supplement_path.exists():
-            try:
-                disclosure_supplement = json.loads(disclosure_supplement_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                disclosure_supplement = {}
-            if disclosure_supplement.get("artifact") != "IFIND_TEMP_PIT_ROE_DISCLOSURE_VISIBILITY_SUPPLEMENT":
-                disclosure_supplement = {}
-        half_month_plan_path = DailyPlanService.IFIND_HALF_MONTH_BREAKTHROUGH_PLAN_PATH
-        half_month_plan: dict[str, Any] = {}
-        if half_month_plan_path.exists():
-            try:
-                half_month_plan = json.loads(half_month_plan_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                half_month_plan = {}
-            if half_month_plan.get("artifact") != "IFIND_TEMP_HALF_MONTH_BREAKTHROUGH_PLAN":
-                half_month_plan = {}
-        p1_coverage_path = DailyPlanService.IFIND_P1_LEFT_TAIL_FACTOR_COVERAGE_AUDIT_PATH
-        p1_coverage_audit: dict[str, Any] = {}
-        if p1_coverage_path.exists():
-            try:
-                p1_coverage_audit = json.loads(p1_coverage_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                p1_coverage_audit = {}
-            if p1_coverage_audit.get("artifact") != "IFIND_TEMP_P1_LEFT_TAIL_FACTOR_COVERAGE_AUDIT":
-                p1_coverage_audit = {}
-        precision_pack_path = DailyPlanService.IFIND_NEXT_PRECISION_REQUEST_PACK_PATH
-        precision_request_pack: dict[str, Any] = {}
-        if precision_pack_path.exists():
-            try:
-                precision_request_pack = json.loads(precision_pack_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                precision_request_pack = {}
-            if precision_request_pack.get("artifact") != "IFIND_TEMP_NEXT_PRECISION_REQUEST_PACK":
-                precision_request_pack = {}
-        if artifact.get("artifact") != "IFIND_TEMP_PIT_ROE_EXECUTABLE_ABSORPTION_PRECHECK":
-            return None
-
-        decision = artifact.get("decision") or {}
-        proposal_decision = proposal.get("decision") or {}
-        paper_decision = paper_review.get("decision") or {}
-        formal_decision = formal_preflight.get("decision") or {}
-        manual_decision = manual_review.get("decision") or {}
-        numeric = artifact.get("numeric_evidence") or {}
-        metrics = numeric.get("best_after_metrics") or {}
-        if not metrics or not numeric.get("best_rule_key"):
-            return None
-        concentration = numeric.get("best_after_concentration") or {}
-        added_concentration = numeric.get("best_added_concentration") or {}
-        rule = artifact.get("rule_review") or {}
-        boundary = artifact.get("research_boundary") or {}
-        wiring_proposed = bool(proposal_decision.get("research_wiring_proposed"))
-        application_review_decision = absorption_application_review.get("decision") or {}
-        application_review_ready = bool(application_review_decision.get("application_review_ready"))
-        active_absorption = (
-            application_review_decision.get("absorption")
-            if application_review_ready and application_review_decision.get("absorption")
-            else decision.get("absorption")
-        )
-        active_review_status = (
-            application_review_decision.get("status")
-            if application_review_ready and application_review_decision.get("status")
-            else paper_decision.get("status") or proposal_decision.get("status") or decision.get("status")
-        )
-        paper_review_passed = paper_decision.get("paper_review_status") == "PASSED_RESEARCH_ONLY"
-        review_flags = [] if paper_review_passed else ["PAPER_FORMAL_REVIEW_MISSING"]
-        if not wiring_proposed:
-            review_flags.append("STRATEGY_WIRING_NOT_PROPOSED")
-        supporting_artifacts = []
-        if artifact.get("source_artifact"):
-            supporting_artifacts.append(artifact.get("source_artifact"))
-        if proposal:
-            supporting_artifacts.append(str(proposal_path))
-        if paper_review:
-            supporting_artifacts.append(str(paper_review_path))
-        if formal_preflight:
-            supporting_artifacts.append(str(formal_preflight_path))
-        if manual_review:
-            supporting_artifacts.append(str(manual_review_path))
-        if quota_plan:
-            supporting_artifacts.append(str(quota_plan_path))
-        if signoff_readiness:
-            supporting_artifacts.append(str(signoff_path))
-        if absorption_draft:
-            supporting_artifacts.append(str(draft_path))
-        if formal_approval_gate:
-            supporting_artifacts.append(str(approval_gate_path))
-        if final_application_audit:
-            supporting_artifacts.append(str(final_application_path))
-        if approval_input_pack:
-            supporting_artifacts.append(str(approval_input_path))
-        if absorption_application_review:
-            supporting_artifacts.append(str(application_review_path))
-        if event_exception_audit:
-            supporting_artifacts.append(str(event_exception_path))
-        if industry_shock_audit:
-            supporting_artifacts.append(str(industry_shock_path))
-        if industry_precision_audit:
-            supporting_artifacts.append(str(industry_precision_path))
-        if pit_concept_audit:
-            supporting_artifacts.append(str(pit_concept_path))
-        if disclosure_visibility:
-            supporting_artifacts.append(str(disclosure_visibility_path))
-        if disclosure_supplement:
-            supporting_artifacts.append(str(disclosure_supplement_path))
-        if half_month_plan:
-            supporting_artifacts.append(str(half_month_plan_path))
-        if p1_coverage_audit:
-            supporting_artifacts.append(str(p1_coverage_path))
-        if precision_request_pack:
-            supporting_artifacts.append(str(precision_pack_path))
-        replacement_supply_summary_path = DailyPlanService.IFIND_REPLACEMENT_SUPPLY_SUMMARY_AUDIT_PATH
-        replacement_supply_summary: dict[str, Any] = {}
-        if replacement_supply_summary_path.exists():
-            try:
-                replacement_supply_summary = json.loads(
-                    replacement_supply_summary_path.read_text(encoding="utf-8")
-                )
-            except (OSError, json.JSONDecodeError):
-                replacement_supply_summary = {}
-            if replacement_supply_summary.get("artifact") != "IFIND_TEMP_REPLACEMENT_SUPPLY_SUMMARY_AUDIT":
-                replacement_supply_summary = {}
-        if replacement_supply_summary:
-            supporting_artifacts.append(str(replacement_supply_summary_path))
-        return {
-            "candidate_key": "ifind_pit_roe_lte10_executable_global_fill_v1",
-            "label": "iFinD PIT ROE 质量补位候选",
-            "status": (
-                "FORMAL_REVIEWED_RESEARCH_CANDIDATE_READY_NO_TRADE"
-                if application_review_ready
-                else "PAPER_REVIEW_PASSED_RESEARCH_ONLY"
-                if paper_review_passed
-                else "RESEARCH_WIRING_PROPOSED_PAPER_REVIEW_PENDING"
-                if wiring_proposed
-                else "RESEARCH_WIRING_CANDIDATE_ONLY"
-            ),
-            "launch_scope": "RESEARCH_ONLY_IFIND",
-            "source": "IFIND_PIT_ROE_EXECUTABLE_PRECHECK",
-            "source_artifact": str(path),
-            "audit_artifact": str(path),
-            "wiring_proposal_artifact": str(proposal_path) if proposal else None,
-            "paper_review_artifact": str(paper_review_path) if paper_review else None,
-            "formal_review_preflight_artifact": str(formal_preflight_path) if formal_preflight else None,
-            "manual_review_packet_artifact": str(manual_review_path) if manual_review else None,
-            "quota_plan_artifact": str(quota_plan_path) if quota_plan else None,
-            "signoff_readiness_artifact": str(signoff_path) if signoff_readiness else None,
-            "absorption_draft_precheck_artifact": str(draft_path) if absorption_draft else None,
-            "formal_approval_gate_artifact": str(approval_gate_path) if formal_approval_gate else None,
-            "final_application_audit_artifact": str(final_application_path) if final_application_audit else None,
-            "formal_approval_input_pack_artifact": str(approval_input_path) if approval_input_pack else None,
-            "absorption_application_review_artifact": (
-                str(application_review_path) if absorption_application_review else None
-            ),
-            "event_exception_603501_audit_artifact": str(event_exception_path) if event_exception_audit else None,
-            "industry_shock_603501_audit_artifact": str(industry_shock_path) if industry_shock_audit else None,
-            "industry_precision_603501_audit_artifact": (
-                str(industry_precision_path) if industry_precision_audit else None
-            ),
-            "pit_concept_full_combo_audit_artifact": str(pit_concept_path) if pit_concept_audit else None,
-            "disclosure_visibility_audit_artifact": str(disclosure_visibility_path) if disclosure_visibility else None,
-            "disclosure_visibility_supplement_artifact": (
-                str(disclosure_supplement_path) if disclosure_supplement else None
-            ),
-            "half_month_breakthrough_plan_artifact": str(half_month_plan_path) if half_month_plan else None,
-            "p1_left_tail_factor_coverage_audit_artifact": str(p1_coverage_path) if p1_coverage_audit else None,
-            "next_precision_request_pack_artifact": str(precision_pack_path) if precision_request_pack else None,
-            "replacement_supply_summary_audit_artifact": (
-                str(replacement_supply_summary_path) if replacement_supply_summary else None
-            ),
-            "supporting_artifacts": supporting_artifacts,
-            "base_combo_key": "trend_ex_cyclical_combo_context_source_163_93_v1",
-            "rule_key": numeric.get("best_rule_key"),
-            "metrics": {
-                "selected_sample_count": metrics.get("selected_trades"),
-                "sample_count": metrics.get("selected_trades"),
-                "signal_date_count": metrics.get("signal_dates"),
-                "selected_trades": metrics.get("selected_trades"),
-                "signal_dates": metrics.get("signal_dates"),
-                "managed_win_rate": metrics.get("trade_win_rate_pct"),
-                "managed_average_return": metrics.get("average_trade_return_pct"),
-                "average_date_return": metrics.get("average_date_return_pct"),
-                "worst_date_return": metrics.get("worst_date_return_pct"),
-                "worst_trade_return": metrics.get("worst_trade_return_pct"),
-                "worst_mae": metrics.get("worst_mae_pct"),
-                "date_win_rate_pct": metrics.get("date_win_rate_pct"),
-                "selected_by_sleeve": metrics.get("selected_by_sleeve") or {},
-            },
-            "delta": numeric.get("best_delta") or {},
-            "concentration_warning": {
-                "flags": concentration.get("flags") or [],
-                "max_year_share_pct": concentration.get("max_year_share_pct"),
-                "max_quarter_share_pct": concentration.get("max_quarter_share_pct"),
-                "max_month_share_pct": concentration.get("max_month_share_pct"),
-                "dates_with_two_trend_count": concentration.get("dates_with_two_trend_count"),
-                "unique_symbols": concentration.get("unique_symbols"),
-                "repeated_symbol_count": concentration.get("repeated_symbol_count"),
-                "max_symbol_repeat": concentration.get("max_symbol_repeat"),
-            },
-            "added_concentration": added_concentration,
-            "rule": {
-                "threshold": rule.get("threshold"),
-                "ranker": rule.get("ranker"),
-                "replacement_return_cap": rule.get("replacement_return_cap"),
-                "max_added_per_year": rule.get("max_added_per_year"),
-                "max_added_per_sleeve": rule.get("max_added_per_sleeve"),
-                "max_added_per_month": rule.get("max_added_per_month"),
-                "removed_symbols": rule.get("removed_symbols") or [],
-                "added_rows": list(rule.get("added_rows") or [])[:12],
-            },
-            "wiring_proposal": proposal.get("wiring_proposal") or {},
-            "paper_review": {
-                "status": paper_decision.get("status"),
-                "paper_review_status": paper_decision.get("paper_review_status"),
-                "research_only_ready": bool(paper_decision.get("research_only_ready")),
-                "production_ready": bool(paper_decision.get("production_ready")),
-                "switch_daily_plan_current": bool(paper_decision.get("switch_daily_plan_current")),
-                "remaining_switch_blockers": paper_review.get("remaining_switch_blockers") or [],
-                "gate_checks": paper_review.get("gate_checks") or [],
-            }
-            if paper_review
-            else {},
-            "formal_review_preflight": {
-                "status": formal_decision.get("status"),
-                "formal_review_ready": bool(formal_decision.get("formal_review_ready")),
-                "absorption_ready": bool(formal_decision.get("absorption_ready")),
-                "production_ready": bool(formal_decision.get("production_ready")),
-                "switch_daily_plan_current": bool(formal_decision.get("switch_daily_plan_current")),
-                "safe_to_trade": bool(formal_decision.get("safe_to_trade")),
-                "blocker_count": int(formal_decision.get("blocker_count") or 0),
-                "blockers": formal_decision.get("blockers") or [],
-                "requirements": formal_preflight.get("requirements") or [],
-            }
-            if formal_preflight
-            else {},
-            "manual_review_packet": {
-                "status": manual_decision.get("status"),
-                "primary_action": manual_decision.get("primary_action"),
-                "recommended_action": manual_decision.get("recommended_action"),
-                "research_ready": bool(manual_decision.get("research_ready")),
-                "manual_review_required": bool(manual_decision.get("manual_review_required")),
-                "manual_review_approved": bool(manual_decision.get("manual_review_approved")),
-                "formal_review_ready": bool(manual_decision.get("formal_review_ready")),
-                "absorption_ready": bool(manual_decision.get("absorption_ready")),
-                "production_ready": bool(manual_decision.get("production_ready")),
-                "switch_daily_plan_current": bool(manual_decision.get("switch_daily_plan_current")),
-                "safe_to_trade": bool(manual_decision.get("safe_to_trade")),
-                "blocker_count": int(manual_decision.get("blocker_count") or 0),
-                "blockers": manual_decision.get("blockers") or [],
-                "evidence_summary": manual_review.get("evidence_summary") or {},
-                "half_month_ifind_priority": manual_review.get("half_month_ifind_priority") or {},
-                "required_reviewer_decisions": list(manual_review.get("required_reviewer_decisions") or [])[:6],
-            }
-            if manual_review
-            else {},
-            "quota_plan": {
-                "status": (quota_plan.get("decision") or {}).get("status"),
-                "primary_action": (quota_plan.get("decision") or {}).get("primary_action"),
-                "current_best_path": (quota_plan.get("decision") or {}).get("current_best_path"),
-                "daily_line_gap_priority": (quota_plan.get("decision") or {}).get("daily_line_gap_priority"),
-                "absorption_status": (quota_plan.get("decision") or {}).get("absorption_status"),
-                "production_ready": bool((quota_plan.get("decision") or {}).get("production_ready")),
-                "switch_daily_plan_current": bool(
-                    (quota_plan.get("decision") or {}).get("switch_daily_plan_current")
-                ),
-                "safe_to_trade": bool((quota_plan.get("decision") or {}).get("safe_to_trade")),
-                "request_budget": quota_plan.get("request_budget") or {},
-                "action_plan": list(quota_plan.get("action_plan") or [])[:4],
-            }
-            if quota_plan
-            else {},
-            "signoff_readiness": {
-                "status": (signoff_readiness.get("decision") or {}).get("status"),
-                "primary_action": (signoff_readiness.get("decision") or {}).get("primary_action"),
-                "research_signoff_ready": bool(
-                    (signoff_readiness.get("decision") or {}).get("research_signoff_ready")
-                ),
-                "research_signoff_default": (signoff_readiness.get("decision") or {}).get(
-                    "research_signoff_default"
-                ),
-                "formal_absorption_ready": bool(
-                    (signoff_readiness.get("decision") or {}).get("formal_absorption_ready")
-                ),
-                "manual_review_approved": bool(
-                    (signoff_readiness.get("decision") or {}).get("manual_review_approved")
-                ),
-                "production_ready": bool((signoff_readiness.get("decision") or {}).get("production_ready")),
-                "switch_daily_plan_current": bool(
-                    (signoff_readiness.get("decision") or {}).get("switch_daily_plan_current")
-                ),
-                "safe_to_trade": bool((signoff_readiness.get("decision") or {}).get("safe_to_trade")),
-                "blocker_count": int((signoff_readiness.get("decision") or {}).get("blocker_count") or 0),
-                "blockers": (signoff_readiness.get("decision") or {}).get("blockers") or [],
-                "signoff_items": list(signoff_readiness.get("signoff_items") or [])[:6],
-            }
-            if signoff_readiness
-            else {},
-            "absorption_draft_precheck": {
-                "status": (absorption_draft.get("decision") or {}).get("status"),
-                "primary_action": (absorption_draft.get("decision") or {}).get("primary_action"),
-                "draft_ready": bool((absorption_draft.get("decision") or {}).get("draft_ready")),
-                "application_ready": bool((absorption_draft.get("decision") or {}).get("application_ready")),
-                "research_signoff_ready": bool(
-                    (absorption_draft.get("decision") or {}).get("research_signoff_ready")
-                ),
-                "formal_absorption_ready": bool(
-                    (absorption_draft.get("decision") or {}).get("formal_absorption_ready")
-                ),
-                "manual_review_approved": bool(
-                    (absorption_draft.get("decision") or {}).get("manual_review_approved")
-                ),
-                "production_ready": bool((absorption_draft.get("decision") or {}).get("production_ready")),
-                "switch_daily_plan_current": bool(
-                    (absorption_draft.get("decision") or {}).get("switch_daily_plan_current")
-                ),
-                "safe_to_trade": bool((absorption_draft.get("decision") or {}).get("safe_to_trade")),
-                "blocker_count": int((absorption_draft.get("decision") or {}).get("blocker_count") or 0),
-                "blockers": (absorption_draft.get("decision") or {}).get("blockers") or [],
-                "draft_change_plan": absorption_draft.get("draft_change_plan") or {},
-                "draft_checks": list(absorption_draft.get("draft_checks") or [])[:8],
-            }
-            if absorption_draft
-            else {},
-            "formal_approval_gate": {
-                "status": (formal_approval_gate.get("decision") or {}).get("status"),
-                "primary_action": (formal_approval_gate.get("decision") or {}).get("primary_action"),
-                "formal_approval_present": bool(
-                    (formal_approval_gate.get("decision") or {}).get("formal_approval_present")
-                ),
-                "formal_approval_valid": bool(
-                    (formal_approval_gate.get("decision") or {}).get("formal_approval_valid")
-                ),
-                "draft_ready": bool((formal_approval_gate.get("decision") or {}).get("draft_ready")),
-                "application_ready": bool((formal_approval_gate.get("decision") or {}).get("application_ready")),
-                "production_ready": bool((formal_approval_gate.get("decision") or {}).get("production_ready")),
-                "switch_daily_plan_current": bool(
-                    (formal_approval_gate.get("decision") or {}).get("switch_daily_plan_current")
-                ),
-                "safe_to_trade": bool((formal_approval_gate.get("decision") or {}).get("safe_to_trade")),
-                "blocker_count": int((formal_approval_gate.get("decision") or {}).get("blocker_count") or 0),
-                "blockers": (formal_approval_gate.get("decision") or {}).get("blockers") or [],
-                "approval_checks": list(formal_approval_gate.get("approval_checks") or [])[:8],
-            }
-            if formal_approval_gate
-            else {},
-            "final_application_audit": {
-                "status": (final_application_audit.get("decision") or {}).get("status"),
-                "primary_action": (final_application_audit.get("decision") or {}).get("primary_action"),
-                "evidence_ready_for_research_signoff": bool(
-                    (final_application_audit.get("decision") or {}).get("evidence_ready_for_research_signoff")
-                ),
-                "application_ready": bool((final_application_audit.get("decision") or {}).get("application_ready")),
-                "absorption": (final_application_audit.get("decision") or {}).get("absorption"),
-                "production_ready": bool((final_application_audit.get("decision") or {}).get("production_ready")),
-                "switch_daily_plan_current": bool(
-                    (final_application_audit.get("decision") or {}).get("switch_daily_plan_current")
-                ),
-                "safe_to_trade": bool((final_application_audit.get("decision") or {}).get("safe_to_trade")),
-                "blocker_count": int((final_application_audit.get("decision") or {}).get("blocker_count") or 0),
-                "blockers": (final_application_audit.get("decision") or {}).get("blockers") or [],
-                "application_checks": list(final_application_audit.get("application_checks") or [])[:12],
-                "left_tail_interpretation": final_application_audit.get("left_tail_interpretation") or {},
-            }
-            if final_application_audit
-            else {},
-            "formal_approval_input_pack": {
-                "status": (approval_input_pack.get("decision") or {}).get("status"),
-                "primary_action": (approval_input_pack.get("decision") or {}).get("primary_action"),
-                "ready_for_reviewer": bool((approval_input_pack.get("decision") or {}).get("ready_for_reviewer")),
-                "approval_artifact_created": bool(
-                    (approval_input_pack.get("decision") or {}).get("approval_artifact_created")
-                ),
-                "formal_absorption_approved": bool(
-                    (approval_input_pack.get("decision") or {}).get("formal_absorption_approved")
-                ),
-                "application_ready": bool((approval_input_pack.get("decision") or {}).get("application_ready")),
-                "production_ready": bool((approval_input_pack.get("decision") or {}).get("production_ready")),
-                "switch_daily_plan_current": bool(
-                    (approval_input_pack.get("decision") or {}).get("switch_daily_plan_current")
-                ),
-                "safe_to_trade": bool((approval_input_pack.get("decision") or {}).get("safe_to_trade")),
-                "blockers": (approval_input_pack.get("decision") or {}).get("blockers") or [],
-                "approval_input_summary": approval_input_pack.get("approval_input_summary") or {},
-                "reviewer_questions": list(approval_input_pack.get("reviewer_questions") or [])[:4],
-                "strict_rules": list(approval_input_pack.get("strict_rules") or [])[:4],
-            }
-            if approval_input_pack
-            else {},
-            "absorption_application_review": {
-                "status": application_review_decision.get("status"),
-                "application_review_ready": bool(application_review_decision.get("application_review_ready")),
-                "absorption": application_review_decision.get("absorption"),
-                "production_ready": bool(application_review_decision.get("production_ready")),
-                "switch_daily_plan_current": bool(application_review_decision.get("switch_daily_plan_current")),
-                "safe_to_trade": bool(application_review_decision.get("safe_to_trade")),
-                "creates_trade_thesis": bool(application_review_decision.get("creates_trade_thesis")),
-                "creates_position": bool(application_review_decision.get("creates_position")),
-                "places_order": bool(application_review_decision.get("places_order")),
-                "counts_as_formal_forward": bool(application_review_decision.get("counts_as_formal_forward")),
-                "blocker_count": int(application_review_decision.get("blocker_count") or 0),
-                "blockers": application_review_decision.get("blockers") or [],
-                "allowed_next_actions": absorption_application_review.get("allowed_next_actions") or [],
-                "forbidden_effects": absorption_application_review.get("forbidden_effects") or [],
-                "application_checks": list(absorption_application_review.get("application_checks") or [])[:6],
-            }
-            if absorption_application_review
-            else {},
-            "replacement_supply_summary_audit": {
-                "status": (replacement_supply_summary.get("decision") or {}).get("status"),
-                "primary_action": (replacement_supply_summary.get("decision") or {}).get("primary_action"),
-                "can_absorb": bool((replacement_supply_summary.get("decision") or {}).get("can_absorb")),
-                "total_candidate_count": int(
-                    (replacement_supply_summary.get("decision") or {}).get("total_candidate_count") or 0
-                ),
-                "total_dated_candidate_count": int(
-                    (replacement_supply_summary.get("decision") or {}).get("total_dated_candidate_count") or 0
-                ),
-                "production_ready": bool((replacement_supply_summary.get("decision") or {}).get("production_ready")),
-                "switch_daily_plan_current": bool(
-                    (replacement_supply_summary.get("decision") or {}).get("switch_daily_plan_current")
-                ),
-                "safe_to_trade": bool((replacement_supply_summary.get("decision") or {}).get("safe_to_trade")),
-                "stop_keyword_clusters": (replacement_supply_summary.get("decision") or {}).get(
-                    "stop_keyword_clusters"
-                )
-                or [],
-                "interpretation": replacement_supply_summary.get("interpretation") or {},
-                "batch_summaries": list(replacement_supply_summary.get("batch_summaries") or [])[:3],
-            }
-            if replacement_supply_summary
-            else {},
-            "event_exception_603501_audit": {
-                "status": (event_exception_audit.get("decision") or {}).get("status"),
-                "primary_action": (event_exception_audit.get("decision") or {}).get("primary_action"),
-                "event_explained": bool((event_exception_audit.get("decision") or {}).get("event_explained")),
-                "can_form_absorbable_rule": bool(
-                    (event_exception_audit.get("decision") or {}).get("can_form_absorbable_rule")
-                ),
-                "absorption": (event_exception_audit.get("decision") or {}).get("absorption"),
-                "production_ready": bool((event_exception_audit.get("decision") or {}).get("production_ready")),
-                "switch_daily_plan_current": bool(
-                    (event_exception_audit.get("decision") or {}).get("switch_daily_plan_current")
-                ),
-                "safe_to_trade": bool((event_exception_audit.get("decision") or {}).get("safe_to_trade")),
-                "blockers": (event_exception_audit.get("decision") or {}).get("blockers") or [],
-                "target": event_exception_audit.get("target") or {},
-                "summary": event_exception_audit.get("summary") or {},
-                "dated_adverse_before_signal_rows": list(
-                    event_exception_audit.get("dated_adverse_before_signal_rows") or []
-                )[:8],
-            }
-            if event_exception_audit
-            else {},
-            "industry_shock_603501_audit": {
-                "status": (industry_shock_audit.get("decision") or {}).get("status"),
-                "primary_action": (industry_shock_audit.get("decision") or {}).get("primary_action"),
-                "local_industry_shape_explained": bool(
-                    (industry_shock_audit.get("decision") or {}).get("local_industry_shape_explained")
-                ),
-                "true_industry_shock_proven": bool(
-                    (industry_shock_audit.get("decision") or {}).get("true_industry_shock_proven")
-                ),
-                "can_form_absorbable_rule": bool(
-                    (industry_shock_audit.get("decision") or {}).get("can_form_absorbable_rule")
-                ),
-                "needs_precision_ifind_industry_request": bool(
-                    (industry_shock_audit.get("decision") or {}).get("needs_precision_ifind_industry_request")
-                ),
-                "absorption": (industry_shock_audit.get("decision") or {}).get("absorption"),
-                "production_ready": bool((industry_shock_audit.get("decision") or {}).get("production_ready")),
-                "switch_daily_plan_current": bool(
-                    (industry_shock_audit.get("decision") or {}).get("switch_daily_plan_current")
-                ),
-                "safe_to_trade": bool((industry_shock_audit.get("decision") or {}).get("safe_to_trade")),
-                "blockers": (industry_shock_audit.get("decision") or {}).get("blockers") or [],
-                "target": industry_shock_audit.get("target") or {},
-                "best_visible_left_tail_rule_context": industry_shock_audit.get(
-                    "best_visible_left_tail_rule_context"
-                )
-                or {},
-                "precision_ifind_request_pack": industry_shock_audit.get("precision_ifind_request_pack") or {},
-            }
-            if industry_shock_audit
-            else {},
-            "industry_precision_603501_audit": {
-                "status": (industry_precision_audit.get("decision") or {}).get("status"),
-                "primary_action": (industry_precision_audit.get("decision") or {}).get("primary_action"),
-                "evidence_ready_for_industry_shock_verdict": bool(
-                    (industry_precision_audit.get("decision") or {}).get(
-                        "evidence_ready_for_industry_shock_verdict"
-                    )
-                ),
-                "true_industry_shock_proven": bool(
-                    (industry_precision_audit.get("decision") or {}).get("true_industry_shock_proven")
-                ),
-                "can_form_absorbable_rule": bool(
-                    (industry_precision_audit.get("decision") or {}).get("can_form_absorbable_rule")
-                ),
-                "absorption": (industry_precision_audit.get("decision") or {}).get("absorption"),
-                "production_ready": bool((industry_precision_audit.get("decision") or {}).get("production_ready")),
-                "switch_daily_plan_current": bool(
-                    (industry_precision_audit.get("decision") or {}).get("switch_daily_plan_current")
-                ),
-                "safe_to_trade": bool((industry_precision_audit.get("decision") or {}).get("safe_to_trade")),
-                "blockers": (industry_precision_audit.get("decision") or {}).get("blockers") or [],
-                "target": industry_precision_audit.get("target") or {},
-                "request_policy": industry_precision_audit.get("request_policy") or {},
-                "acceptance_gate": industry_precision_audit.get("acceptance_gate") or {},
-            }
-            if industry_precision_audit
-            else {},
-            "pit_concept_full_combo_audit": {
-                "status": (pit_concept_audit.get("decision") or {}).get("status"),
-                "primary_action": (pit_concept_audit.get("decision") or {}).get("primary_action"),
-                "603501_high_roe_exception_explained": bool(
-                    (pit_concept_audit.get("decision") or {}).get("603501_high_roe_exception_explained")
-                ),
-                "can_form_absorbable_rule_over_pit_roe_lte10": bool(
-                    (pit_concept_audit.get("decision") or {}).get(
-                        "can_form_absorbable_rule_over_pit_roe_lte10"
-                    )
-                ),
-                "best_rule_key": (pit_concept_audit.get("decision") or {}).get("best_rule_key"),
-                "best_rule_gate_failures": (pit_concept_audit.get("decision") or {}).get(
-                    "best_rule_gate_failures"
-                )
-                or [],
-                "coverage": pit_concept_audit.get("coverage") or {},
-                "target_603501": pit_concept_audit.get("target_603501") or {},
-                "request_log": pit_concept_audit.get("request_log") or {},
-                "safe_to_trade": bool((pit_concept_audit.get("decision") or {}).get("safe_to_trade")),
-            }
-            if pit_concept_audit
-            else {},
-            "disclosure_visibility_audit": {
-                "status": (disclosure_visibility.get("decision") or {}).get("status"),
-                "primary_action": (disclosure_visibility.get("decision") or {}).get("primary_action"),
-                "disclosure_visibility_passed": bool(
-                    (disclosure_visibility.get("decision") or {}).get("disclosure_visibility_passed")
-                ),
-                "absorption": (disclosure_visibility.get("decision") or {}).get("absorption"),
-                "production_ready": bool((disclosure_visibility.get("decision") or {}).get("production_ready")),
-                "switch_daily_plan_current": bool(
-                    (disclosure_visibility.get("decision") or {}).get("switch_daily_plan_current")
-                ),
-                "safe_to_trade": bool((disclosure_visibility.get("decision") or {}).get("safe_to_trade")),
-                "summary": disclosure_visibility.get("summary") or {},
-                "scope": disclosure_visibility.get("scope") or {},
-                "rows": list(disclosure_visibility.get("rows") or [])[:8],
-                "supplement_summary": disclosure_supplement.get("summary") or {},
-            }
-            if disclosure_visibility
-            else {},
-            "half_month_breakthrough_plan": {
-                "status": (half_month_plan.get("decision") or {}).get("status"),
-                "primary_problem_to_solve": (half_month_plan.get("decision") or {}).get(
-                    "primary_problem_to_solve"
-                ),
-                "primary_action": (half_month_plan.get("decision") or {}).get("primary_action"),
-                "daily_line_gap_priority": (half_month_plan.get("decision") or {}).get(
-                    "daily_line_gap_priority"
-                ),
-                "current_best_path": (half_month_plan.get("decision") or {}).get("current_best_path"),
-                "production_ready": bool((half_month_plan.get("decision") or {}).get("production_ready")),
-                "switch_daily_plan_current": bool(
-                    (half_month_plan.get("decision") or {}).get("switch_daily_plan_current")
-                ),
-                "safe_to_trade": bool((half_month_plan.get("decision") or {}).get("safe_to_trade")),
-                "temporary_window": half_month_plan.get("temporary_window") or {},
-                "what_ifind_should_solve": list(half_month_plan.get("what_ifind_should_solve") or [])[:6],
-                "what_ifind_should_not_solve": list(half_month_plan.get("what_ifind_should_not_solve") or [])[:6],
-                "comparison_rule": half_month_plan.get("comparison_rule") or {},
-                "request_budget": half_month_plan.get("request_budget") or {},
-                "lanes": list(half_month_plan.get("lanes") or [])[:4],
-            }
-            if half_month_plan
-            else {},
-            "p1_left_tail_factor_coverage_audit": {
-                "status": (p1_coverage_audit.get("decision") or {}).get("status"),
-                "primary_action": (p1_coverage_audit.get("decision") or {}).get("primary_action"),
-                "absorption": (p1_coverage_audit.get("decision") or {}).get("absorption"),
-                "production_ready": bool((p1_coverage_audit.get("decision") or {}).get("production_ready")),
-                "switch_daily_plan_current": bool(
-                    (p1_coverage_audit.get("decision") or {}).get("switch_daily_plan_current")
-                ),
-                "safe_to_trade": bool((p1_coverage_audit.get("decision") or {}).get("safe_to_trade")),
-                "blocker_count": int((p1_coverage_audit.get("decision") or {}).get("blocker_count") or 0),
-                "blockers": (p1_coverage_audit.get("decision") or {}).get("blockers") or [],
-                "coverage_summary": p1_coverage_audit.get("coverage_summary") or {},
-                "pit_rule_stability": p1_coverage_audit.get("pit_rule_stability") or {},
-                "combo_gate_evidence": p1_coverage_audit.get("combo_gate_evidence") or {},
-                "next_quota_decision": p1_coverage_audit.get("next_quota_decision") or {},
-                "high_roe_left_tail_exceptions": list(
-                    p1_coverage_audit.get("high_roe_left_tail_exceptions") or []
-                )[:6],
-            }
-            if p1_coverage_audit
-            else {},
-            "next_precision_request_pack": {
-                "status": (precision_request_pack.get("decision") or {}).get("status"),
-                "primary_action": (precision_request_pack.get("decision") or {}).get("primary_action"),
-                "broad_roe_factor_spend": (precision_request_pack.get("decision") or {}).get(
-                    "broad_roe_factor_spend"
-                ),
-                "absorption": (precision_request_pack.get("decision") or {}).get("absorption"),
-                "production_ready": bool((precision_request_pack.get("decision") or {}).get("production_ready")),
-                "switch_daily_plan_current": bool(
-                    (precision_request_pack.get("decision") or {}).get("switch_daily_plan_current")
-                ),
-                "safe_to_trade": bool((precision_request_pack.get("decision") or {}).get("safe_to_trade")),
-                "request_budget": precision_request_pack.get("request_budget") or {},
-                "pit_rows_summary": precision_request_pack.get("pit_rows_summary") or {},
-                "high_roe_exceptions": list(precision_request_pack.get("high_roe_exceptions") or [])[:6],
-                "requests": list(precision_request_pack.get("requests") or [])[:4],
-                "explicit_stop_items": list(precision_request_pack.get("explicit_stop_items") or [])[:6],
-            }
-            if precision_request_pack
-            else {},
-            "paper_review_plan": proposal.get("paper_review_plan") or {
-                "status": "PAPER_REVIEW_PENDING",
-                "counts_as_formal_forward": False,
-                "creates_outcome": False,
-            },
-            "decision": {
-                "status": active_review_status,
-                "primary_action": (
-                    paper_decision.get("primary_action")
-                    or proposal_decision.get("primary_action")
-                    or decision.get("primary_action")
-                ),
-                "absorption": active_absorption,
-                "switch_daily_plan_current": bool(decision.get("switch_daily_plan_current")),
-                "hard_blocker_count": int(
-                    paper_decision.get(
-                        "hard_blocker_count",
-                        proposal_decision.get("hard_blocker_count", decision.get("hard_blocker_count")),
-                    )
-                    or 0
-                ),
-                "review_blocker_count": int(
-                    paper_decision.get(
-                        "review_blocker_count",
-                        proposal_decision.get("review_blocker_count", decision.get("review_blocker_count")),
-                    )
-                    or 0
-                ),
-                "research_wiring_proposed": wiring_proposed,
-                "paper_review_status": paper_decision.get("paper_review_status")
-                or proposal_decision.get("paper_review_status")
-                or "PENDING",
-                "research_only_ready": bool(paper_decision.get("research_only_ready")),
-                "production_ready": False,
-                "formal_forward_required_before_switch": bool(
-                    paper_decision.get("formal_forward_required_before_switch", True)
-                ),
-                "formal_review_ready": bool(formal_decision.get("formal_review_ready")),
-                "absorption_ready": bool(formal_decision.get("absorption_ready")),
-                "formal_review_blocker_count": int(formal_decision.get("blocker_count") or 0),
-                "manual_review_required": bool(manual_decision.get("manual_review_required")),
-                "manual_review_approved": bool(manual_decision.get("manual_review_approved")),
-            },
-            "absorption": active_absorption,
-            "hard_blocker_count": int(
-                paper_decision.get(
-                    "hard_blocker_count",
-                    proposal_decision.get("hard_blocker_count", decision.get("hard_blocker_count")),
-                )
-                or 0
-            ),
-            "review_blocker_count": int(
-                paper_decision.get(
-                    "review_blocker_count",
-                    proposal_decision.get("review_blocker_count", decision.get("review_blocker_count")),
-                )
-                or 0
-            ),
-            "research_wiring_proposed": wiring_proposed,
-            "paper_review_status": paper_decision.get("paper_review_status")
-            or proposal_decision.get("paper_review_status")
-            or "PENDING",
-            "research_only_ready": bool(paper_decision.get("research_only_ready")),
-            "production_ready": False,
-            "passing_rule_count": int(numeric.get("passing_rule_count") or 0),
-            "diversified_passing_rule_count": int(numeric.get("diversified_passing_rule_count") or 0),
-            "review_flags": review_flags,
-            "blockers": review_flags,
-            "safe_to_trade": bool(boundary.get("safe_to_trade")) if "safe_to_trade" in boundary else False,
-            "forward_validation_eligible": (
-                bool(boundary.get("forward_validation_eligible"))
-                if "forward_validation_eligible" in boundary
-                else False
-            ),
-            "creates_trade_thesis": bool(boundary.get("creates_trade_thesis")),
-            "creates_position": bool(boundary.get("creates_position")),
-            "places_order": bool(boundary.get("places_order")),
-            "counts_as_formal_forward": bool(boundary.get("counts_as_formal_forward")),
-            "switch_daily_plan_current": bool(
-                boundary.get("switches_daily_plan_current", boundary.get("switch_daily_plan_current"))
-            ),
-            "affects_candidate_ranking": False,
-            "fills_capacity_slot": False,
-            "can_confirm_buy": False,
-            "next_action": "PAPER_REVIEW_AND_RESEARCH_ONLY_STRATEGY_WIRING",
-            "note": "iFinD 点时 ROE 研究源只用于质量过滤和补位复核；当前不切换主组合，不生成 thesis、position 或订单。",
-        }
-
-    @staticmethod
-    def _simulated_combo_trial_candidate_from_artifact() -> dict[str, Any] | None:
-        path = DailyPlanService.SIMULATED_COMBO_SLOT_VALIDATION_PATH
-        if path not in DailyPlanService.REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS:
-            return None
-        if not path.exists():
-            return None
-        try:
-            artifact = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-        if artifact.get("artifact") != "SIMULATED_COMBO_SLOT_IMPACT_VALIDATION_20260629":
-            return None
-        variants = list(artifact.get("combo_variants_ranked") or [])
-        selected = next(
-            (
-                row
-                for row in variants
-                if row.get("name") == "weak_repair_filtered_score_max3"
-                and row.get("decision") == "SIM_TEST_CANDIDATE"
-            ),
-            None,
-        )
-        if selected is None:
-            selected = next((row for row in variants if row.get("decision") == "SIM_TEST_CANDIDATE"), None)
-        if selected is None:
-            return None
-        trade_metrics = selected.get("trade_metrics") or {}
-        slot_summary = selected.get("slot_summary") or {}
-        return {
-            "candidate_key": "weak_repair_filtered_combo_v1",
-            "candidate_type": "SIMULATED_WEAK_REPAIR_FILTERED_COMBO",
-            "label": "WEAK+REPAIR 过滤组合研究候选",
-            "evidence_role": "EXPAND_SAMPLE",
-            "gate_tier": "SIM_TEST_CANDIDATE",
-            "next_action": "SHOW_IN_DAILY_PLAN_RESEARCH_PREVIEW_AND_RUN_PAPER_REVIEW",
-            "base_rank_mode": selected.get("name"),
-            "sample_count": trade_metrics.get("samples"),
-            "selected_sample_count": trade_metrics.get("samples"),
-            "signal_date_count": slot_summary.get("signal_dates"),
-            "managed_win_rate": trade_metrics.get("win_rate_20d"),
-            "managed_average_return": trade_metrics.get("avg_return_20d"),
-            "win_rate_20d": trade_metrics.get("win_rate_20d"),
-            "average_return_20d": trade_metrics.get("avg_return_20d"),
-        }
-
-    @staticmethod
-    def _replacement_research_slot_review(candidate_key: Any) -> dict[str, Any] | None:
-        if not candidate_key:
-            return None
-        paths = list(DailyPlanService.REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATHS)
-        if DailyPlanService.REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATH not in paths:
-            paths.insert(0, DailyPlanService.REPLACEMENT_RESEARCH_TRIAL_SLOT_REVIEW_PATH)
-        for path in paths:
-            review = DailyPlanService._replacement_research_slot_review_from_path(candidate_key, path)
-            if review is not None:
-                return review
-        return None
-
-    @staticmethod
-    def _replacement_research_slot_review_from_path(candidate_key: Any, path: Path) -> dict[str, Any] | None:
-        if not path.exists():
-            return None
-        try:
-            artifact = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-        trend_review = DailyPlanService._trend_ex_cyclical_combo_slot_review(candidate_key, artifact, path)
-        if trend_review is not None:
-            return trend_review
-        if str(artifact.get("candidate_key") or "") != str(candidate_key):
-            simulated_combo_review = DailyPlanService._simulated_combo_slot_review(candidate_key, artifact, path)
-            if simulated_combo_review is not None:
-                return simulated_combo_review
-            comparison_review = DailyPlanService._replacement_research_comparison_slot_review(
-                candidate_key,
-                artifact,
-                path,
-            )
-            if comparison_review is not None:
-                return comparison_review
-            return None
-        raw_slot_reviews = artifact.get("slot_reviews") or []
-        slot_reviews = list(raw_slot_reviews.values()) if isinstance(raw_slot_reviews, dict) else list(raw_slot_reviews)
-        if not slot_reviews and artifact.get("selected_slot_review"):
-            slot_reviews = [artifact.get("selected_slot_review") or {}]
-        if not slot_reviews and artifact.get("artifact") == "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_COVERAGE_LEFT_TAIL_AUDIT":
-            return DailyPlanService._replacement_event_strict_quality_slot_review(artifact, path)
-        selected = next((row for row in slot_reviews if int(row.get("slots") or 0) == 2), None)
-        if selected is None:
-            selected = next((row for row in slot_reviews if int(row.get("slots") or 0) == 1), None)
-        if selected is None:
-            return None
-        selected_slots = int(selected.get("slots") or 0)
-        full_slot = next((row for row in slot_reviews if int(row.get("slots") or 0) == 4), None)
-        active = selected.get("active_metrics") or {}
-        review_flags = list(selected.get("review_flags") or [])
-        blockers = ["FULL_4_SLOT_RESTORE_NOT_SUPPORTED_WITHOUT_LIVE_OR_WIDER_COMBO_EVIDENCE"]
-        if (full_slot or {}).get("blockers"):
-            blockers = sorted(set(blockers + list((full_slot or {}).get("blockers") or [])))
-        if selected.get("blockers"):
-            blockers = sorted(set(blockers + list(selected.get("blockers") or [])))
-        slot_policy = artifact.get("slot_policy") or {}
-        if slot_policy.get("blockers"):
-            blockers = sorted(set(blockers + list(slot_policy.get("blockers") or [])))
-        source = artifact.get("artifact") or (
-            "TREND_CAPPED_SLOT_LEFT_TAIL_RECENT_REVIEW"
-            if "trend" in path.name
-            else "REPLACEMENT_RESEARCH_SLOT_REVIEW"
-        )
-        fill_ratio = (
-            selected.get("trend_slot_fill_ratio")
-            if selected.get("trend_slot_fill_ratio") is not None
-            else selected.get("repair_slot_fill_ratio")
-        )
-        return {
-            "source": source,
-            "artifact": str(path),
-            "decision": artifact.get("decision"),
-            "sample_count": (
-                artifact.get("sample_count")
-                or artifact.get("candidate_sample_count")
-                or ((artifact.get("coverage_replay") or {}).get("sample_count"))
-            ),
-            "signal_date_count": artifact.get("signal_date_count")
-            or ((artifact.get("coverage_replay") or {}).get("signal_date_count")),
-            "selected_slot_review": {
-                "slots": selected_slots,
-                "gate": selected.get("gate") or selected.get("restore_gate"),
-                "selected_sample_count": selected.get("selected_sample_count"),
-                "trend_slot_fill_ratio": selected.get("trend_slot_fill_ratio"),
-                "repair_slot_fill_ratio": selected.get("repair_slot_fill_ratio"),
-                "slot_fill_ratio": fill_ratio,
-                "managed_win_rate": active.get("managed_win_rate"),
-                "managed_average_return": active.get("managed_average_return"),
-                "managed_worst_return": active.get("managed_worst_return"),
-                "worst_mae": active.get("worst_mae"),
-                "review_flags": review_flags,
-                "blockers": selected.get("blockers") or [],
-            },
-            "slot_policy": {
-                "recommended_research_slots": int(slot_policy.get("recommended_research_slots") or selected_slots),
-                "max_research_slots": int(slot_policy.get("max_research_slots") or selected_slots),
-                "requires_left_tail_review": bool(
-                    slot_policy.get("requires_left_tail_review", bool(review_flags or "LEFT_TAIL" in str(selected.get("gate") or "")))
-                ),
-                "review_flags": list(slot_policy.get("review_flags") or review_flags or ["LEFT_TAIL_REVIEW_REQUIRED"]),
-                "blockers": blockers,
-            },
-        }
-
-    @staticmethod
-    def _trend_ex_cyclical_combo_slot_review(
-        candidate_key: Any,
-        artifact: dict[str, Any],
-        path: Path,
-    ) -> dict[str, Any] | None:
-        key = str(candidate_key)
-        metrics: dict[str, Any] = {}
-        concentration: dict[str, Any] = {}
-        config: dict[str, Any] = {}
-        filter_config: dict[str, Any] = {}
-        decision = artifact.get("decision")
-        source = artifact.get("artifact")
-        if source == "TREND_EX_CYCLICAL_SELECTED_AUDIT" and key == "trend_ex_cyclical_combo_primary_150_90_v1":
-            metrics = artifact.get("metrics") or {}
-            concentration = artifact.get("concentration") or {}
-            config = artifact.get("primary_config") or {}
-            filter_config = artifact.get("primary_filter") or {}
-        elif source == "TREND_EX_CYCLICAL_CONCENTRATION_MITIGATION" and key == "trend_ex_cyclical_combo_mitigation_157_90_v1":
-            best = (((artifact.get("search_space") or {}).get("by_slots") or {}).get("4") or {}).get("best") or {}
-            metrics = best.get("metrics") or {}
-            concentration = best.get("concentration") or {}
-            config = best.get("config") or {}
-            filter_config = best.get("filter") or {}
-        else:
-            return None
-        slots = int(metrics.get("slots") or config.get("slots") or 0)
-        flags = list(concentration.get("flags") or [])
-        blockers = ["PAPER_COMBO_REVIEW_REQUIRED"]
-        if flags:
-            blockers.append("CONCENTRATION_REVIEW_REQUIRED")
-        if float(concentration.get("max_year_share_pct") or 0.0) >= 45.0:
-            blockers.append("MAX_YEAR_SHARE_GE_45")
-        blockers = sorted(set(blockers))
-        review_flags = sorted({*flags, "PAPER_COMBO_REVIEW_REQUIRED", "RESEARCH_PAPER_ONLY_BOUNDARY"})
-        requires_left_tail_review = (
-            bool(flags)
-            or float(metrics.get("worst_mae_pct") or 0.0) <= -21.0
-            or float(metrics.get("worst_trade_return_pct") or 0.0) <= -17.0
-        )
-        return {
-            "source": source,
-            "artifact": str(path),
-            "decision": decision,
-            "sample_count": metrics.get("selected_trades"),
-            "signal_date_count": metrics.get("signal_dates"),
-            "selected_slot_review": {
-                "slots": slots,
-                "gate": "PRIMARY_NUMERIC_PASS_CONCENTRATION_REVIEW"
-                if slots == 3
-                else "BACKUP_CONCENTRATION_MITIGATION_REVIEW",
-                "selected_sample_count": metrics.get("selected_trades"),
-                "signal_date_count": metrics.get("signal_dates"),
-                "years": metrics.get("years"),
-                "managed_win_rate": metrics.get("trade_win_rate_pct"),
-                "managed_average_return": metrics.get("average_trade_return_pct"),
-                "managed_worst_return": metrics.get("worst_trade_return_pct"),
-                "worst_mae": metrics.get("worst_mae_pct"),
-                "date_win_rate": metrics.get("date_win_rate_pct"),
-                "date_average_return": metrics.get("average_date_return_pct"),
-                "worst_date_return": metrics.get("worst_date_return_pct"),
-                "selected_by_sleeve": metrics.get("selected_by_sleeve") or {},
-                "config": config,
-                "filter": filter_config,
-                "review_flags": review_flags,
-                "blockers": blockers,
-            },
-            "concentration_warning": DailyPlanService._trend_ex_cyclical_concentration_warning(concentration),
-            "slot_policy": {
-                "recommended_research_slots": slots,
-                "max_research_slots": slots,
-                "requires_left_tail_review": requires_left_tail_review,
-                "review_flags": review_flags,
-                "blockers": blockers,
-            },
-        }
-
-    @staticmethod
-    def _simulated_combo_slot_review(
-        candidate_key: Any,
-        artifact: dict[str, Any],
-        path: Path,
-    ) -> dict[str, Any] | None:
-        if artifact.get("artifact") != "SIMULATED_COMBO_SLOT_IMPACT_VALIDATION_20260629":
-            return None
-        if str(candidate_key) != "weak_repair_filtered_combo_v1":
-            return None
-        variants = list(artifact.get("combo_variants_ranked") or [])
-        selected = next(
-            (
-                row
-                for row in variants
-                if row.get("name") == "weak_repair_filtered_score_max3"
-                and row.get("decision") == "SIM_TEST_CANDIDATE"
-            ),
-            None,
-        )
-        if selected is None:
-            selected = next((row for row in variants if row.get("decision") == "SIM_TEST_CANDIDATE"), None)
-        if selected is None:
-            return None
-        unlimited = next(
-            (row for row in variants if row.get("name") == "weak_repair_filtered_unlimited_all_signals"),
-            None,
-        )
-        trade_metrics = selected.get("trade_metrics") or {}
-        slot_summary = selected.get("slot_summary") or {}
-        unlimited_summary = (unlimited or {}).get("slot_summary") or {}
-        unlimited_metrics = (unlimited or {}).get("trade_metrics") or {}
-        blockers = ["PAPER_COMBO_REVIEW_REQUIRED"]
-        blockers = sorted(set(blockers + list(selected.get("blockers") or [])))
-        slots = int(selected.get("slots") or 0)
-        return {
-            "source": artifact.get("artifact"),
-            "artifact": str(path),
-            "decision": selected.get("decision"),
-            "sample_count": trade_metrics.get("samples"),
-            "signal_date_count": slot_summary.get("signal_dates"),
-            "selected_slot_review": {
-                "slots": slots,
-                "gate": selected.get("decision"),
-                "selected_sample_count": trade_metrics.get("samples"),
-                "signal_date_count": slot_summary.get("signal_dates"),
-                "years": slot_summary.get("years"),
-                "slot_fill_ratio": (
-                    (float(slot_summary.get("avg_slot_fill_rate_pct")) / 100.0)
-                    if slot_summary.get("avg_slot_fill_rate_pct") is not None
-                    else None
-                ),
-                "managed_win_rate": trade_metrics.get("win_rate_20d"),
-                "managed_average_return": trade_metrics.get("avg_return_20d"),
-                "managed_worst_return": trade_metrics.get("worst_return_20d"),
-                "worst_mae": trade_metrics.get("worst_mae_pct"),
-                "date_win_rate": slot_summary.get("cash_adjusted_date_win_rate"),
-                "date_average_return": slot_summary.get("cash_adjusted_avg_date_return"),
-                "worst_date_return": slot_summary.get("cash_adjusted_worst_date_return"),
-                "unlimited_all_signals_trade_count": unlimited_metrics.get("samples"),
-                "unlimited_all_signals_signal_dates": unlimited_summary.get("signal_dates"),
-                "unlimited_all_signals_worst_date_return": unlimited_summary.get("cash_adjusted_worst_date_return"),
-                "review_flags": [
-                    "SIMULATED_COMBO_COVERAGE_PASSED",
-                    "PAPER_COMBO_REVIEW_REQUIRED",
-                    "UNLIMITED_ALL_SIGNALS_LEFT_TAIL_MONITOR",
-                ],
-                "blockers": selected.get("blockers") or [],
-            },
-            "slot_policy": {
-                "recommended_research_slots": slots,
-                "max_research_slots": 10,
-                "requires_left_tail_review": True,
-                "review_flags": [
-                    "SIMULATED_COMBO_COVERAGE_PASSED",
-                    "PAPER_COMBO_REVIEW_REQUIRED",
-                    "UNLIMITED_ALL_SIGNALS_LEFT_TAIL_MONITOR",
-                ],
-                "blockers": blockers,
-            },
-        }
-
-    @staticmethod
-    def _replacement_event_strict_quality_slot_review(artifact: dict[str, Any], path: Path) -> dict[str, Any] | None:
-        if artifact.get("decision") != "STRICT_QUALITY_GUARD_COVERAGE_LEFT_TAIL_AUDIT_PASSED":
-            return None
-        boundaries = artifact.get("boundaries") or {}
-        if any(
-            boundaries.get(key) is not False
-            for key in (
-                "safe_to_trade",
-                "forward_validation_eligible",
-                "creates_trade_thesis",
-                "creates_position",
-                "places_order",
-                "production_gate_overridden",
-                "full_slot_restore_supported",
-            )
-        ):
-            return None
-        coverage = artifact.get("coverage") or {}
-        metrics = artifact.get("selected_metrics") or {}
-        quality = artifact.get("replacement_quality") or {}
-        blockers = ["FULL_4_SLOT_RESTORE_NOT_SUPPORTED_WITHOUT_LIVE_OR_WIDER_COMBO_EVIDENCE"]
-        blockers = sorted(set(blockers + list(artifact.get("blockers") or [])))
-        return {
-            "source": artifact.get("artifact") or "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_COVERAGE_LEFT_TAIL_AUDIT",
-            "artifact": str(path),
-            "decision": artifact.get("decision"),
-            "sample_count": coverage.get("selected_sample_count"),
-            "signal_date_count": coverage.get("signal_date_count"),
-            "selected_slot_review": {
-                "slots": 2,
-                "gate": "REPLACEMENT_EVENT_STRICT_QUALITY_GUARD_PASSED",
-                "selected_sample_count": coverage.get("selected_sample_count"),
-                "trend_slot_fill_ratio": None,
-                "repair_slot_fill_ratio": None,
-                "slot_fill_ratio": None,
-                "managed_win_rate": metrics.get("managed_win_rate"),
-                "managed_average_return": metrics.get("managed_average_return"),
-                "managed_worst_return": metrics.get("managed_worst_return"),
-                "worst_mae": metrics.get("worst_mae"),
-                "replacement_comparable_events": quality.get("comparable_event_count"),
-                "replacement_helpful_rate": quality.get("replace_helpful_rate"),
-                "average_replacement_advantage": quality.get("average_advantage"),
-                "review_flags": [
-                    "REPLACEMENT_EVENT_AUDIT_PASSED",
-                    "PAPER_REPLACEMENT_EVENT_REVIEW_REQUIRED",
-                ],
-                "blockers": artifact.get("blockers") or [],
-            },
-            "slot_policy": {
-                "recommended_research_slots": 2,
-                "max_research_slots": 2,
-                "requires_left_tail_review": False,
-                "review_flags": [
-                    "REPLACEMENT_EVENT_AUDIT_PASSED",
-                    "PAPER_REPLACEMENT_EVENT_REVIEW_REQUIRED",
-                ],
-                "blockers": blockers,
-            },
-        }
-
-    @staticmethod
-    def _replacement_research_comparison_slot_review(
-        candidate_key: Any,
-        artifact: dict[str, Any],
-        path: Path,
-    ) -> dict[str, Any] | None:
-        comparison = artifact.get("comparison") or {}
-        repair = comparison.get("repair_guarded_complement") or {}
-        if str(repair.get("candidate_key") or "") != str(candidate_key):
-            return None
-        boundaries = artifact.get("boundaries") or {}
-        if any(
-            boundaries.get(key) is not False
-            for key in (
-                "safe_to_trade",
-                "forward_validation_eligible",
-                "creates_trade_thesis",
-                "creates_position",
-                "places_order",
-                "production_gate_overridden",
-                "full_slot_restore_supported",
-            )
-        ):
-            return None
-        active = repair.get("active_metrics") or {}
-        gate = repair.get("gate") or {}
-        blockers = ["FULL_4_SLOT_RESTORE_NOT_SUPPORTED_WITHOUT_LIVE_OR_WIDER_COMBO_EVIDENCE"]
-        blockers = sorted(set(blockers + list(gate.get("blockers") or [])))
-        selected_slots = int(repair.get("recommended_research_slots") or repair.get("max_research_slots") or 2)
-        return {
-            "source": artifact.get("artifact") or "DAILY_PLAN_RESEARCH_SURFACE_GUARDED_CANDIDATE_COMPARISON",
-            "artifact": str(path),
-            "decision": artifact.get("decision"),
-            "sample_count": active.get("sample_count"),
-            "signal_date_count": active.get("signal_date_count"),
-            "selected_slot_review": {
-                "slots": selected_slots,
-                "gate": gate.get("status"),
-                "selected_sample_count": active.get("sample_count"),
-                "repair_slot_fill_ratio": None,
-                "slot_fill_ratio": None,
-                "managed_win_rate": active.get("win_rate"),
-                "managed_average_return": active.get("average_return"),
-                "managed_worst_return": active.get("worst_return"),
-                "worst_mae": active.get("worst_mae"),
-                "review_flags": ["LEFT_TAIL_GUARD_PASSED", "PAPER_COMBO_REVIEW_REQUIRED"],
-                "blockers": gate.get("blockers") or [],
-            },
-            "slot_policy": {
-                "recommended_research_slots": selected_slots,
-                "max_research_slots": int(repair.get("max_research_slots") or selected_slots),
-                "requires_left_tail_review": False,
-                "review_flags": ["LEFT_TAIL_GUARD_PASSED", "PAPER_COMBO_REVIEW_REQUIRED"],
-                "blockers": blockers,
-            },
-        }
-
-    def _research_selection_maturity_gate(self, *, signal_date: date) -> dict[str, Any]:
-        end = signal_date - timedelta(days=2)
-        start = end - timedelta(days=self.RESEARCH_MATURITY_GATE_LOOKBACK_DAYS)
-        effective_sleeve_limits = dict(self.RESEARCH_TRIAL_SLEEVE_LIMITS)
-        sleeves: list[dict[str, Any]] = []
-        blocked_sleeves: list[str] = []
-        for sleeve in self.RESEARCH_TRIAL_SLEEVE_PRIORITY:
-            diagnostic = self.historical_research_replay_slice_diagnostic(
-                start=start,
-                end=end,
-                sleeve=sleeve,
-            )
-            summary = diagnostic.get("summary") or {}
-            decision = diagnostic.get("decision") or {}
-            managed_sample_count = int(summary.get("managed_sample_count") or 0)
-            decision_status = str(decision.get("status") or "UNKNOWN")
-            block_sleeve = (
-                decision_status == "REWORK_REQUIRED"
-                and managed_sample_count >= ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES
-            )
-            if block_sleeve:
-                blocked_sleeves.append(sleeve)
-                effective_sleeve_limits[sleeve] = 0
-            sleeves.append(
-                {
-                    "research_sleeve": sleeve,
-                    "decision_status": decision_status,
-                    "managed_sample_count": managed_sample_count,
-                    "managed_win_rate": summary.get("managed_win_rate"),
-                    "managed_average_return": summary.get("managed_average_return"),
-                    "managed_worst_return": summary.get("managed_worst_return"),
-                    "blockers": decision.get("blockers") or [],
-                    "blocked": block_sleeve,
-                }
-            )
-        return {
-            "status": "BLOCKING_RESEARCH_SLEEVES" if blocked_sleeves else "CLEAR",
-            "source": "HISTORICAL_DAILY_PLAN_RESEARCH_REPLAY",
-            "start": start.isoformat(),
-            "end": end.isoformat(),
-            "min_mature_samples": ResearchWorkspaceService.RESEARCH_TRIAL_MIN_MATURE_SLEEVE_SAMPLES,
-            "blocked_sleeves": blocked_sleeves,
-            "effective_sleeve_limits": effective_sleeve_limits,
-            "sleeves": sleeves,
-            "note": (
-                "Historical mature replay may block research stock slots, but it is not real-forward "
-                "or real-trade validation."
-            ),
-        }
-
-    @classmethod
-    def _research_selection_effective_sleeve_limits(cls, gate: dict[str, Any] | None) -> dict[str, int]:
-        limits = dict(cls.RESEARCH_TRIAL_SLEEVE_LIMITS)
-        for sleeve, value in ((gate or {}).get("effective_sleeve_limits") or {}).items():
-            limits[str(sleeve)] = int(value or 0)
-        return limits
-
-    @staticmethod
-    def _apply_research_maturity_gate(
-        rows: list[dict[str, Any]],
-        sleeve_limits: dict[str, int],
-    ) -> list[dict[str, Any]]:
-        return [
-            row
-            for row in rows
-            if int(sleeve_limits.get(str(row.get("research_sleeve") or row["signal"].strategy_key), 1)) > 0
-        ]
-
-    @staticmethod
-    def _research_selection_execution_actionability_summary(
-        *,
-        rows: list[dict[str, Any]],
-        selected_rows: list[dict[str, Any]],
-        actionability: dict[tuple[str, str], dict[str, Any]],
-        trade_date: date | None,
-        snapshot_diagnostics: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        def key_for(row: dict[str, Any]) -> tuple[str, str]:
-            symbol = str(getattr(row.get("symbol"), "symbol", row.get("symbol")))
-            signal = row.get("signal")
-            return symbol, str(getattr(signal, "strategy_key", row.get("strategy_key", "")))
-
-        def status_for(row: dict[str, Any]) -> str:
-            if trade_date is None:
-                return "NOT_CHECKED"
-            return str((actionability.get(key_for(row)) or {}).get("status") or "NO_SNAPSHOT")
-
-        def counts_for(target_rows: list[dict[str, Any]]) -> dict[str, int]:
-            counts = Counter(status_for(row) for row in target_rows)
-            return dict(sorted(counts.items()))
-
-        def symbol_row(row: dict[str, Any]) -> dict[str, Any]:
-            key = key_for(row)
-            data = actionability.get(key) or {}
-            symbol = row.get("symbol")
-            signal = row.get("signal")
-            return {
-                "symbol": key[0],
-                "name": getattr(symbol, "name", None),
-                "strategy_key": key[1],
-                "research_sleeve": row.get("research_sleeve") or getattr(signal, "strategy_key", None),
-                "status": status_for(row),
-                "latest_price": data.get("latest_price"),
-                "entry_low": data.get("entry_low"),
-                "entry_high": data.get("entry_high"),
-                "score_penalty": data.get("score_penalty") or 0.0,
-            }
-
-        selected_missed = [row for row in selected_rows if status_for(row) == "MISSED"]
-        selected_no_snapshot = [row for row in selected_rows if status_for(row) == "NO_SNAPSHOT"]
-        selected_triggerable_unconfirmed = [
-            row
-            for row in selected_rows
-            if status_for(row) in {"TRIGGERABLE", "RECOMMENDED"}
-        ]
-        selected_penalty = sum(
-            float((actionability.get(key_for(row)) or {}).get("score_penalty") or 0.0)
-            for row in selected_rows
-        )
-        return {
-            "status": "NOT_CHECKED" if trade_date is None else "CHECKED",
-            "trade_date": trade_date.isoformat() if trade_date else None,
-            "raw_status_counts": counts_for(rows),
-            "selected_status_counts": counts_for(selected_rows),
-            "selected_missed_count": len(selected_missed),
-            "selected_no_snapshot_count": len(selected_no_snapshot),
-            "selected_triggerable_unconfirmed_count": len(selected_triggerable_unconfirmed),
-            "selected_score_penalty_total": round(selected_penalty, 2),
-            "selected_missed_symbols": [symbol_row(row) for row in selected_missed[:12]],
-            "selected_no_snapshot_symbols": [symbol_row(row) for row in selected_no_snapshot[:12]],
-            "selected_triggerable_unconfirmed_symbols": [
-                symbol_row(row) for row in selected_triggerable_unconfirmed[:12]
-            ],
-            "snapshot_diagnostics": snapshot_diagnostics or {},
-            "manual_confirmation_required": bool(selected_triggerable_unconfirmed),
-            "manual_confirmation_note": (
-                "可触发仅表示快照价落在计划区间；真实持仓必须由用户填写实际成交后才存在。"
-                if selected_triggerable_unconfirmed
-                else None
-            ),
-            "note": (
-                "未提供 trade_date，未检查盘中入场可执行性。"
-                if trade_date is None
-                else "只读执行可行性诊断；不改变推荐、不触发交易。"
-            ),
-        }
-
-    def _quote_snapshot_diagnostics(
-        self,
-        *,
-        trade_date: date | None,
-        rows: list[dict[str, Any]],
-        selected_rows: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        raw_symbols = sorted({str(getattr(row.get("symbol"), "symbol", row.get("symbol"))) for row in rows})
-        selected_symbols = sorted({
-            str(getattr(row.get("symbol"), "symbol", row.get("symbol")))
-            for row in selected_rows
-        })
-        if trade_date is None:
-            return {
-                "status": "NOT_CHECKED",
-                "reason": "NO_TRADE_DATE",
-                "fetch_path": "PREVIEW_DB_ONLY",
-                "raw_symbol_count": len(raw_symbols),
-                "selected_symbol_count": len(selected_symbols),
-                "existing_snapshot_count": 0,
-                "selected_existing_snapshot_count": 0,
-                "fetch_attempted": False,
-                "fetch_possible_today": False,
-            }
-        existing_symbols = set(
-            self.db.scalars(
-                select(QuoteSnapshotRecord.symbol).where(
-                    QuoteSnapshotRecord.trade_date == trade_date,
-                    QuoteSnapshotRecord.symbol.in_(raw_symbols or ["__NONE__"]),
-                )
-            ).all()
-        )
-        selected_existing = sorted(set(selected_symbols) & existing_symbols)
-        fetch_possible_today = trade_date == beijing_today()
-        if len(existing_symbols) == len(raw_symbols):
-            reason = "SNAPSHOTS_PRESENT"
-            status = "READY"
-            quota = {}
-        elif not fetch_possible_today:
-            reason = "TRADE_DATE_NOT_TODAY"
-            status = "DB_ONLY_GAP"
-            quota = {}
-        else:
-            quota = TickFlowQuotaService().aggregate()
-            if quota.get("status") == "NOT_CONFIGURED":
-                reason = "TICKFLOW_TOKEN_NOT_CONFIGURED"
-                status = "FETCH_UNAVAILABLE"
-            elif quota.get("status") in {"UNAVAILABLE", "EXHAUSTED"}:
-                reason = f"TICKFLOW_{quota.get('status')}"
-                status = "FETCH_UNAVAILABLE"
-            else:
-                reason = "FETCHABLE_BUT_NOT_ATTEMPTED_IN_PREVIEW"
-                status = "FETCHABLE_GAP"
-        return {
-            "status": status,
-            "reason": reason,
-            "fetch_path": "PREVIEW_DB_ONLY",
-            "trade_date": trade_date.isoformat(),
-            "today": beijing_today().isoformat(),
-            "raw_symbol_count": len(raw_symbols),
-            "selected_symbol_count": len(selected_symbols),
-            "existing_snapshot_count": len(existing_symbols),
-            "selected_existing_snapshot_count": len(selected_existing),
-            "missing_snapshot_count": max(0, len(raw_symbols) - len(existing_symbols)),
-            "selected_missing_snapshot_count": max(0, len(selected_symbols) - len(selected_existing)),
-            "selected_missing_symbols": [symbol for symbol in selected_symbols if symbol not in existing_symbols][:12],
-            "fetch_attempted": False,
-            "fetch_possible_today": fetch_possible_today,
-            "quota_status": quota.get("status"),
-            "quota_remaining": quota.get("remaining"),
-            "quota_failure_count": quota.get("failure_count"),
-            "note": "preview 只读 quote_snapshots；不抓取实时行情、不触发交易。",
-        }
-
-    def _daily_plan_research_fallback_candidate_rows(
-        self,
-        *,
-        signal_date: date,
-        symbol_limit: int | None = None,
-    ) -> dict[str, Any]:
-        regime = self.market.calculate(signal_date)
-        route = (regime.evidence_json or {}).get("selection_route") or self.market.selection_route(signal_date)
-        route_regime = route.get("route_regime")
-        if route_regime != "WEAK":
-            return {
-                "rows": [],
-                "route_regime": route_regime,
-                "market_regime": regime.regime,
-                "source_eligible": 0,
-                "scanned_symbols": 0,
-                "message": "当前信号日不是 WEAK 路由，Daily Plan fallback research selection preview 无目标候选。",
-            }
-        counts = (
-            select(DailyBarRecord.symbol, func.count(DailyBarRecord.id).label("bars"))
-            .where(DailyBarRecord.trade_date <= signal_date)
-            .group_by(DailyBarRecord.symbol)
-            .having(func.count(DailyBarRecord.id) >= self.engine.minimum_bars)
-            .subquery()
-        )
-        source_symbols = (
-            self.db.execute(
-                select(SymbolUniverseRecord)
-                .join(counts, counts.c.symbol == SymbolUniverseRecord.symbol)
-                .where(
-                    SymbolUniverseRecord.listed_status.in_(
-                        load_research_data_config().production.allowed_listed_statuses
-                    ),
-                    SymbolUniverseRecord.market.in_(load_research_data_config().universe.strategy_markets),
-                )
-            )
-            .scalars()
-            .all()
-        )
-        strategy_gates = self._strategy_quality_gates()
-        research_recommendation_keys = self._research_recommendation_strategy_keys(
-            strategy_gates,
-            route_regime,
-        )
-        research_recommendation_keys.add("DEFENSIVE_REPLACEMENT")
-        research_recommendation_keys.add("SECTOR_ROUTE_RESEARCH")
-        symbols, _prefilter_summary = self._prefilter_symbols_for_production(
-            list(source_symbols),
-            signal_date,
-            research_recommendation_keys,
-        )
-        symbols, _sector_route_prefilter = self._supplement_sector_route_research_symbols(
-            symbols,
-            list(source_symbols),
-            signal_date=signal_date,
-            route_regime=route_regime,
-            enabled=True,
-        )
-        effective_limit = symbol_limit or self.QUICK_SCAN_SYMBOL_LIMIT
-        if effective_limit > 0:
-            symbols = sorted(symbols, key=lambda item: item.symbol)[:effective_limit]
-        rows: list[dict[str, Any]] = []
-        scanned_symbols = 0
-        for symbol in symbols:
-            scanned_symbols += 1
-            bundle = self.contexts.build(symbol.symbol, symbol.industry_board, signal_date)
-            if bundle.frame.empty:
-                continue
-            latest = bundle.frame.iloc[-1]
-            rows.extend(
-                self._research_fallback_rows(
-                    symbol,
-                    latest,
-                    bundle.strategy_context,
-                    signal_date,
-                    research_recommendation_keys,
-                    strategy_gates,
-                )
-            )
-        return {
-            "rows": rows,
-            "route_regime": route_regime,
-            "market_regime": regime.regime,
-            "source_eligible": len(source_symbols),
-            "scanned_symbols": scanned_symbols,
-        }
-
-    @staticmethod
-    def _count_fallback_row_sleeves(rows: list[dict[str, Any]]) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        for row in rows:
-            signal = row.get("signal")
-            sleeve = str(row.get("research_sleeve") or getattr(signal, "strategy_key", "UNKNOWN"))
-            counts[sleeve] = counts.get(sleeve, 0) + 1
-        return dict(sorted(counts.items()))
-
-    def _research_selection_allocation_stability_preview(
-        self,
-        *,
-        rows: list[dict[str, Any]],
-        signal_date: date,
-        production_selected_rows: list[dict[str, Any]] | None = None,
-        production_downshifted_rows: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        limit = self._research_recommendation_limit()
-        sector_rule = next(
-            (
-                item
-                for item in self._candidate_allocation_sector_path_rules()
-                if item.get("name") == self.RESEARCH_SELECTION_STABILITY_PREVIEW_SECTOR_RULE
-            ),
-            {"name": self.RESEARCH_SELECTION_STABILITY_PREVIEW_SECTOR_RULE},
-        )
-        candidate_rows = self._preview_rows_for_candidate_allocation(rows, signal_date=signal_date)
-        sector_rule_rows = self._candidate_allocation_apply_sector_path_rule(
-            rows=candidate_rows,
-            rule=sector_rule,
-        )
-        selected = self._research_combo_select_date_rows(
-            sector_rule_rows,
-            total_limit=limit,
-            sleeve_limits={"DEFENSIVE_REPLACEMENT": 2, "SECTOR_ROUTE": 2, "WEAK_REPAIR": 0},
-        )
-        selected_stock_slots = len(selected)
-        cash_reserve_slots = max(0, limit - selected_stock_slots)
-        selected_sleeves = Counter(str(row.get("research_sleeve") or "UNKNOWN") for row in selected)
-        blockers: list[str] = []
-        if selected_sleeves.get("DEFENSIVE_REPLACEMENT", 0) <= 0:
-            blockers.append("NO_DEFENSIVE_REPLACEMENT_CANDIDATE")
-        if selected_sleeves.get("SECTOR_ROUTE", 0) <= 0:
-            blockers.append("NO_SECTOR_ROUTE_CANDIDATE_AFTER_PATH_RULE")
-        if cash_reserve_slots:
-            blockers.append("CASH_RESERVE_SLOTS_REMAIN")
-        production_delta = self._allocation_stability_production_delta(
-            preview_selected_rows=selected,
-            production_selected_rows=production_selected_rows or [],
-            production_downshifted_rows=production_downshifted_rows or [],
-        )
-        production_delta["sector_path_diagnostics"] = self._allocation_stability_sector_path_diagnostics(
-            production_delta=production_delta,
-            signal_date=signal_date,
-        )
-        return {
-            "status": "PREVIEW_READY" if selected else "NO_CANDIDATES_AFTER_STABILITY_RULES",
-            "variant": self.RESEARCH_SELECTION_STABILITY_PREVIEW_VARIANT,
-            "preview_only": True,
-            "safe_to_trade": False,
-            "forward_validation_eligible": False,
-            "sector_path_rule": sector_rule.get("name"),
-            "candidate_rows": len(candidate_rows),
-            "after_sector_path_rule_rows": len(sector_rule_rows),
-            "selected_stock_slots": selected_stock_slots,
-            "cash_reserve_slots": cash_reserve_slots,
-            "target_slots": limit,
-            "selected_sleeve_counts": dict(sorted(selected_sleeves.items())),
-            "blockers": blockers,
-            "production_delta": production_delta,
-            "selected_symbols": [
-                self._allocation_stability_preview_symbol_row(row)
-                for row in selected[:12]
-            ],
-            "note": "研究预览 overlay only；不改变 Daily Plan 正式选择、不写 thesis、不计 formal forward。",
-        }
-
-    @staticmethod
-    def _allocation_stability_production_delta(
-        *,
-        preview_selected_rows: list[dict[str, Any]],
-        production_selected_rows: list[dict[str, Any]],
-        production_downshifted_rows: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        preview_symbols = {
-            str(row.get("symbol"))
-            for row in preview_selected_rows
-            if row.get("symbol")
-        }
-        production_symbols = {
-            str(getattr(row.get("symbol"), "symbol", row.get("symbol")))
-            for row in production_selected_rows
-            if row.get("symbol")
-        }
-        downshifted_symbols = {
-            str(getattr(row.get("symbol"), "symbol", row.get("symbol")))
-            for row in production_downshifted_rows
-            if row.get("symbol")
-        }
-        overlay_downshifted = sorted(preview_symbols & downshifted_symbols)
-        return {
-            "matches_production_selection": preview_symbols == production_symbols,
-            "overlay_only_symbols": sorted(preview_symbols - production_symbols),
-            "production_only_symbols": sorted(production_symbols - preview_symbols),
-            "overlay_symbols_downshifted_by_production": overlay_downshifted,
-            "requires_production_gate_change": bool(overlay_downshifted),
-            "note": (
-                "Overlay selected symbols that production downshift currently excludes; "
-                "treat as diagnostic only."
-                if overlay_downshifted
-                else "Overlay does not require restoring production-downshifted symbols."
-            ),
-        }
-
-    def _allocation_stability_sector_path_diagnostics(
-        self,
-        *,
-        production_delta: dict[str, Any],
-        signal_date: date,
-    ) -> dict[str, Any]:
-        overlay_downshifted = set(production_delta.get("overlay_symbols_downshifted_by_production") or [])
-        groups = {
-            "overlay_downshifted": sorted(overlay_downshifted),
-            "overlay_only": [
-                symbol
-                for symbol in (production_delta.get("overlay_only_symbols") or [])
-                if symbol not in overlay_downshifted
-            ],
-            "production_only": production_delta.get("production_only_symbols") or [],
-        }
-        rows: list[dict[str, Any]] = []
-        seen: set[tuple[str, str]] = set()
-        for group, symbols in groups.items():
-            for raw_symbol in symbols:
-                symbol = str(raw_symbol)
-                key = (group, symbol)
-                if key in seen:
-                    continue
-                seen.add(key)
-                row = {"symbol": symbol, "signal_date": signal_date.isoformat(), "research_sleeve": "SECTOR_ROUTE"}
-                path = self._candidate_allocation_sector_reference_path(row)
-                trailing = self._candidate_allocation_sector_trailing_outcome(
-                    row,
-                    profit_trigger_pct=8.0,
-                    trailing_drawdown_pct=15.0,
-                ) or {}
-                rows.append(
-                    {
-                        "group": group,
-                        "symbol": symbol,
-                        "path_available": bool(path.get("path_available")),
-                        "first_day_return_pct": self._round_optional(path.get("first_day_return_pct")),
-                        "reference_reclaimed_within_3d": bool(path.get("reference_reclaimed_within_3d")),
-                        "reference_reclaim_day": path.get("reference_reclaim_day"),
-                        "managed_return": self._round_optional(trailing.get("managed_return")),
-                        "exit_reason": trailing.get("exit_reason"),
-                        "holding_days": trailing.get("holding_days"),
-                        "mae_pct": self._round_optional(trailing.get("mae_pct")),
-                        "mfe_pct": self._round_optional(trailing.get("mfe_pct")),
-                    }
-                )
-        return {
-            "source": "DAILY_PLAN_PREVIEW_SECTOR_PATH_DIAGNOSTIC",
-            "exit_rule": "sector_reclaim_then_trail_8_15",
-            "preview_only": True,
-            "rows": rows,
-            "summary": {
-                group: self._allocation_stability_path_group_summary(
-                    [row for row in rows if row.get("group") == group]
-                )
-                for group in groups
-            },
-        }
-
-    @staticmethod
-    def _allocation_stability_path_group_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
-        returns = [float(row["managed_return"]) for row in rows if row.get("managed_return") is not None]
-        maes = [float(row["mae_pct"]) for row in rows if row.get("mae_pct") is not None]
-        return {
-            "count": len(rows),
-            "return_count": len(returns),
-            "win_rate_pct": round(sum(value > 0 for value in returns) / len(returns) * 100.0, 2)
-            if returns
-            else None,
-            "average_return_pct": round(sum(returns) / len(returns), 2) if returns else None,
-            "worst_return_pct": round(min(returns), 2) if returns else None,
-            "average_mae_pct": round(sum(maes) / len(maes), 2) if maes else None,
-            "worst_mae_pct": round(min(maes), 2) if maes else None,
-        }
-
-    @staticmethod
-    def _round_optional(value: Any, digits: int = 2) -> float | None:
-        if value is None:
-            return None
-        return round(float(value), digits)
-
-    def _preview_rows_for_candidate_allocation(
-        self,
-        rows: list[dict[str, Any]],
-        *,
-        signal_date: date,
-    ) -> list[dict[str, Any]]:
-        output: list[dict[str, Any]] = []
-        for row in rows:
-            signal = row.get("signal")
-            symbol = row.get("symbol")
-            features = getattr(signal, "features", {}) or {}
-            sleeve = str(row.get("research_sleeve") or features.get("research_sleeve") or "")
-            if sleeve not in {"DEFENSIVE_REPLACEMENT", "SECTOR_ROUTE"}:
-                continue
-            output.append(
-                {
-                    "symbol": str(getattr(symbol, "symbol", row.get("symbol") or "")),
-                    "name": getattr(symbol, "name", None),
-                    "signal_date": features.get("trade_date") or signal_date.isoformat(),
-                    "strategy_key": getattr(signal, "strategy_key", row.get("strategy_key", sleeve)),
-                    "research_sleeve": sleeve,
-                    "actionability": "ACTIONABLE",
-                    "score": float(row.get("score") or getattr(signal, "score", 0.0) or 0.0),
-                    "reference_price": features.get("close"),
-                    "sector_group": row.get("sector_group") or features.get("sector_group"),
-                    "price_position_60": features.get("price_position_60"),
-                    "drawdown_60": features.get("drawdown_60"),
-                    "rps_slow": features.get("rps_slow"),
-                    "lowvol_rank": features.get("lowvol_rank"),
-                    "forward_validation_source": "DAILY_PLAN_RESEARCH_SELECTION_PREVIEW",
-                    "forward_validation_eligible": False,
-                }
-            )
-        return output
-
-    @staticmethod
-    def _allocation_stability_preview_symbol_row(row: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "symbol": row.get("symbol"),
-            "name": row.get("name"),
-            "strategy_key": row.get("strategy_key"),
-            "research_sleeve": row.get("research_sleeve"),
-            "score": round(float(row.get("score") or 0.0), 2),
-            "sector_group": row.get("sector_group"),
-        }
-
-    @staticmethod
-    def _fallback_preview_symbol_row(row: dict[str, Any]) -> dict[str, Any]:
-        symbol = row.get("symbol")
-        signal = row.get("signal")
-        features = getattr(signal, "features", {}) or {}
-        return {
-            "symbol": getattr(symbol, "symbol", None),
-            "name": getattr(symbol, "name", None),
-            "strategy_key": getattr(signal, "strategy_key", None),
-            "research_sleeve": row.get("research_sleeve") or features.get("research_sleeve"),
-            "score": round(float(row.get("score") or getattr(signal, "score", 0.0)), 2),
-            "ranking_score": round(
-                float(
-                    row.get("sector_route_research_downshift_score")
-                    or row.get("ranking_score")
-                    or features.get("sector_route_research_downshift_score")
-                    or row.get("score")
-                    or getattr(signal, "score", 0.0)
-                ),
-                2,
-            ),
-            "sector_group": row.get("sector_group") or features.get("sector_group"),
-            "fallback_research_signal": bool(
-                row.get("fallback_research_signal")
-                or features.get("fallback_research_signal")
-                or features.get("sector_route_research_fallback")
-            ),
-            "score_bucket": row.get("score_bucket") or features.get("score_bucket"),
-            "downshift_candidate": DailyPlanService._is_sector_route_research_downshift_candidate(row),
         }
 
     def _daily_plan_research_replay_dates(
@@ -7231,11 +4693,11 @@ class DailyPlanService:
 
     def _event_refresh_result(self, trade_date: date) -> dict:
         if trade_date != beijing_today():
-            return {"status": "SKIPPED", "reason": "仅在当日计划中刷新实时事件"}
+            return {"status": "SKIPPED", "reason": "仅在当日计划中刷新主题跟踪"}
         return {
             "status": "DEFERRED",
-            "reason": "外部事件刷新已从今日计划主链路移出，避免慢 API 阻塞荐股和纸面观察。",
-            "summary": self.news.summary(),
+            "reason": "主题刷新已从今日计划主链路移出，避免慢外部源阻塞荐股和纸面观察。",
+            "summary": self.themes.radar()["summary"],
         }
 
     def ensure_recent_daily_on_startup(self, trade_date: date) -> dict:
@@ -7294,76 +4756,11 @@ class DailyPlanService:
             "deferred_from_daily_plan": True,
         }
 
-    def _ensure_recent_daily(self, run: DailyPlanRunRecord, trade_date: date) -> dict:
-        dates = self._recent_daily_target_dates(trade_date)
-        target_date = dates[-1] if dates else None
-        before = self.data.recent_daily_coverage(days=len(dates) or 1, dates=dates)
-        if not dates:
-            return self._json_safe({
-                "status": "NO_MARKET_DATE",
-                "message": "暂无可补齐的历史交易日",
-                "before": self._json_safe(before),
-                "after": self._json_safe(before),
-            })
-        weakest = min(before["dates"], key=itemgetter("coverage"), default=None)
-        if weakest and weakest["coverage"] >= self.RECENT_DAILY_MIN_COVERAGE:
-            return self._json_safe({
-                "status": "READY",
-                "message": f"近 {len(dates)} 个交易日收盘数据覆盖已达标",
-                "before": self._json_safe(before),
-                "after": self._json_safe(before),
-            })
-        target_missing_date = weakest["trade_date"] if weakest else target_date
-
-        def update_progress(snapshot: dict) -> None:
-            run.summary_json = {
-                **(run.summary_json or {}),
-                "recent_daily_backfill": {
-                    **self._json_safe(snapshot),
-                    "status": "RUNNING",
-                    "message": f"正在获取 {target_missing_date.isoformat()} 收盘数据，请勿操作",
-                    "target_date": target_date.isoformat(),
-                    "target_dates": [item.isoformat() for item in dates],
-                    "target_coverage": self.RECENT_DAILY_MIN_COVERAGE,
-                },
-            }
-            self.db.commit()
-
-        result = self.data.backfill_recent_daily(
-            days=len(dates),
-            limit=self.data.recommended_recent_daily_batch_limit(default_limit=self.RECENT_DAILY_BATCH_LIMIT),
-            dates=[target_missing_date],
-            progress_callback=update_progress,
-        )
-        after = self.data.recent_daily_coverage(days=len(dates), dates=dates)
-        after_weakest = min(after["dates"], key=itemgetter("coverage"), default={})
-        coverage = float(after_weakest.get("coverage") or 0)
-        return self._json_safe({
-            **self._json_safe(result),
-            "status": "READY" if coverage >= self.RECENT_DAILY_MIN_COVERAGE else "PARTIAL",
-            "message": (
-                f"近 {len(dates)} 个交易日收盘数据覆盖已达标"
-                if coverage >= self.RECENT_DAILY_MIN_COVERAGE
-                else f"{after_weakest.get('trade_date', target_missing_date).isoformat()} 收盘数据仍未达标，可继续重新运行计划自动补齐"
-            ),
-            "target_date": target_date.isoformat(),
-            "target_dates": [item.isoformat() for item in dates],
-            "target_coverage": self.RECENT_DAILY_MIN_COVERAGE,
-            "after": self._json_safe(after),
-        })
-
     def _recent_daily_target_dates(self, trade_date: date) -> list[date]:
         target_date = self.contexts.latest_signal_date(trade_date)
         if not target_date:
             return []
         return [row["trade_date"] for row in self.data.recent_daily_coverage(days=self.RECENT_DAILY_WINDOW_DAYS, through_date=target_date)["dates"]]
-
-    @staticmethod
-    def _needs_recent_daily_backfill(run: DailyPlanRunRecord, steps: set[str]) -> bool:
-        if "RECENT_DAILY_BACKFILL" not in steps:
-            return True
-        recent_status = ((run.summary_json or {}).get("recent_daily_backfill") or {}).get("status")
-        return recent_status in {"MISSING", "PARTIAL", "RUNNING", "FAILED"}
 
     def _prepare_history_backfill(self) -> dict[str, Any]:
         target_bars = self.engine.profile.data.target_bars
@@ -7445,14 +4842,30 @@ class DailyPlanService:
         signal_date = date.fromisoformat(signal_date) if isinstance(signal_date, str) else run.trade_date
         theses = self.db.scalars(
             select(TradeThesisRecord)
-            .where(TradeThesisRecord.signal_date == signal_date)
+            .where(
+                TradeThesisRecord.signal_date == signal_date,
+                TradeThesisRecord.origin != "COMBO_SHADOW",
+            )
             .order_by(TradeThesisRecord.score.desc())
         ).all()
+        shadow_run = (
+            self.db.scalar(
+                select(DailyPlanShadowRunRecord).where(DailyPlanShadowRunRecord.daily_plan_run_id == run.run_id)
+            )
+            if self._combo_shadow_table_available()
+            else None
+        )
         active_statuses = {"WAITING", "TRIGGERABLE", "RECOMMENDED"}
         visible_recommendations = [
             item
             for item in theses
-            if item.status in active_statuses or (item.features_json or {}).get("recommendation_tier") == "RESEARCH_TRIAL"
+            # A main-combo formal allocation remains part of the day's
+            # auditable recommendation set even when the later quote snapshot
+            # says its entry band was missed.  It is shown as MISSED, never
+            # promoted to an actionable order.
+            if item.status in active_statuses
+            or item.candidate_layer == "FORMAL"
+            or (item.features_json or {}).get("recommendation_tier") == "RESEARCH_TRIAL"
         ]
         recommendation_rows = [self._thesis_row(item) for item in visible_recommendations]
         execution_audit = self._daily_plan_execution_audit(recommendation_rows)
@@ -7463,12 +4876,22 @@ class DailyPlanService:
             "completed_steps": run.completed_steps_json,
             "summary": run.summary_json,
             "recommendations": recommendation_rows,
+            "execution_combo": self._execution_combo_payload(
+                (run.summary_json.get("execution_combo") or {}),
+                formal_count=len([row for row in recommendation_rows if row.get("candidate_layer") == "FORMAL"]),
+                observation_count=len([row for row in recommendation_rows if row.get("candidate_layer") == "OBSERVATION"]),
+            ),
+            "candidate_layers": self._candidate_layers_payload(
+                recommendation_rows,
+                run.summary_json.get("execution_combo") or {},
+            ),
             "research_combo_summary": self._research_combo_summary(
                 visible_recommendations,
                 run_summary=run.summary_json,
                 execution_audit=execution_audit,
             ),
             "execution_audit": execution_audit,
+            "combo_shadow_comparison": self._combo_shadow_payload(shadow_run),
             "inactive_recommendations": [
                 self._thesis_row(item) for item in theses if item not in visible_recommendations
             ],
@@ -7522,6 +4945,85 @@ class DailyPlanService:
             "backfill": backfill,
         })
 
+    @staticmethod
+    def _execution_combo_payload(
+        combo_plan: dict[str, Any] | None,
+        *,
+        formal_count: int | None = None,
+        observation_count: int | None = None,
+    ) -> dict[str, Any]:
+        plan = combo_plan or {}
+        metrics = plan.get("metrics") or {}
+        gate = plan.get("gate") or {}
+        policy = plan.get("policy") or {}
+        combo_key = plan.get("combo_key") or ComboExecutionEngine.CURRENT_COMBO_KEY
+        combo_version = plan.get("combo_version") or ComboExecutionEngine.CURRENT_COMBO_VERSION
+        formal_limit = int(plan.get("formal_limit") or policy.get("formal_limit") or ComboExecutionEngine.FORMAL_LIMIT)
+        observation_limit = int(
+            plan.get("observation_limit")
+            or policy.get("observation_limit")
+            or ComboExecutionEngine.OBSERVATION_LIMIT
+        )
+        return {
+            "combo_key": combo_key,
+            "name": plan.get("combo_name") or ComboExecutionEngine.CURRENT_COMBO_NAME,
+            "combo_version": combo_version,
+            "version_label": plan.get("version_label") or metrics.get("version_label") or combo_version,
+            "average_return_pct": plan.get("average_return_pct") or metrics.get("average_return_pct"),
+            "win_rate_pct": plan.get("win_rate_pct") or metrics.get("win_rate_pct"),
+            "sample_count": plan.get("sample_count") or metrics.get("sample_count"),
+            "signal_date_count": plan.get("signal_date_count") or metrics.get("signal_date_count"),
+            "production_ready": bool(plan.get("production_ready") or gate.get("production_ready")),
+            "safe_to_trade": bool(plan.get("safe_to_trade") or gate.get("safe_to_trade")),
+            "formal_limit": formal_limit,
+            "observation_limit": observation_limit,
+            "formal_count": int(formal_count or 0),
+            "observation_count": int(observation_count or 0),
+            "route_regime": plan.get("route_regime"),
+            "market_regime": plan.get("market_regime"),
+            "risk_off_formal_blocked": bool(plan.get("risk_off_formal_blocked")),
+        }
+
+    @staticmethod
+    def _candidate_layers_payload(recommendations: list[dict[str, Any]], combo_plan: dict[str, Any] | None) -> dict[str, Any]:
+        combo = DailyPlanService._execution_combo_payload(combo_plan)
+        formal_items = [row for row in recommendations if row.get("candidate_layer") == "FORMAL"]
+        observation_items = [row for row in recommendations if row.get("candidate_layer") == "OBSERVATION"]
+        return {
+            "formal": {
+                "limit": combo["formal_limit"],
+                "count": len(formal_items),
+                "items": formal_items,
+                "source": "当前主策略组合",
+            },
+            "observation": {
+                "limit": combo["observation_limit"],
+                "count": len(observation_items),
+                "items": observation_items,
+                "source": "组合组件观察验证",
+            },
+        }
+
+    @staticmethod
+    def _candidate_layers_summary(recommendations: list[dict[str, Any]], combo_plan: dict[str, Any] | None) -> dict[str, Any]:
+        combo = DailyPlanService._execution_combo_payload(combo_plan)
+        formal_items = [row for row in recommendations if row.get("candidate_layer") == "FORMAL"]
+        observation_items = [row for row in recommendations if row.get("candidate_layer") == "OBSERVATION"]
+        return {
+            "formal": {
+                "limit": combo["formal_limit"],
+                "count": len(formal_items),
+                "symbols": [row.get("symbol") for row in formal_items if row.get("symbol")],
+                "source": "当前主策略组合",
+            },
+            "observation": {
+                "limit": combo["observation_limit"],
+                "count": len(observation_items),
+                "symbols": [row.get("symbol") for row in observation_items if row.get("symbol")],
+                "source": "组合组件观察验证",
+            },
+        }
+
     def _research_combo_summary(
         self,
         theses: list[TradeThesisRecord],
@@ -7534,8 +5036,6 @@ class DailyPlanService:
             for thesis in theses
             if (thesis.features_json or {}).get("recommendation_tier") == "RESEARCH_TRIAL"
         ]
-        research_shadow_watch = self._wyckoff_structural_fifth_watch_from_artifact()
-        ifind_research_candidate = self._ifind_pit_roe_research_candidate_from_artifact()
         if not research_rows:
             target_slots = self.RESEARCH_TRIAL_RECOMMENDATION_LIMIT
             review_schedule = self._research_combo_review_schedule([], today=beijing_today())
@@ -7647,8 +5147,6 @@ class DailyPlanService:
                 "execution_audit": execution_audit or self._daily_plan_execution_audit([]),
                 "next_iteration_action": None,
                 "portfolio_status": portfolio_status,
-                "research_shadow_watch": research_shadow_watch,
-                "ifind_research_candidate": ifind_research_candidate,
                 "message": (
                     market_gate_context["message"]
                     if market_gate_context
@@ -7891,10 +5389,8 @@ class DailyPlanService:
             "execution_audit": execution_audit or self._daily_plan_execution_audit([]),
             "next_iteration_action": (iteration_queue[0]["recommended_action"] if iteration_queue else None),
             "portfolio_status": portfolio_status,
-            "research_shadow_watch": research_shadow_watch,
-            "ifind_research_candidate": ifind_research_candidate,
             "message": (
-                f"今日计划研究级组合包含 {len(sleeve_rows)} 条策略腿，{actionable} 条仍可等待，"
+                f"今日计划观察验证区包含 {len(sleeve_rows)} 条组合组件候选，{actionable} 条仍可等待，"
                 f"{missed} 条已错过，{cash_reserve_slots} 个槽位保持观望。"
             ),
         }
@@ -8059,14 +5555,14 @@ class DailyPlanService:
         ).upper()
         block_stage = str(scan.get("block_stage") or "").upper()
         blocked = bool(scan.get("blocked")) or block_stage == "MARKET_GATE" or bool(scan.get("formal_trading_blocked"))
-        risk_reasons = {"CRASH", "RISK_OFF", "DATA_INSUFFICIENT"}
+        risk_reasons = {"DATA_INSUFFICIENT"}
         if not blocked or reason not in risk_reasons:
             return None
         reason_code = f"MARKET_GATE_{reason}"
         return {
             "reason": reason,
             "reason_code": reason_code,
-            "message": "市场总闸触发，研究组合保持现金/观望槽；等待风险缓和后再生成新的股票试样。",
+            "message": "市场状态仅作诊断归因；研究组合是否生成候选由组件质量和个股信号决定。",
         }
 
     def _research_combo_pending_monitoring(
@@ -9643,11 +7139,26 @@ class DailyPlanService:
             or "UNKNOWN"
         )
         regime = str(market_regime.get("regime") or scan.get("market_regime") or scan.get("reason") or "UNKNOWN")
-        planned_limits = {
+        configured_limits = {
             sleeve: int(limit)
             for sleeve, limit in DailyPlanService.RESEARCH_TRIAL_SLEEVE_LIMITS.items()
             if int(limit) > 0
         }
+        planned_limits = {sleeve: 0 for sleeve in configured_limits}
+        remaining_planned_slots = max(0, int(target_slots or 0))
+        while remaining_planned_slots > 0 and configured_limits:
+            progressed = False
+            for sleeve, limit in configured_limits.items():
+                if planned_limits[sleeve] >= limit:
+                    continue
+                planned_limits[sleeve] += 1
+                remaining_planned_slots -= 1
+                progressed = True
+                if remaining_planned_slots <= 0:
+                    break
+            if not progressed:
+                break
+        planned_limits = {sleeve: limit for sleeve, limit in planned_limits.items() if limit > 0}
         actual_counts: dict[str, int] = {
             str(row.get("research_sleeve")): int(row.get("total") or 0)
             for row in sleeves
@@ -10102,7 +7613,7 @@ class DailyPlanService:
                             **({"holding_window_decision": holding_decision} if holding_decision else {}),
                             **({"holding_window_thesis": holding_thesis} if holding_thesis else {}),
                         },
-                        source_note="参考本地WyckoffTradingAgent行为进行独立重写",
+                        source_note="当前策略配置",
                         effective_from=date.today(),
                     )
                 )
@@ -10162,9 +7673,17 @@ class DailyPlanService:
         self._ensure_strategy_versions_seeded()
         regime = self.market.calculate(signal_date)
         route = (regime.evidence_json or {}).get("selection_route") or self.market.selection_route(signal_date)
-        research_only_market_regimes = {"RISK_OFF", "CRASH"}
-        market_blocked_for_formal_trading = regime.regime in set(self.engine.profile.market.blocked_regimes)
-        market_research_only = regime.regime in research_only_market_regimes and market_blocked_for_formal_trading
+        market_status_diagnostic_only = True
+        route_status_diagnostic_only = True
+        market_blocked_for_formal_trading = False
+        market_research_only = False
+        combo_engine = ComboExecutionEngine(self.db)
+        combo_plan = combo_engine.execution_plan(
+            signal_date=signal_date,
+            route=route,
+            market_regime=regime.regime,
+            market_blocked_for_formal_trading=market_blocked_for_formal_trading,
+        )
         run.summary_json = {
             **run.summary_json,
             "signal_date": signal_date.isoformat(),
@@ -10172,6 +7691,7 @@ class DailyPlanService:
             "strategy_version": self.engine.VERSION,
             "strategy_config_hash": self.engine.config_hash,
             "selection_route": route,
+            "execution_combo": self._execution_combo_payload(combo_plan),
         }
         self._clear_unconfirmed_daily_theses(signal_date, preserve_paper_observations=preserve_paper_observations)
         if market_blocked_for_formal_trading and not market_research_only:
@@ -10233,13 +7753,15 @@ class DailyPlanService:
             .all()
         )
         candidates = []
+        combo_input_candidates: list[dict] = []
         shadow_candidates = []
         strategy_gates = self._strategy_quality_gates()
-        production_strategy_keys = {
-            key for key, gate in strategy_gates.items() if self._passes_strategy_quality_gate(gate)
-        }
-        if market_research_only:
-            production_strategy_keys = set()
+        # A component's research/evolution tier never grants it formal Daily
+        # Plan recommendation authority.  Only a combo-level executor may
+        # create a PRODUCTION/FORMAL row for the current 163/93 main combo.
+        # The combo executor below allocates the formal slots from these
+        # attributable, signal-date-visible component inputs.
+        production_strategy_keys: set[str] = set()
         research_observation_keys = {
             key for key, gate in strategy_gates.items() if self._passes_research_observation_gate(gate)
         }
@@ -10252,6 +7774,10 @@ class DailyPlanService:
         if route.get("route_regime") == "WEAK":
             research_recommendation_keys.add("DEFENSIVE_REPLACEMENT")
             research_recommendation_keys.add("SECTOR_ROUTE_RESEARCH")
+        research_recommendation_keys = (
+            research_recommendation_keys
+            | set(combo_plan.get("component_strategy_keys") or [])
+        ) - production_strategy_keys
         observation_strategy_keys = (
             production_strategy_keys
             | research_observation_keys
@@ -10259,10 +7785,7 @@ class DailyPlanService:
             | research_recommendation_keys
         )
         original_eligible = len(symbols)
-        route_blocked = self._route_blocks_production_strategies(
-            route.get("route_regime"),
-            production_strategy_keys,
-        )
+        route_blocked = False
         if route_blocked and not research_recommendation_keys:
             _selected, _blocked, portfolio_gate = self._select_with_portfolio_capacity([])
             paper = (
@@ -10281,7 +7804,10 @@ class DailyPlanService:
                     "matched": 0,
                     "shadow_matched": 0,
                     "created": 0,
-                    "production_strategy_keys": sorted(production_strategy_keys),
+                "production_strategy_keys": sorted(production_strategy_keys),
+                "formal_recommender": combo_plan.get("formal_recommender") or {},
+                "formal_component_keys": [],
+                "baseline_component_input_keys": combo_plan.get("baseline_component_input_keys") or [],
                     "research_observation_keys": sorted(research_observation_keys),
                     "trial_candidate_keys": sorted(trial_candidate_keys),
                     "research_recommendation_keys": sorted(research_recommendation_keys),
@@ -10317,6 +7843,8 @@ class DailyPlanService:
                     "route_regime": route.get("route_regime"),
                     "route_blocked": route_blocked,
                     "market_research_only": market_research_only,
+                    "market_status_diagnostic_only": market_status_diagnostic_only,
+                    "route_status_diagnostic_only": route_status_diagnostic_only,
                     "market_block_reason": regime.regime if market_research_only else None,
                     "formal_trading_blocked": market_blocked_for_formal_trading,
                     "production_strategy_keys": sorted(production_strategy_keys),
@@ -10367,7 +7895,7 @@ class DailyPlanService:
         quality_blocked = 0
         paper_observation_candidates = []
         fallback_research_candidates: list[dict[str, Any]] = []
-        event_adjustments = self.news.selection_adjustments(symbols)
+        theme_adjustments = self.themes.selection_adjustments(symbols)
         started_at = time.monotonic()
         time_budget_reached = False
         scanned_symbols = 0
@@ -10401,29 +7929,53 @@ class DailyPlanService:
                 context=bundle.strategy_context,
                 include_shadow=True,
                 allowed_strategy_keys=observation_strategy_keys,
+                ignore_route_status=True,
             )
             active = [signal for signal in signals if signal.status != "SHADOW"]
             shadow = [signal for signal in signals if signal.status == "SHADOW"]
             production_active = []
             for signal in active:
                 gate = strategy_gates.get(signal.strategy_key) or {}
-                production_ready = False if market_research_only else self._passes_strategy_quality_gate(gate)
+                theme_context = theme_adjustments.get(symbol.symbol) or {
+                    "score_delta": 0,
+                    "eligible_events": 0,
+                    "positive_titles": [],
+                    "negative_titles": [],
+                    "event_ids": [],
+                }
+                if signal.strategy_key in set(combo_plan.get("component_strategy_keys") or []):
+                    combo_input_candidates.append(
+                        {
+                            "score": self._candidate_ranking_score(
+                                signal,
+                                theme_context["score_delta"],
+                                gate,
+                            )["score"],
+                            "symbol": symbol,
+                            "signal": signal,
+                            "theme_context": theme_context,
+                            "ranking_score": self._candidate_ranking_score(
+                                signal,
+                                theme_context["score_delta"],
+                                gate,
+                            ),
+                        }
+                    )
+                production_ready = (
+                    False
+                    if market_research_only
+                    else signal.strategy_key in production_strategy_keys
+                    and self._passes_strategy_quality_gate(gate)
+                )
                 research_observation = signal.strategy_key in research_observation_keys
                 research_recommendation = signal.strategy_key in research_recommendation_keys
                 trial_matches = self._trial_candidate_matches(signal, gate)
                 if production_ready:
                     production_active.append(signal)
                 elif research_recommendation:
-                    event_evidence = event_adjustments.get(symbol.symbol) or {
-                        "score_delta": 0,
-                        "eligible_events": 0,
-                        "positive_titles": [],
-                        "negative_titles": [],
-                        "event_ids": [],
-                    }
                     ranking_score = self._candidate_ranking_score(
                         signal,
-                        event_evidence["score_delta"],
+                        theme_context["score_delta"],
                         gate,
                     )
                     ranking_score = {
@@ -10432,7 +7984,7 @@ class DailyPlanService:
                         "research_gate": self._research_recommendation_gate_reason(gate),
                     }
                     candidates.append(
-                        (ranking_score["score"], symbol, signal, event_evidence, ranking_score, "RESEARCH_TRIAL")
+                        (ranking_score["score"], symbol, signal, theme_context, ranking_score, "RESEARCH_TRIAL")
                     )
                 else:
                     quality_blocked += 1
@@ -10458,7 +8010,7 @@ class DailyPlanService:
                         self._paper_observation_row(paper_score, symbol, signal, gate, False, trial_matches)
                     )
             if production_active:
-                event_evidence = event_adjustments.get(symbol.symbol) or {
+                theme_context = theme_adjustments.get(symbol.symbol) or {
                     "score_delta": 0,
                     "eligible_events": 0,
                     "positive_titles": [],
@@ -10467,17 +8019,44 @@ class DailyPlanService:
                 }
                 ranking_score = self._candidate_ranking_score(
                     production_active[0],
-                    event_evidence["score_delta"],
+                    theme_context["score_delta"],
                     strategy_gates.get(production_active[0].strategy_key) or {},
                 )
                 ranking_score = {**ranking_score, "recommendation_tier": "PRODUCTION"}
                 candidates.append(
-                    (ranking_score["score"], symbol, production_active[0], event_evidence, ranking_score, "PRODUCTION")
+                    (ranking_score["score"], symbol, production_active[0], theme_context, ranking_score, "PRODUCTION")
                 )
             if shadow:
                 shadow_candidates.append((shadow[0].score, symbol, shadow[0]))
             if len(candidates) >= max(self.engine.profile.selection.maximum_recommendations * 6, 12):
                 break
+        formal_combo_inputs = combo_engine.select_current_combo_candidates(combo_input_candidates)
+        shadow_combo_inputs = combo_engine.select_shadow_challenger_candidates(combo_input_candidates)
+        if formal_combo_inputs:
+            production_strategy_keys = {ComboExecutionEngine.CURRENT_COMBO_KEY}
+        formal_combo_symbols = {item["symbol"].symbol for item in formal_combo_inputs}
+        if formal_combo_symbols:
+            candidates = [item for item in candidates if item[1].symbol not in formal_combo_symbols]
+        for item in formal_combo_inputs:
+            ranking_score = {
+                **item["ranking_score"],
+                "recommendation_tier": "PRODUCTION",
+                "execution_subject": item["execution_subject"],
+                "execution_spec_version": item["execution_spec_version"],
+                "selection_input_time_rule": item["selection_input_time_rule"],
+                "formal_recommender": combo_plan.get("formal_recommender") or {},
+                "component_source_keys": [item["component_key"]],
+            }
+            candidates.append(
+                (
+                    ranking_score["score"],
+                    item["symbol"],
+                    item["signal"],
+                    item["theme_context"],
+                    ranking_score,
+                    "PRODUCTION",
+                )
+            )
         if not candidates and fallback_research_candidates:
             research_fallback_used = True
             research_fallback_limit = self._research_recommendation_limit()
@@ -10499,7 +8078,7 @@ class DailyPlanService:
                 actionability=intraday_actionability,
             )
             for row in fallback_pool:
-                event_evidence = event_adjustments.get(row["symbol"].symbol) or {
+                theme_context = theme_adjustments.get(row["symbol"].symbol) or {
                     "score_delta": 0,
                     "eligible_events": 0,
                     "positive_titles": [],
@@ -10508,7 +8087,7 @@ class DailyPlanService:
                 }
                 ranking_score = self._candidate_ranking_score(
                     row["signal"],
-                    event_evidence["score_delta"],
+                    theme_context["score_delta"],
                     row["gate"],
                 )
                 ranking_score = {
@@ -10530,7 +8109,7 @@ class DailyPlanService:
                         ranking_score["score"],
                         row["symbol"],
                         row["signal"],
-                        event_evidence,
+                        theme_context,
                         ranking_score,
                         "RESEARCH_TRIAL",
                     )
@@ -10561,15 +8140,65 @@ class DailyPlanService:
             ]
         )
         self._fetch_candidate_snapshots(run.trade_date, [symbol.symbol for _, symbol, *_ in selected])
-        for adjusted_score, symbol, signal, event_evidence, ranking_score, recommendation_tier in selected:
+        selection_rank = 0
+        formal_count = 0
+        observation_count = 0
+        for adjusted_score, symbol, signal, theme_context, ranking_score, recommendation_tier in selected:
+            selection_rank += 1
+            component = (combo_plan.get("component_by_key") or {}).get(signal.strategy_key) or {}
+            is_main_combo_candidate = ranking_score.get("execution_subject") == "CURRENT_MAIN_COMBO"
+            execution_strategy_key = combo_plan.get("combo_key") if is_main_combo_candidate else signal.strategy_key
+            candidate_layer = (
+                "FORMAL"
+                if recommendation_tier == "PRODUCTION" and is_main_combo_candidate
+                else "OBSERVATION"
+            )
+            quality_snapshots = CandidateQualityService.build(signal=signal, adjusted_score=adjusted_score)
+            if candidate_layer != "FORMAL":
+                recommendation_tier = "RESEARCH_TRIAL"
+            if candidate_layer == "FORMAL":
+                formal_count += 1
+            else:
+                observation_count += 1
             existing = self.db.scalar(
                 select(TradeThesisRecord).where(
                     TradeThesisRecord.symbol == symbol.symbol,
                     TradeThesisRecord.signal_date == signal_date,
-                    TradeThesisRecord.strategy_key == signal.strategy_key,
+                    TradeThesisRecord.strategy_key == execution_strategy_key,
                 )
             )
             if existing:
+                existing.candidate_layer = candidate_layer
+                existing.execution_combo_key = combo_plan.get("combo_key")
+                existing.execution_combo_version = combo_plan.get("combo_version")
+                existing.component_strategy_key = signal.strategy_key
+                existing.component_role = component.get("component_role")
+                existing.selection_policy = (combo_plan.get("policy") or {}).get(
+                    "selection_policy",
+                    "CURRENT_MAIN_COMBO_COMPONENT_QUALITY_RANKING",
+                )
+                existing.selection_rank = selection_rank
+                existing.features_json = {
+                    **(existing.features_json or {}),
+                    **quality_snapshots,
+                    "recommendation_tier": recommendation_tier,
+                    "candidate_layer": candidate_layer,
+                    "execution_combo_key": combo_plan.get("combo_key"),
+                    "execution_combo_version": combo_plan.get("combo_version"),
+                    "execution_combo_name": combo_plan.get("combo_name"),
+                    "component_strategy_key": signal.strategy_key,
+                    "component_strategy_name": component.get("component_strategy_name"),
+                    "component_role": component.get("component_role"),
+                    "component_source_keys": ranking_score.get("component_source_keys") or [signal.strategy_key],
+                    "execution_spec_version": ranking_score.get("execution_spec_version"),
+                    "selection_input_time_rule": ranking_score.get("selection_input_time_rule"),
+                    "formal_recommender": ranking_score.get("formal_recommender") or {},
+                    "selection_policy": (combo_plan.get("policy") or {}).get(
+                        "selection_policy",
+                        "CURRENT_MAIN_COMBO_COMPONENT_QUALITY_RANKING",
+                    ),
+                    "selection_rank": selection_rank,
+                }
                 continue
             snapshot = self.db.scalar(
                 select(QuoteSnapshotRecord)
@@ -10585,27 +8214,18 @@ class DailyPlanService:
                     if snapshot.last_price > signal.entry_high
                     else "WAITING"
                 )
-            hard_risks = self.news.hard_risks(symbol.symbol)
             holding_window_gate = (strategy_gates.get(signal.strategy_key) or {}).get("holding_window_gate") or {}
             counter_evidence = list(signal.counter_evidence)
             reasons = list(signal.reasons)
-            reasons.extend(f"已核验正向事件：{title}" for title in event_evidence["positive_titles"])
-            counter_evidence.extend(f"已核验负向事件：{title}" for title in event_evidence["negative_titles"])
-            package_summary = event_evidence.get("package_summary")
-            if package_summary and event_evidence.get("eligible_events"):
-                if float(event_evidence.get("score_delta") or 0) > 0:
-                    reasons.append(f"事件证据包：{package_summary}")
-                elif float(event_evidence.get("score_delta") or 0) < 0:
-                    counter_evidence.append(f"事件证据包：{package_summary}")
-            if hard_risks:
-                status = "CANCELLED"
-                for item in hard_risks[:3]:
-                    policy = item.get("blocking_policy") or {}
-                    counter_evidence.append(
-                        "风险复核取消候选："
-                        f"{item['title']}；{policy.get('scope') or '仅影响命中的股票'}；"
-                        f"{policy.get('required_evidence') or item.get('reason') or '官方正文命中风险事项'}"
-                    )
+            for item in theme_context.get("theme_context", [])[:3]:
+                relation = item.get("relation")
+                text = f"{item.get('name')}：{item.get('core_claim')}"
+                if relation == "COUNTER":
+                    counter_evidence.append(f"主题反证：{text}")
+                elif relation == "SUPPORT":
+                    reasons.append(f"主题支持：{text}")
+                else:
+                    reasons.append(f"主题观察：{text}")
             holding_window_decision = (
                 (strategy_gates.get(signal.strategy_key) or {}).get("holding_window_decision") or {}
             )
@@ -10624,9 +8244,19 @@ class DailyPlanService:
                     name=symbol.name,
                     sector=symbol.industry_board,
                     origin="DAILY_PLAN",
-                    strategy_key=signal.strategy_key,
-                    strategy_version=signal.strategy_version,
-                    strategy_family=signal.strategy_key,
+                    strategy_key=execution_strategy_key,
+                    strategy_version=(combo_plan.get("combo_version") if is_main_combo_candidate else signal.strategy_version),
+                    strategy_family=(combo_plan.get("combo_name") if is_main_combo_candidate else signal.strategy_key),
+                    candidate_layer=candidate_layer,
+                    execution_combo_key=combo_plan.get("combo_key"),
+                    execution_combo_version=combo_plan.get("combo_version"),
+                    component_strategy_key=signal.strategy_key,
+                    component_role=component.get("component_role"),
+                    selection_policy=(combo_plan.get("policy") or {}).get(
+                        "selection_policy",
+                        "CURRENT_MAIN_COMBO_COMPONENT_QUALITY_RANKING",
+                    ),
+                    selection_rank=selection_rank,
                     route_regime=(signal.features.get("strategy_context") or {}).get("route_regime"),
                     filter_version=signal.strategy_version,
                     market_breadth_60=(signal.features.get("strategy_context") or {}).get("market_breadth_60"),
@@ -10647,12 +8277,29 @@ class DailyPlanService:
                     counter_evidence_json=counter_evidence,
                     features_json={
                         **signal.features,
-                        "event_evidence": event_evidence,
+                        **quality_snapshots,
+                        "theme_context": theme_context,
                         "capital_action": capital_actions.get(symbol.symbol) or {},
                         "holding_window_gate": holding_window_gate,
                         "holding_window_decision": holding_window_decision,
                         "holding_window_thesis": holding_window_thesis,
                         "recommendation_tier": recommendation_tier,
+                        "candidate_layer": candidate_layer,
+                        "execution_combo_key": combo_plan.get("combo_key"),
+                        "execution_combo_version": combo_plan.get("combo_version"),
+                        "execution_combo_name": combo_plan.get("combo_name"),
+                        "component_strategy_key": signal.strategy_key,
+                        "component_strategy_name": component.get("component_strategy_name"),
+                        "component_role": component.get("component_role"),
+                        "component_source_keys": ranking_score.get("component_source_keys") or [signal.strategy_key],
+                        "execution_spec_version": ranking_score.get("execution_spec_version"),
+                        "selection_input_time_rule": ranking_score.get("selection_input_time_rule"),
+                        "formal_recommender": ranking_score.get("formal_recommender") or {},
+                        "selection_policy": (combo_plan.get("policy") or {}).get(
+                        "selection_policy",
+                            "CURRENT_MAIN_COMBO_COMPONENT_QUALITY_RANKING",
+                        ),
+                        "selection_rank": selection_rank,
                         "research_gate": ranking_score.get("research_gate"),
                         "fallback_research_signal": bool((ranking_score.get("research_gate") or {}).get("fallback_research_signal")),
                         "research_sleeve": ranking_score.get("research_sleeve"),
@@ -10691,6 +8338,27 @@ class DailyPlanService:
                 paper_observations_created += 1
         if paper_observations_created:
             self.db.commit()
+        shadow_comparison = self._record_combo_shadow_comparison(
+            run=run,
+            signal_date=signal_date,
+            combo_engine=combo_engine,
+            candidates=combo_input_candidates,
+            baseline=formal_combo_inputs,
+            challenger=shadow_combo_inputs,
+        )
+        combo_engine.upsert_daily_plan_combo_run(
+            daily_plan_run_id=run.run_id,
+            execution_plan=combo_plan,
+            formal_count=formal_count,
+            observation_count=observation_count,
+            decision={
+                "formal_strategy_keys": sorted(production_strategy_keys),
+                "observation_strategy_keys": sorted(research_recommendation_keys),
+                "risk_off_formal_blocked": combo_plan.get("risk_off_formal_blocked"),
+                "matched": len(candidates),
+                "selected": len(selected),
+            },
+        )
         scan_block_stage = (
             "SELECTION_ROUTE"
             if route_blocked and not candidates and not selected
@@ -10729,7 +8397,12 @@ class DailyPlanService:
                 "market_research_only": market_research_only,
                 "market_block_reason": regime.regime if market_research_only else None,
                 "formal_trading_blocked": market_blocked_for_formal_trading,
+                "market_status_diagnostic_only": market_status_diagnostic_only,
+                "route_status_diagnostic_only": route_status_diagnostic_only,
                 "production_strategy_keys": sorted(production_strategy_keys),
+                "formal_recommender": combo_plan.get("formal_recommender") or {},
+                "formal_component_keys": [],
+                "baseline_component_input_keys": combo_plan.get("baseline_component_input_keys") or [],
                 "research_observation_keys": sorted(research_observation_keys),
                 "trial_candidate_keys": sorted(trial_candidate_keys),
                 "research_recommendation_keys": sorted(research_recommendation_keys),
@@ -10746,6 +8419,20 @@ class DailyPlanService:
                 "research_sleeve_counts": self._research_sleeve_counts(selected),
                 "production_recommendations": len(
                     [item for item in selected if len(item) >= 6 and item[5] == "PRODUCTION"]
+                ),
+                "execution_combo": self._execution_combo_payload(
+                    combo_plan,
+                    formal_count=formal_count,
+                    observation_count=observation_count,
+                ),
+                "candidate_layers": self._candidate_layers_summary(
+                    [self._thesis_row(item) for item in self.db.scalars(
+                        select(TradeThesisRecord).where(
+                            TradeThesisRecord.signal_date == signal_date,
+                            TradeThesisRecord.origin == "DAILY_PLAN",
+                        )
+                    ).all()],
+                    combo_plan,
                 ),
                 "strategy_combo": self._strategy_combo_summary(
                     route,
@@ -10770,11 +8457,351 @@ class DailyPlanService:
                     production_strategy_keys=production_strategy_keys,
                 ),
                 "shadow_preview": shadow_preview,
+                "combo_shadow_comparison": shadow_comparison,
             },
         }
         explanation = run.summary_json["scan"]["explanation"]
         run.summary_json["scan"]["primary_reason"] = explanation.get("primary_reason")
         run.summary_json["scan"]["block_stage"] = explanation.get("stage") or scan_block_stage
+
+    @staticmethod
+    def _combo_shadow_identity(item: dict[str, Any]) -> str:
+        return str(getattr(item.get("symbol"), "symbol", ""))
+
+    def _combo_shadow_table_available(self) -> bool:
+        bind = self.db.get_bind()
+        return bool(bind is not None and inspect(bind).has_table("daily_plan_shadow_runs"))
+
+    def _record_combo_shadow_comparison(
+        self,
+        *,
+        run: DailyPlanRunRecord,
+        signal_date: date,
+        combo_engine: ComboExecutionEngine,
+        candidates: list[dict[str, Any]],
+        baseline: list[dict[str, Any]],
+        challenger: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        if not self._combo_shadow_table_available():
+            return {
+                "status": "SCHEMA_NOT_READY",
+                "boundary": "SHADOW_SKIPPED_FORMAL_DAILY_PLAN_UNAFFECTED",
+            }
+        baseline_by = {self._combo_shadow_identity(item): item for item in baseline}
+        challenger_by = {self._combo_shadow_identity(item): item for item in challenger}
+        baseline_ranks = {self._combo_shadow_identity(item): rank for rank, item in enumerate(baseline, 1)}
+        challenger_ranks = {self._combo_shadow_identity(item): rank for rank, item in enumerate(challenger, 1)}
+        visible_snapshots = {
+            self._combo_shadow_identity(item): self._combo_shadow_visible_snapshot(item)
+            for item in candidates
+            if self._combo_shadow_identity(item)
+        }
+        snapshot_rows = sorted(visible_snapshots.values(), key=lambda item: (item["symbol"], item["component_strategy_key"]))
+        input_fingerprint = hashlib.sha256(
+            json.dumps(snapshot_rows, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        rejection_counts: Counter[str] = Counter()
+        rejected_sources = []
+        for item in candidates:
+            reasons = combo_engine.shadow_source_diagnostics(item)
+            component_key = str(getattr(item.get("signal"), "strategy_key", ""))
+            if component_key not in {"REPAIR_STRONG_LOWVOL_RECLAIM", "WEAK_SUPPORT_RECLAIM"} or not reasons:
+                continue
+            rejection_counts.update(reasons)
+            rejected_sources.append(
+                {
+                    "symbol": self._combo_shadow_identity(item),
+                    "component_strategy_key": component_key,
+                    "reasons": reasons,
+                    "visible_input_fingerprint": visible_snapshots.get(
+                        self._combo_shadow_identity(item), {}
+                    ).get("fingerprint"),
+                }
+            )
+        ledger = []
+        for symbol_code in sorted(set(baseline_by) | set(challenger_by)):
+            baseline_item = baseline_by.get(symbol_code)
+            challenger_item = challenger_by.get(symbol_code)
+            item = challenger_item or baseline_item or {}
+            signal = item.get("signal")
+            symbol = item.get("symbol")
+            diff_type = (
+                "UNCHANGED"
+                if baseline_item and challenger_item
+                else "ADDED"
+                if challenger_item
+                else "REMOVED"
+            )
+            shadow_thesis = (
+                self.db.scalar(
+                    select(TradeThesisRecord).where(
+                        TradeThesisRecord.symbol == symbol_code,
+                        TradeThesisRecord.signal_date == signal_date,
+                        TradeThesisRecord.strategy_key == "COMBO_SHADOW_TRACK",
+                    )
+                )
+                if diff_type != "UNCHANGED"
+                else None
+            )
+            if (
+                shadow_thesis is None
+                and diff_type != "UNCHANGED"
+                and signal is not None
+                and symbol is not None
+            ):
+                quality_snapshots = CandidateQualityService.build(
+                    signal=signal,
+                    adjusted_score=float(item.get("score") or 0.0),
+                )
+                shadow_thesis = TradeThesisRecord(
+                    thesis_id=new_run_id(),
+                    symbol=symbol_code,
+                    name=symbol.name,
+                    sector=symbol.industry_board,
+                    origin="COMBO_SHADOW",
+                    strategy_key="COMBO_SHADOW_TRACK",
+                    strategy_version=ComboExecutionEngine.SHADOW_CHALLENGER_VERSION,
+                    strategy_family="组合同日对照组",
+                    candidate_layer="SHADOW",
+                    execution_combo_key=ComboExecutionEngine.SHADOW_CHALLENGER_KEY,
+                    execution_combo_version=ComboExecutionEngine.SHADOW_CHALLENGER_VERSION,
+                    component_strategy_key=str(getattr(signal, "strategy_key", "")),
+                    component_role=str(item.get("shadow_source") or ""),
+                    selection_policy="SAME_DAY_SAME_CAPACITY_SHADOW_CONTROL",
+                    selection_rank=None,
+                    route_regime=(signal.features.get("strategy_context") or {}).get("route_regime"),
+                    filter_version=ComboExecutionEngine.SHADOW_EXECUTION_SPEC_VERSION,
+                    market_breadth_60=(signal.features.get("strategy_context") or {}).get("market_breadth_60"),
+                    signal_date=signal_date,
+                    status="SHADOW_PENDING",
+                    score=float(item.get("score") or 0.0),
+                    reference_price=signal.reference_price,
+                    entry_low=signal.entry_low,
+                    entry_high=signal.entry_high,
+                    stop_loss=signal.stop_loss,
+                    take_profit_1=signal.take_profit_1,
+                    take_profit_2=signal.take_profit_2,
+                    expected_return=(signal.take_profit_1 / signal.reference_price - 1) * 100,
+                    expected_drawdown=(signal.stop_loss / signal.reference_price - 1) * 100,
+                    max_holding_days=signal.max_holding_days,
+                    valid_until=valid_until(signal_date),
+                    reasons_json=["同日同容量 Shadow 对照留痕，不构成推荐或交易指令。"],
+                    counter_evidence_json=["挑战组合未经成熟结果、左尾与人工门禁验证。"],
+                    features_json={
+                        **(signal.features or {}),
+                        **quality_snapshots,
+                        "shadow_boundary": "NO_RECOMMENDATION_NO_POSITION_NO_ORDER",
+                        "baseline_selected": bool(baseline_item),
+                        "challenger_selected": bool(challenger_item),
+                        "diff_type": diff_type,
+                        "execution_spec": combo_engine.shadow_execution_spec(),
+                        "plan_trade_date": run.trade_date.isoformat(),
+                    },
+                )
+                self.db.add(shadow_thesis)
+                self.db.flush()
+            elif shadow_thesis is not None:
+                shadow_thesis.features_json = {
+                    **(shadow_thesis.features_json or {}),
+                    "baseline_selected": bool(baseline_item),
+                    "challenger_selected": bool(challenger_item),
+                    "diff_type": diff_type,
+                }
+            ledger.append(
+                {
+                    "symbol": symbol_code,
+                    "name": getattr(symbol, "name", None),
+                    "diff_type": diff_type,
+                    "baseline_selected": bool(baseline_item),
+                    "challenger_selected": bool(challenger_item),
+                    "component_strategy_key": str(getattr(signal, "strategy_key", "")),
+                    "score": round(float(item.get("score") or 0.0), 4),
+                    "baseline_rank": baseline_ranks.get(symbol_code),
+                    "challenger_rank": challenger_ranks.get(symbol_code),
+                    "selection_source": str(item.get("shadow_source") or "CURRENT_MAIN_COMBO"),
+                    "visible_input_snapshot": visible_snapshots.get(symbol_code) or {},
+                    "visible_input_fingerprint": (visible_snapshots.get(symbol_code) or {}).get("fingerprint"),
+                    "shadow_thesis_id": shadow_thesis.thesis_id if shadow_thesis else None,
+                }
+            )
+        row = combo_engine.upsert_daily_plan_shadow_run(
+            daily_plan_run_id=run.run_id,
+            signal_date=signal_date,
+            baseline=baseline,
+            challenger=challenger,
+            ledger=ledger,
+            decision_snapshot={
+                "input_time_rule": "SIGNAL_DATE_VISIBLE_ONLY",
+                "candidate_input_count": len(snapshot_rows),
+                "candidate_input_fingerprint": input_fingerprint,
+                "baseline_symbols": [self._combo_shadow_identity(item) for item in baseline],
+                "challenger_symbols": [self._combo_shadow_identity(item) for item in challenger],
+                "rejection_reason_counts": dict(sorted(rejection_counts.items())),
+                "rejected_challenger_sources": rejected_sources,
+            },
+        )
+        self.db.commit()
+        return self._combo_shadow_payload(row)
+
+    @staticmethod
+    def _combo_shadow_visible_snapshot(item: dict[str, Any]) -> dict[str, Any]:
+        signal = item.get("signal")
+        features = getattr(signal, "features", {}) or {}
+        context = features.get("strategy_context") or {}
+        keys = (
+            "route_regime",
+            "fallback_class",
+            "market_breadth_60",
+            "sector_group",
+            "smooth_momentum_25d_score",
+            "smooth_momentum_25d_return_annualized",
+            "drawdown_60",
+            "lowvol_rank",
+            "rps_fast",
+            "rps_slow",
+            "sector_strength",
+        )
+        payload = {
+            "symbol": str(getattr(item.get("symbol"), "symbol", "")),
+            "component_strategy_key": str(getattr(signal, "strategy_key", "")),
+            "score": round(float(item.get("score") or 0.0), 6),
+            "context": {key: context.get(key, features.get(key)) for key in keys},
+        }
+        payload["fingerprint"] = hashlib.sha256(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        ).hexdigest()
+        return payload
+
+    def _combo_shadow_payload(self, row: DailyPlanShadowRunRecord | None) -> dict[str, Any]:
+        if row is None:
+            return {"status": "NOT_RECORDED"}
+        ledger = []
+        mature_count = 0
+        return_20d = {"ADDED": [], "REMOVED": [], "UNCHANGED": []}
+        for item in row.ledger_json or []:
+            outcome = self.db.scalar(
+                select(RecommendationOutcomeRecord).where(
+                    RecommendationOutcomeRecord.thesis_id == item.get("shadow_thesis_id")
+                )
+            )
+            payload = dict(item)
+            if outcome is not None:
+                payload["maturity_status"] = outcome.maturity_status
+                payload["return_20d"] = outcome.return_20d
+                payload["mae_pct"] = outcome.mae_pct
+                if outcome.return_20d is not None:
+                    mature_count += 1
+                    return_20d[str(item.get("diff_type"))].append(float(outcome.return_20d))
+            else:
+                payload["maturity_status"] = (
+                    "NOT_APPLICABLE" if item.get("diff_type") == "UNCHANGED" else "PENDING"
+                )
+            ledger.append(payload)
+        metrics = {
+            key.lower(): {
+                "mature_count": len(values),
+                "average_return_20d": round(mean(values), 4) if values else None,
+                "win_rate_20d": round(sum(value > 0 for value in values) / len(values) * 100, 2) if values else None,
+            }
+            for key, values in return_20d.items()
+        }
+        portfolio_review = self._combo_shadow_portfolio_review(row)
+        diff_count = row.added_count + row.removed_count
+        return {
+            "shadow_run_id": row.shadow_run_id,
+            "status": (
+                "NO_DIFF_TODAY"
+                if diff_count == 0
+                else "MATURE_COMPARABLE"
+                if mature_count == diff_count
+                else "PENDING_MATURITY"
+            ),
+            "baseline_combo_key": row.baseline_combo_key,
+            "challenger_combo_key": row.challenger_combo_key,
+            "execution_spec_version": row.execution_spec_version,
+            "baseline_count": row.baseline_count,
+            "challenger_count": row.challenger_count,
+            "added_count": row.added_count,
+            "removed_count": row.removed_count,
+            "unchanged_count": row.unchanged_count,
+            "mature_count": mature_count,
+            "boundary": "SHADOW_ONLY_NO_RECOMMENDATION_NO_POSITION_NO_ORDER",
+            "metrics": metrics,
+            "promotion_review": portfolio_review,
+            "decision_snapshot": (row.summary_json or {}).get("decision_snapshot") or {},
+            "ledger": ledger,
+        }
+
+    def _combo_shadow_portfolio_review(self, current: DailyPlanShadowRunRecord) -> dict[str, Any]:
+        runs = self.db.scalars(
+            select(DailyPlanShadowRunRecord)
+            .where(
+                DailyPlanShadowRunRecord.challenger_combo_key == current.challenger_combo_key,
+                DailyPlanShadowRunRecord.signal_date <= current.signal_date,
+            )
+            .order_by(DailyPlanShadowRunRecord.signal_date)
+        ).all()
+        buckets: dict[str, list[tuple[float, float | None]]] = {"ADDED": [], "REMOVED": []}
+        mature_by_date: dict[date, set[str]] = defaultdict(set)
+        for run in runs:
+            for item in run.ledger_json or []:
+                diff_type = str(item.get("diff_type") or "")
+                if diff_type not in buckets or not item.get("shadow_thesis_id"):
+                    continue
+                outcome = self.db.scalar(
+                    select(RecommendationOutcomeRecord).where(
+                        RecommendationOutcomeRecord.thesis_id == item["shadow_thesis_id"]
+                    )
+                )
+                if outcome is None or outcome.return_20d is None:
+                    continue
+                buckets[diff_type].append((float(outcome.return_20d), outcome.mae_pct))
+                mature_by_date[run.signal_date].add(diff_type)
+        paired_dates = sum(types == {"ADDED", "REMOVED"} for types in mature_by_date.values())
+
+        def summary(values: list[tuple[float, float | None]]) -> dict[str, Any]:
+            returns = [value[0] for value in values]
+            maes = [float(value[1]) for value in values if value[1] is not None]
+            return {
+                "mature_count": len(returns),
+                "average_return_20d": round(mean(returns), 4) if returns else None,
+                "win_rate_20d": round(sum(value > 0 for value in returns) / len(returns) * 100, 2) if returns else None,
+                "worst_return_20d": round(min(returns), 4) if returns else None,
+                "worst_mae_pct": round(min(maes), 4) if maes else None,
+            }
+
+        added = summary(buckets["ADDED"])
+        removed = summary(buckets["REMOVED"])
+        average_advantage = (
+            round(float(added["average_return_20d"]) - float(removed["average_return_20d"]), 4)
+            if added["average_return_20d"] is not None and removed["average_return_20d"] is not None
+            else None
+        )
+        minimum_paired_dates = 20
+        blockers = []
+        if paired_dates < minimum_paired_dates:
+            blockers.append("PAIRED_MATURE_SIGNAL_DATES_INSUFFICIENT")
+        if average_advantage is None or average_advantage <= 0:
+            blockers.append("AVERAGE_RETURN_ADVANTAGE_NOT_PROVEN")
+        if added["worst_mae_pct"] is None or removed["worst_mae_pct"] is None:
+            blockers.append("LEFT_TAIL_MAE_NOT_COMPARABLE")
+        elif float(added["worst_mae_pct"]) < float(removed["worst_mae_pct"]):
+            blockers.append("LEFT_TAIL_MAE_DEGRADED")
+        return {
+            "status": "MANUAL_PROMOTION_REVIEW_READY" if not blockers else "EVIDENCE_ACCUMULATING",
+            "automatic_promotion": False,
+            "minimum_paired_mature_signal_dates": minimum_paired_dates,
+            "paired_mature_signal_dates": paired_dates,
+            "added": added,
+            "removed": removed,
+            "average_return_advantage_pct": average_advantage,
+            "blockers": blockers,
+            "next_action": (
+                "人工审核是否建立新正式版本；本状态本身不修改生产组合。"
+                if not blockers
+                else "继续执行今日计划并等待 20 日结果成熟。"
+            ),
+        }
 
     def _ensure_strategy_versions_seeded(self) -> None:
         existing = self.db.scalar(
@@ -10827,14 +8854,6 @@ class DailyPlanService:
                 else "历史 Daily Plan 研究级补跑样本，仅用于组合研究，不解锁正式前向门禁。"
             ),
         }
-
-    def _route_blocks_production_strategies(self, route_regime: str | None, strategy_keys: set[str]) -> bool:
-        if not route_regime or not strategy_keys:
-            return False
-        rules = [self.engine.profile.strategies[key] for key in strategy_keys if key in self.engine.profile.strategies]
-        if not rules:
-            return False
-        return all(rule.allowed_route_regimes and route_regime not in rule.allowed_route_regimes for rule in rules)
 
     def _research_recommendation_strategy_keys(
         self,
@@ -11774,739 +9793,12 @@ class DailyPlanService:
                 "label": "震荡低波",
                 "target_routes": ["EXPANSION", "REPAIR"],
                 "purpose": "趋势不强时寻找短周期高胜率位置",
-                "research_queue": [
-                    {
-                        "candidate_key": "EXPANSION_CYCLICAL_RPS80_LOWVOL_PULLBACK",
-                        "candidate_type": "COMPLEMENTARY_EXPANSION_RESEARCH",
-                        "evidence_role": "PRIMARY_NARROW_CANDIDATE",
-                        "status": "COVERAGE_REWORK_REQUIRED",
-                        "sample_count": 8,
-                        "managed_win_rate": 87.5,
-                        "managed_average_return": 10.26,
-                        "selected_sample_count": 6,
-                        "selected_managed_win_rate": 83.33,
-                        "selected_managed_average_return": 10.18,
-                        "recent_window": "2024-10+ targeted 24-anchor probe plus offset24 check",
-                        "decision": "KEEP_AS_PRIMARY_RANGE_LOWVOL_RESEARCH_LINE",
-                        "next_action": "REWORK_COVERAGE_OR_REPLACEMENT_PATH",
-                        "evidence": "logs/range_lowvol_cyclical_rps80_targeted_probe_20260625.jsonl",
-                        "positive_context": {
-                            "sector_group": "周期资源",
-                            "rps_bucket": "80_90",
-                            "sample_count": 8,
-                            "managed_win_rate": 87.5,
-                            "managed_average_return": 10.26,
-                        },
-                        "counter_evidence": {
-                            "reason": "sample_and_concentration_pending",
-                            "cursor_after_605599": {
-                                "sample_count": 0,
-                                "evidence": "logs/range_lowvol_cyclical_rps80_targeted_probe_cursor_605599_20260625.jsonl",
-                            },
-                            "offset24_window": {
-                                "sample_count": 1,
-                                "managed_win_rate": 100.0,
-                                "managed_average_return": 13.16,
-                                "evidence": "logs/range_lowvol_cyclical_rps80_targeted_probe_offset24_20260625.jsonl",
-                            },
-                            "adjacent_band_candidate": {
-                                "candidate_key": "EXPANSION_CYCLICAL_RPS75_LOWVOL_BAND_PULLBACK",
-                                "status": "CAPITAL_REWORK_REQUIRED",
-                                "rank_guard_status": "RANK_GUARD_VALIDATED",
-                                "sample_count": 24,
-                                "managed_win_rate": 83.33,
-                                "managed_average_return": 9.01,
-                                "win_rate_20d": 83.33,
-                                "average_return_20d": 10.18,
-                                "selected_sample_count": 10,
-                                "selected_managed_win_rate": 60.0,
-                                "selected_managed_average_return": 4.37,
-                                "best_capital_rank_mode": "candidate_lowvol_mid_guard",
-                                "best_capital_execution_mode": "hold_until_exit",
-                                "best_selected_sample_count": 10,
-                                "best_selected_managed_win_rate": 60.0,
-                                "best_selected_managed_average_return": 4.37,
-                                "replacement_comparable_events": 7,
-                                "replacement_helpful_rate": 42.86,
-                                "replacement_average_advantage": -0.58,
-                                "real_replacement_comparable_events": 7,
-                                "real_replacement_helpful_rate": 100.0,
-                                "real_replacement_average_advantage": 6.39,
-                                "executed_replacement_events": 0,
-                                "executed_replacement_helpful_rate": None,
-                                "executed_replacement_average_advantage": None,
-                                "same_symbol_rollover_events": 5,
-                                "same_symbol_rollover_helpful_rate": 20.0,
-                                "same_symbol_rollover_average_advantage": -2.04,
-                                "same_symbol_rollover_policy_evidence": {
-                                    "status": "ROLLOVER_RULE_KEEP_ONLY",
-                                    "decision_counts": {"IGNORE_WEAK_DUPLICATE": 6},
-                                    "roll_candidate_count": 0,
-                                    "roll_helpful_rate": None,
-                                    "roll_average_advantage": None,
-                                    "avoided_harmful_count": 3,
-                                    "rule_decision": "KEEP_OR_IGNORE_DUPLICATE_SIGNALS",
-                                    "target_not_reached": "guard140 duplicate signals had no visible rank/RPS advantage; no executable same-symbol roll candidate found",
-                                    "evidence": "logs/range_lowvol_cyclical_rps75_band_rollover_policy_140_20260626.jsonl",
-                                },
-                                "evidence": "logs/range_lowvol_cyclical_rps75_band_rollover_policy_140_20260626.jsonl",
-                                "rank_variant_evidence": {
-                                    "tested_rank_modes": [
-                                        "candidate_context_rank",
-                                        "candidate_rps_slow_priority",
-                                        "candidate_lowvol_mid_guard",
-                                        "candidate_return_capture",
-                                        "candidate_sector_strength_priority",
-                                    ],
-                                    "best_capital_rank_mode": "candidate_context_rank",
-                                    "all_static_rank_modes_selected_same_metrics": True,
-                                    "selected_managed_win_rate": 60.0,
-                                    "selected_managed_average_return": 4.37,
-                                },
-                                "replacement_execution_evidence": {
-                                    "tested_execution_modes": [
-                                        "hold_until_exit",
-                                        "replace_signal_visible_advantage",
-                                        "replace_signal_visible_advantage_strict",
-                                        "replace_early_volume_rank_advantage",
-                                    ],
-                                    "best_execution_mode": "hold_until_exit",
-                                    "selected_sample_count": 10,
-                                    "selected_managed_win_rate": 60.0,
-                                    "selected_managed_average_return": 4.37,
-                                    "executed_replacement_events": 0,
-                                    "executed_replacement_helpful_rate": None,
-                                    "executed_replacement_average_advantage": None,
-                                    "target_not_reached": "140 guard expansion did not execute early-volume replacement; selected path remains below 70% win rate and +6% average return",
-                                    "prior_120_guard_local_improvement": {
-                                        "best_execution_mode": "replace_early_volume_rank_advantage",
-                                        "selected_sample_count": 11,
-                                        "selected_managed_win_rate": 63.64,
-                                        "selected_managed_average_return": 5.30,
-                                        "executed_replacement_events": 1,
-                                        "executed_replacement_helpful_rate": 100.0,
-                                        "executed_replacement_average_advantage": 12.65,
-                                        "evidence": "logs/range_lowvol_cyclical_rps75_band_early_volume_replacement_120_20260626.jsonl",
-                                    },
-                                },
-                                "guard_evidence": {
-                                    "symbol_limit": 120,
-                                    "source_batch_symbols": 180,
-                                    "next_symbol_after": "603696",
-                                    "sample_count": 20,
-                                    "managed_win_rate": 80.0,
-                                    "managed_average_return": 8.58,
-                                    "selected_sample_count": 10,
-                                    "selected_managed_win_rate": 60.0,
-                                    "selected_managed_average_return": 4.46,
-                                },
-                                "wider_guard_evidence": {
-                                    "symbol_limit": 140,
-                                    "source_batch_symbols": 180,
-                                    "next_symbol_after": "605358",
-                                    "sample_count": 24,
-                                    "managed_win_rate": 83.33,
-                                    "managed_average_return": 9.01,
-                                    "selected_sample_count": 10,
-                                    "selected_managed_win_rate": 60.0,
-                                    "selected_managed_average_return": 4.37,
-                                    "best_execution_mode": "hold_until_exit",
-                                    "executed_replacement_events": 0,
-                                    "evidence": "logs/range_lowvol_cyclical_rps75_band_early_volume_replacement_140_20260626.jsonl",
-                                },
-                                "cursor_counter_evidence": {
-                                    "window": "ranked cursor after 603696",
-                                    "sample_count": 5,
-                                    "managed_win_rate": 40.0,
-                                    "managed_average_return": -2.54,
-                                    "average_return_20d": -11.42,
-                                    "evidence": "logs/range_lowvol_cyclical_rps75_band_rollover_probe_cursor_603696_20260625.jsonl",
-                                },
-                                "offset_counter_evidence": {
-                                    "window": "offset24 previous 24-anchor guard140",
-                                    "sample_count": 7,
-                                    "managed_win_rate": 28.57,
-                                    "managed_average_return": -1.40,
-                                    "selected_sample_count": 6,
-                                    "selected_managed_win_rate": 33.33,
-                                    "selected_managed_average_return": -0.32,
-                                    "replacement_comparable_events": 0,
-                                    "best_execution_mode": "hold_until_exit",
-                                    "evidence": "logs/range_lowvol_cyclical_rps75_band_offset24_replacement_140_20260626.jsonl",
-                                },
-                            },
-                            "blockers": [
-                                "SAMPLE_COUNT_PENDING",
-                                "SECTOR_GROUP_CONCENTRATION_HIGH",
-                                "PERIOD_STABILITY_FAILED",
-                                "REGIME_STABILITY_SAMPLE_PENDING",
-                                "CANDIDATE_REWORK_REQUIRED",
-                            ],
-                        },
-                    },
-                ],
             },
             {
                 "role": "SECTOR_ROTATION",
-                "label": "行业/ETF轮动",
-                "target_routes": ["EXPANSION", "HOT", "REPAIR"],
-                "purpose": "风格轮动、行业强弱切换和双池动量",
-                "research_queue": [
-                    {
-                        "candidate_key": "EXPANSION_ELECTRICAL_CORE_PULLBACK",
-                        "candidate_type": "COMPLEMENTARY_SECTOR_RESEARCH",
-                        "evidence_role": "SECTOR_ROUTE_PAPER_OBSERVATION",
-                        "status": "FILTERED_PAPER_PATH_EXPANDED_CAPACITY_PENDING",
-                        "sample_count": 31,
-                        "managed_win_rate": 61.29,
-                        "managed_average_return": 20.40,
-                        "recent_window": "2026-04-07..2026-05-19 plus exact-anchor-expanded WEAK sector-route paper replay",
-                        "decision": "KEEP_FILTERED_SELECTOR_IN_NON_OFFICIAL_PAPER_OBSERVATION",
-                        "next_action": "TEST_FILTERED_SECTOR_ROUTE_CAPACITY_SENSITIVITY_AND_REPLACEMENT_RULE",
-                        "evidence": "logs/sector_route_filtered_capacity_exit_variants_20260626.jsonl",
-                        "counter_evidence": {
-                            "sector_route_paper_observation": {
-                                "status": "EXPANDED_NON_OFFICIAL",
-                                "sample_count": 24,
-                                "matured_count": 24,
-                                "managed_win_rate": 41.67,
-                                "managed_average_return": 1.41,
-                                "average_return_20d": 8.19,
-                                "rank_modes": [
-                                    "core_group_priority",
-                                    "cyclical_medical_manufacturing_priority",
-                                    "sector_visible_score",
-                                    "sector_strength_only",
-                                ],
-                                "sector_group_counts": {
-                                    "先进制造": 8,
-                                    "科技成长": 7,
-                                    "周期资源": 5,
-                                    "公用运输": 1,
-                                    "医药健康": 1,
-                                    "综合行业": 1,
-                                    "金融地产": 1,
-                                },
-                                "route_segments": {
-                                    "REPAIR": {
-                                        "sample_count": 6,
-                                        "managed_win_rate": 50.0,
-                                        "managed_average_return": 3.65,
-                                        "average_return_20d": -4.23,
-                                    },
-                                    "HOT": {
-                                        "sample_count": 2,
-                                        "managed_win_rate": 0.0,
-                                        "managed_average_return": -7.50,
-                                        "average_return_20d": -4.03,
-                                    },
-                                    "WEAK": {
-                                        "sample_count": 16,
-                                        "managed_win_rate": 43.75,
-                                        "managed_average_return": 1.69,
-                                        "average_return_20d": 14.37,
-                                    },
-                                },
-                                "rank_mode_segments": {
-                                    "cyclical_medical_manufacturing_priority": {
-                                        "sample_count": 6,
-                                        "managed_win_rate": 66.67,
-                                        "managed_average_return": 6.50,
-                                    },
-                                    "sector_strength_only": {
-                                        "sample_count": 2,
-                                        "managed_win_rate": 100.0,
-                                        "managed_average_return": 13.50,
-                                    },
-                                    "core_group_priority": {
-                                        "sample_count": 8,
-                                        "managed_win_rate": 25.0,
-                                        "managed_average_return": -2.25,
-                                    },
-                                    "sector_visible_score": {
-                                        "sample_count": 8,
-                                        "managed_win_rate": 25.0,
-                                        "managed_average_return": -1.76,
-                                    },
-                                },
-                                "forward_validation_eligible": False,
-                                "evidence": [
-                                    "logs/sector_route_paper_replay_20260202_20260210_exact_20260626.jsonl",
-                                    "logs/sector_route_paper_replay_expansion_exact_20260626.jsonl",
-                                    "logs/sector_route_paper_replay_weak_exact_20260626.jsonl",
-                                ],
-                            },
-                            "sector_route_exit_diagnostic": {
-                                "status": "FILTERED_SELECTOR_VARIANT_READY",
-                                "sample_count": 24,
-                                "best_variant": "observe_20d_time_exit",
-                                "all_routes": {
-                                    "current_fixed_stop_take": {
-                                        "sample_count": 24,
-                                        "win_rate": 41.67,
-                                        "average_return": 1.21,
-                                        "average_mae_pct": -5.94,
-                                        "worst_mae_pct": -13.30,
-                                        "average_holding_days": 6.33,
-                                        "exit_breakdown": {
-                                            "STOP_LOSS": 13,
-                                            "TAKE_PROFIT_1": 10,
-                                            "TIME_EXIT": 1,
-                                        },
-                                    },
-                                    "observe_20d_time_exit": {
-                                        "sample_count": 24,
-                                        "win_rate": 50.0,
-                                        "average_return": 7.97,
-                                        "average_mae_pct": -11.74,
-                                        "worst_mae_pct": -31.91,
-                                        "average_holding_days": 20.0,
-                                        "average_return_per_holding_day": 0.40,
-                                        "max_concurrent_positions": 10,
-                                        "capacity_exceeded_days": 103,
-                                        "capacity_status": "CAPACITY_EXCEEDED",
-                                        "exit_breakdown": {"TIME_EXIT": 24},
-                                    },
-                                    "observe_cat_stop_15_time_exit": {
-                                        "sample_count": 24,
-                                        "win_rate": 41.67,
-                                        "average_return": 6.00,
-                                        "average_mae_pct": -9.61,
-                                        "worst_mae_pct": -19.44,
-                                        "average_holding_days": 16.21,
-                                        "max_concurrent_positions": 9,
-                                        "capacity_exceeded_days": 85,
-                                        "capacity_status": "CAPACITY_EXCEEDED",
-                                        "exit_breakdown": {"STOP_LOSS": 8, "TIME_EXIT": 16},
-                                    },
-                                    "observe_cat_stop_18_time_exit": {
-                                        "sample_count": 24,
-                                        "win_rate": 45.83,
-                                        "average_return": 6.33,
-                                        "average_mae_pct": -10.29,
-                                        "worst_mae_pct": -21.24,
-                                        "average_holding_days": 17.33,
-                                        "exit_breakdown": {"STOP_LOSS": 7, "TIME_EXIT": 17},
-                                    },
-                                    "wide_stop_12_take_current": {
-                                        "sample_count": 24,
-                                        "win_rate": 50.0,
-                                        "average_return": 1.06,
-                                    },
-                                    "profit_protect_trailing_8": {
-                                        "sample_count": 24,
-                                        "win_rate": 50.0,
-                                        "average_return": 0.03,
-                                    },
-                                },
-                                "weak_route": {
-                                    "current_fixed_stop_take": {
-                                        "sample_count": 16,
-                                        "win_rate": 43.75,
-                                        "average_return": 1.48,
-                                        "average_mae_pct": -5.35,
-                                        "worst_mae_pct": -13.30,
-                                        "average_holding_days": 4.94,
-                                        "exit_breakdown": {"STOP_LOSS": 9, "TAKE_PROFIT_1": 7},
-                                    },
-                                    "observe_20d_time_exit": {
-                                        "sample_count": 16,
-                                        "win_rate": 56.25,
-                                        "average_return": 14.14,
-                                        "average_mae_pct": -11.08,
-                                        "worst_mae_pct": -31.91,
-                                        "average_holding_days": 20.0,
-                                        "average_return_per_holding_day": 0.71,
-                                        "max_concurrent_positions": 10,
-                                        "capacity_exceeded_days": 62,
-                                        "capacity_status": "CAPACITY_EXCEEDED",
-                                        "exit_breakdown": {"TIME_EXIT": 16},
-                                    },
-                                    "observe_cat_stop_15_time_exit": {
-                                        "sample_count": 16,
-                                        "win_rate": 50.0,
-                                        "average_return": 11.79,
-                                        "average_mae_pct": -9.42,
-                                        "worst_mae_pct": -19.44,
-                                        "average_holding_days": 16.75,
-                                        "max_concurrent_positions": 9,
-                                        "capacity_exceeded_days": 49,
-                                        "capacity_status": "CAPACITY_EXCEEDED",
-                                        "exit_breakdown": {"STOP_LOSS": 5, "TIME_EXIT": 11},
-                                    },
-                                    "observe_cat_stop_18_time_exit": {
-                                        "sample_count": 16,
-                                        "win_rate": 50.0,
-                                        "average_return": 10.85,
-                                        "average_mae_pct": -10.07,
-                                        "worst_mae_pct": -21.24,
-                                        "average_holding_days": 17.25,
-                                        "exit_breakdown": {"STOP_LOSS": 5, "TIME_EXIT": 11},
-                                    },
-                                    "wide_stop_12_take_current": {
-                                        "sample_count": 16,
-                                        "win_rate": 56.25,
-                                        "average_return": 2.39,
-                                    },
-                                },
-                                "portfolio_occupancy": {
-                                    "capacity": 3,
-                                    "weak_observe_cat_stop_15_status": "CAPACITY_EXCEEDED",
-                                    "weak_observe_cat_stop_15_max_concurrent_positions": 9,
-                                    "weak_observe_cat_stop_15_capacity_exceeded_days": 49,
-                                    "weak_group_capacity_notes": {
-                                        "科技成长": {
-                                            "sample_count": 6,
-                                            "average_return": 9.59,
-                                            "max_concurrent_positions": 3,
-                                            "capacity_status": "CAPACITY_FULL_AT_PEAK",
-                                        },
-                                        "先进制造": {
-                                            "sample_count": 5,
-                                            "average_return": 7.28,
-                                            "max_concurrent_positions": 3,
-                                            "capacity_status": "CAPACITY_FULL_AT_PEAK",
-                                        },
-                                        "周期资源": {
-                                            "sample_count": 3,
-                                            "average_return": 4.90,
-                                            "max_concurrent_positions": 2,
-                                            "capacity_status": "CAPACITY_OK",
-                                        },
-                                    },
-                                    "interpretation": "Full WEAK route observation exceeds current 3-position capacity. A simple score-ordered capacity selector fixes overlap but does not preserve enough win-rate quality.",
-                                },
-                                "capacity_selector": {
-                                    "selection_rule": "signal_date ascending, route_rank_score descending, skip candidate when any holding day would exceed current maximum_recommendations=3",
-                                    "weak_observe_cat_stop_15_time_exit": {
-                                        "capacity": 3,
-                                        "selected_sample_count": 6,
-                                        "skipped_sample_count": 10,
-                                        "skipped_reasons": {"CAPACITY_FULL": 10},
-                                        "selected_win_rate": 33.33,
-                                        "selected_average_return": 6.19,
-                                        "selected_average_mae_pct": -11.81,
-                                        "selected_worst_mae_pct": -17.27,
-                                        "selected_average_holding_days": 16.33,
-                                        "selected_total_holding_days": 149,
-                                        "selected_max_concurrent_positions": 3,
-                                        "selected_capacity_exceeded_days": 0,
-                                        "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
-                                        "selected_exit_breakdown": {"STOP_LOSS": 2, "TIME_EXIT": 4},
-                                    },
-                                    "weak_observe_20d_time_exit": {
-                                        "capacity": 3,
-                                        "selected_sample_count": 6,
-                                        "skipped_sample_count": 10,
-                                        "selected_win_rate": 33.33,
-                                        "selected_average_return": 6.98,
-                                        "selected_average_mae_pct": -14.92,
-                                        "selected_worst_mae_pct": -31.91,
-                                        "selected_max_concurrent_positions": 3,
-                                        "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
-                                    },
-                                    "weak_current_fixed_stop_take": {
-                                        "capacity": 3,
-                                        "selected_sample_count": 15,
-                                        "skipped_sample_count": 1,
-                                        "selected_win_rate": 46.67,
-                                        "selected_average_return": 2.09,
-                                        "selected_average_holding_days": 4.73,
-                                        "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
-                                    },
-                                    "all_routes_observe_cat_stop_15_time_exit": {
-                                        "capacity": 3,
-                                        "selected_sample_count": 9,
-                                        "skipped_sample_count": 15,
-                                        "selected_win_rate": 33.33,
-                                        "selected_average_return": 4.14,
-                                        "selected_average_mae_pct": -10.36,
-                                        "selected_worst_mae_pct": -17.27,
-                                        "selected_max_concurrent_positions": 3,
-                                        "selected_capacity_exceeded_days": 0,
-                                        "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
-                                    },
-                                    "interpretation": "Top-capacity selection solves portfolio overlap but over-selects early weak rows; WEAK cat_stop_15 falls from 50.00% full-sample win rate to 33.33% selected win rate, so it is not eligible for shadow or Daily Plan action.",
-                                },
-                                "selector_variants": {
-                                    "status": "FILTERED_PAPER_PATH_STARTED",
-                                    "tested_selectors": [
-                                        "rank_mode_sector_strength_only",
-                                        "rank_mode_sector_visible_score",
-                                        "sector_group_cyclical_resources",
-                                        "sector_group_advanced_manufacturing",
-                                        "sector_group_growth",
-                                        "sector_groups_cyclical_advanced",
-                                        "sector_groups_core_three",
-                                        "visible_score_core_three",
-                                        "cyclical_priority_cyclical_advanced",
-                                    ],
-                                    "preferred_variant": "sector_groups_cyclical_advanced + observe_cat_stop_15_time_exit",
-                                    "weak_cyclical_advanced_cat_stop_15": {
-                                        "candidate_sample_count": 8,
-                                        "selected_sample_count": 5,
-                                        "skipped_sample_count": 3,
-                                        "selected_win_rate": 60.0,
-                                        "selected_average_return": 12.51,
-                                        "selected_average_mae_pct": -10.41,
-                                        "selected_worst_mae_pct": -16.84,
-                                        "selected_average_holding_days": 17.60,
-                                        "selected_max_concurrent_positions": 3,
-                                        "selected_capacity_exceeded_days": 0,
-                                        "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
-                                        "selected_exit_breakdown": {"STOP_LOSS": 1, "TIME_EXIT": 4},
-                                    },
-                                    "all_routes_cyclical_advanced_cat_stop_15": {
-                                        "candidate_sample_count": 13,
-                                        "selected_sample_count": 8,
-                                        "skipped_sample_count": 5,
-                                        "selected_win_rate": 62.5,
-                                        "selected_average_return": 9.37,
-                                        "selected_average_mae_pct": -8.54,
-                                        "selected_worst_mae_pct": -16.84,
-                                        "selected_average_holding_days": 18.50,
-                                        "selected_max_concurrent_positions": 3,
-                                        "selected_capacity_exceeded_days": 0,
-                                        "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
-                                        "selected_exit_breakdown": {"STOP_LOSS": 1, "TIME_EXIT": 7},
-                                    },
-                                    "filtered_paper_path": {
-                                        "replay_filter": {
-                                            "allowed_route_regimes": ["WEAK"],
-                                            "allowed_sector_groups": ["先进制造", "周期资源"],
-                                            "rank_mode_override": "sector_visible_score",
-                                            "exit_rule": "observe_cat_stop_15_time_exit",
-                                            "forward_validation_eligible": False,
-                                        },
-                                        "replay_log": "logs/sector_route_filtered_cyclical_advanced_catstop15_replay_20260626.jsonl",
-                                        "expansion_log": "logs/sector_route_filtered_cyclical_advanced_catstop15_expansion_20260626.jsonl",
-                                        "diagnostic_log": "logs/sector_route_filtered_paper_diagnostic_cyclical_advanced_expanded_20260626.jsonl",
-                                        "matured_sample_count": 31,
-                                        "sector_group_counts": {"先进制造": 15, "周期资源": 16},
-                                        "signal_date_count": 16,
-                                        "diagnostic_decision": {
-                                            "status": "FILTERED_PAPER_PATH_EXPAND_SAMPLE",
-                                            "blockers": [
-                                                "CAPACITY_SAMPLE_PENDING",
-                                                "FULL_PATH_CAPACITY_EXCEEDED",
-                                            ],
-                                            "minimum_full_sample_count": 24,
-                                            "minimum_capacity_selected_count": 12,
-                                            "minimum_signal_date_count": 12,
-                                            "capacity_win_rate_gate": 55.0,
-                                            "capacity_average_return_gate": 6.0,
-                                            "worst_mae_floor": -20.0,
-                                        },
-                                        "full_path_metrics": {
-                                            "sample_count": 31,
-                                            "win_rate": 61.29,
-                                            "average_return": 20.40,
-                                            "average_mae_pct": -7.90,
-                                            "worst_mae_pct": -16.84,
-                                            "average_holding_days": 19.03,
-                                            "max_concurrent_positions": 18,
-                                            "capacity_exceeded_days": 55,
-                                            "capacity_status": "CAPACITY_EXCEEDED",
-                                            "exit_breakdown": {"STOP_LOSS": 4, "TIME_EXIT": 27},
-                                        },
-                                        "capacity_selected_metrics": {
-                                            "capacity": 3,
-                                            "candidate_sample_count": 31,
-                                            "selected_sample_count": 7,
-                                            "skipped_sample_count": 24,
-                                            "skipped_reasons": {"CAPACITY_FULL": 24},
-                                            "selected_win_rate": 85.71,
-                                            "selected_average_return": 30.00,
-                                            "selected_average_mae_pct": -6.60,
-                                            "selected_worst_mae_pct": -13.29,
-                                            "selected_average_holding_days": 20.0,
-                                            "selected_max_concurrent_positions": 3,
-                                            "selected_capacity_exceeded_days": 0,
-                                            "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
-                                            "selected_exit_breakdown": {"TIME_EXIT": 6},
-                                        },
-                                        "capacity_exit_variants": {
-                                            "cat_stop_15_time_exit_10d": {
-                                                "selected_sample_count": 10,
-                                                "selected_win_rate": 70.0,
-                                                "selected_average_return": 12.04,
-                                                "selected_worst_mae_pct": -16.84,
-                                                "selected_average_holding_days": 9.8,
-                                                "selected_capacity_exceeded_days": 0,
-                                                "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
-                                            },
-                                            "cat_stop_15_time_exit_12d": {
-                                                "selected_sample_count": 10,
-                                                "selected_win_rate": 70.0,
-                                                "selected_average_return": 9.58,
-                                                "selected_worst_mae_pct": -16.84,
-                                                "selected_average_holding_days": 11.6,
-                                                "selected_capacity_exceeded_days": 0,
-                                                "selected_capacity_status": "CAPACITY_FULL_AT_PEAK",
-                                            },
-                                            "cat_stop_15_time_exit_15d": {
-                                                "selected_sample_count": 8,
-                                                "selected_win_rate": 50.0,
-                                                "selected_average_return": 9.43,
-                                                "selected_worst_mae_pct": -16.84,
-                                                "selected_average_holding_days": 13.38,
-                                                "selected_capacity_exceeded_days": 0,
-                                            },
-                                            "profit_protect_trailing_8": {
-                                                "selected_sample_count": 15,
-                                                "selected_win_rate": 60.0,
-                                                "selected_average_return": -0.06,
-                                                "selected_worst_mae_pct": -10.46,
-                                                "selected_average_holding_days": 4.4,
-                                                "selected_exit_breakdown": {"STOP_LOSS": 6, "TRAILING_STOP": 9},
-                                                "rejection_reason": "样本数达标但收益被过早 trailing/stop 抹平，不采纳为容量修复。",
-                                            },
-                                            "diagnostic_log": "logs/sector_route_filtered_capacity_exit_variants_20260626.jsonl",
-                                            "interpretation": "10/12 日 cat_stop_15 time-exit 能把容量选中样本从 7 提高到 10，并保持 70% 胜率和 +9% 到 +12% 均收，但仍未达到 12 条容量样本门槛；trailing 8 虽有 15 条样本但均收接近 0，明确否决。",
-                                        },
-                                        "interpretation": "Exact-anchor replay fixed a sampled-anchor blind spot and expanded the filtered path to 31 mature historical rows across 16 signal dates. Full-sample/date blockers are cleared; short exit windows partially release capacity but still do not reach 12 selected samples under 3 slots, so the next test should validate 4-slot/sector-sleeve capacity sensitivity or replacement rules instead of adopting trailing exits.",
-                                    },
-                                    "small_sample_positive_controls": {
-                                        "weak_sector_visible_score_cat_stop_15": {
-                                            "candidate_sample_count": 4,
-                                            "selected_sample_count": 3,
-                                            "selected_win_rate": 100.0,
-                                            "selected_average_return": 49.30,
-                                            "selected_worst_mae_pct": -8.23,
-                                            "sample_warning": "Too small and dominated by one large winner; use as rank-mode clue only.",
-                                        },
-                                        "weak_sector_strength_only_cat_stop_15": {
-                                            "candidate_sample_count": 2,
-                                            "selected_sample_count": 2,
-                                            "selected_win_rate": 100.0,
-                                            "selected_average_return": 51.10,
-                                            "sample_warning": "Only 2 samples; not eligible as standalone sleeve.",
-                                        },
-                                    },
-                                    "interpretation": "Filtering to cyclical resources + advanced manufacturing before capacity selection recovered a usable non-official paper path. Exact-anchor expansion has 31 mature rows and enough signal-date diversity; 10/12 日短窗口改善容量但未过 12 条门槛，trailing 8 收益失败，所以下一轮应测试 sleeve capacity sensitivity 或替换规则。",
-                                },
-                                "interpretation": "WEAK sector-route signal quality is not dead, but pure observation-window exit buys return with high MAE and full 20-day capital occupancy. Simple top-capacity selection failed; filtered cyclicals + advanced manufacturing cat_stop_15 paper replay is now auditable and positive, but still research-only until capacity stability and sample count are expanded.",
-                                "forward_validation_eligible": False,
-                                "evidence": [
-                                    "logs/sector_route_exit_diagnostic_weak_20260626.jsonl",
-                                    "logs/sector_route_exit_diagnostic_all_20260626.jsonl",
-                                    "logs/sector_route_exit_risk_diagnostic_weak_20260626.jsonl",
-                                    "logs/sector_route_exit_risk_diagnostic_all_20260626.jsonl",
-                                    "logs/sector_route_exit_catstop_diagnostic_weak_20260626.jsonl",
-                                    "logs/sector_route_exit_catstop_diagnostic_all_20260626.jsonl",
-                                    "logs/sector_route_exit_occupancy_diagnostic_weak_20260626.jsonl",
-                                    "logs/sector_route_exit_occupancy_diagnostic_all_20260626.jsonl",
-                                    "logs/sector_route_exit_capacity_selector_weak_20260626.jsonl",
-                                    "logs/sector_route_exit_capacity_selector_all_20260626.jsonl",
-                                    "logs/sector_route_exit_selector_variants_weak_20260626.jsonl",
-                                    "logs/sector_route_exit_selector_variants_all_20260626.jsonl",
-                                    "logs/sector_route_filtered_cyclical_advanced_catstop15_replay_20260626.jsonl",
-                                    "logs/sector_route_filtered_cyclical_advanced_catstop15_expansion_20260626.jsonl",
-                                    "logs/sector_route_filtered_paper_diagnostic_cyclical_advanced_20260626.jsonl",
-                                    "logs/sector_route_filtered_paper_diagnostic_cyclical_advanced_expanded_20260626.jsonl",
-                                    "logs/sector_route_filtered_capacity_exit_variants_20260626.jsonl",
-                                ],
-                            },
-                            "sector_routing_recent24": {
-                                "diagnostic_key": "SECTOR_ROUTING_DIAGNOSTIC",
-                                "status": "SECTOR_ROUTING_ROUTE_CANDIDATE",
-                                "best_rank_mode": "cyclical_medical_manufacturing_priority",
-                                "group_sample_count": 216,
-                                "selected_group_count": 48,
-                                "selected_managed_win_rate": 60.42,
-                                "selected_managed_average_return": 1.36,
-                                "selected_win_rate_20d": 60.42,
-                                "selected_average_return_20d": 1.70,
-                                "positive_sector_groups": ["先进制造", "医药健康", "周期资源"],
-                                "top_selected_sector_group": {
-                                    "sector_group": "周期资源",
-                                    "selected_sample_count": 19,
-                                    "selected_managed_win_rate": 73.68,
-                                    "selected_managed_average_return": 3.14,
-                                },
-                                "evidence": "logs/sector_routing_diagnostic_rank_variants_recent24_20260626.jsonl",
-                            },
-                            "sector_routing_offset12": {
-                                "diagnostic_key": "SECTOR_ROUTING_DIAGNOSTIC",
-                                "status": "SECTOR_ROUTING_ROUTE_CANDIDATE",
-                                "best_rank_mode": "sector_visible_score",
-                                "group_sample_count": 216,
-                                "selected_group_count": 48,
-                                "selected_managed_win_rate": 68.75,
-                                "selected_managed_average_return": 3.12,
-                                "selected_win_rate_20d": 66.67,
-                                "selected_average_return_20d": 4.98,
-                                "positive_sector_groups": ["先进制造", "公用运输", "农业基础", "医药健康", "周期资源", "综合行业"],
-                                "top_selected_sector_group": {
-                                    "sector_group": "农业基础",
-                                    "selected_sample_count": 11,
-                                    "selected_managed_win_rate": 72.73,
-                                    "selected_managed_average_return": 6.11,
-                                },
-                                "evidence": "logs/sector_routing_diagnostic_rank_variants_offset12_20260626.jsonl",
-                            },
-                            "electrical_legacy_window": {
-                                "window": "2024-10+ first 12-anchor probe",
-                                "sample_count": 9,
-                                "managed_win_rate": 77.78,
-                                "managed_average_return": 8.98,
-                                "blockers": [
-                                    "SAMPLE_COUNT_PENDING",
-                                    "SYMBOL_CONCENTRATION_HIGH",
-                                    "SECTOR_GROUP_CONCENTRATION_HIGH",
-                                ],
-                                "evidence": "logs/complementary_candidates_electrical_20260624.jsonl",
-                            },
-                            "electrical_recent_window": {
-                                "window": "2024-10+ offset12 24-anchor probe",
-                                "sample_count": 0,
-                                "evidence": "logs/sector_rotation_electrical_expansion_probe_offset12_20260625.jsonl",
-                            },
-                            "advanced_manufacturing_rs90_candidate": {
-                                "candidate_key": "EXPANSION_ADVANCED_MANUFACTURING_RS90_PULLBACK",
-                                "status": "REJECTED_BY_OFFSET_WINDOW",
-                                "recent_sample_count": 10,
-                                "recent_managed_win_rate": 60.0,
-                                "recent_managed_average_return": 4.93,
-                                "recent_selected_sample_count": 6,
-                                "recent_selected_managed_win_rate": 50.0,
-                                "recent_selected_managed_average_return": 3.20,
-                                "offset12_sample_count": 14,
-                                "offset12_managed_win_rate": 21.43,
-                                "offset12_managed_average_return": -3.05,
-                                "offset12_selected_sample_count": 7,
-                                "offset12_selected_managed_win_rate": 42.86,
-                                "offset12_selected_managed_average_return": 0.29,
-                                "recent_evidence": "logs/sector_rotation_advanced_manufacturing_rs90_probe_20260626.jsonl",
-                                "offset12_evidence": "logs/sector_rotation_advanced_manufacturing_rs90_offset12_20260626.jsonl",
-                            },
-                            "sector_group_momentum_lowvol_candidate": {
-                                "candidate_key": "EXPANSION_SECTOR_GROUP_MOMENTUM_LOWVOL_PULLBACK",
-                                "status": "REJECTED_BY_OFFSET_WINDOW",
-                                "recent_sample_count": 2,
-                                "recent_managed_win_rate": 100.0,
-                                "recent_managed_average_return": 11.37,
-                                "recent_selected_sample_count": 2,
-                                "recent_selected_managed_win_rate": 100.0,
-                                "recent_selected_managed_average_return": 11.37,
-                                "offset12_sample_count": 7,
-                                "offset12_managed_win_rate": 28.57,
-                                "offset12_managed_average_return": -3.66,
-                                "offset12_selected_sample_count": 6,
-                                "offset12_selected_managed_win_rate": 33.33,
-                                "offset12_selected_managed_average_return": -2.92,
-                                "recent_evidence": "logs/sector_rotation_group_momentum_lowvol_probe_20260626.jsonl",
-                                "offset12_evidence": "logs/sector_rotation_group_momentum_lowvol_offset12_20260626.jsonl",
-                            },
-                            "blockers": [
-                                "SYMBOL_LEVEL_SECTOR_CANDIDATE_FAILED",
-                                "SECTOR_ROUTE_PAPER_QUALITY_FAILED",
-                                "FILTERED_SECTOR_ROUTE_CAPACITY_STABILITY_PENDING",
-                                "FILTERED_SECTOR_ROUTE_REPLACEMENT_RULE_PENDING",
-                            ],
-                        },
-                    },
-                ],
+                "label": "行业轮动",
+                "target_routes": ["HOT", "EXPANSION", "REPAIR"],
+                "purpose": "按行业强度和市场状态补充候选",
             },
             {
                 "role": "DEFENSIVE",
@@ -12546,54 +9838,30 @@ class DailyPlanService:
                 route_regime
                 and any(route_regime in (strategy.get("allowed_route_regimes") or []) for strategy in strategies)
             )
-            production_route_ready = any(
-                strategy["production_ready"] and route_regime in (strategy.get("allowed_route_regimes") or [])
-                for strategy in strategies
-            )
-            trial_route_ready = any(
-                strategy["trial_candidate"] and route_regime in (strategy.get("allowed_route_regimes") or [])
-                for strategy in strategies
-            )
-            research_route_ready = any(
-                strategy["research_observation"] and route_regime in (strategy.get("allowed_route_regimes") or [])
-                for strategy in strategies
-            )
-            research_recommendation_ready = any(
-                strategy["research_recommendation"] and route_regime in (strategy.get("allowed_route_regimes") or [])
-                for strategy in strategies
-            )
+            production_ready = any(strategy["production_ready"] for strategy in strategies)
+            trial_ready = any(strategy["trial_candidate"] for strategy in strategies)
+            research_ready = any(strategy["research_observation"] for strategy in strategies)
+            research_recommendation_ready = any(strategy["research_recommendation"] for strategy in strategies)
             if role == "DEFENSIVE":
-                status = "MARKET_BLOCKED" if market_blocked else "DEFENSIVE_GUARD_READY"
-                next_action = "RUN_HOLDING_AND_OBSERVATION_ONLY" if market_blocked else "KEEP_MARKET_GATE_ACTIVE"
+                status = "DIAGNOSTIC_ONLY"
+                next_action = "KEEP_DIAGNOSTIC_ONLY"
             elif not strategies:
                 status = "MISSING_SLEEVE"
                 next_action = "BUILD_COMPLEMENTARY_SLEEVE"
-            elif market_blocked:
-                status = "MARKET_BLOCKED"
-                next_action = "KEEP_PAPER_OBSERVATION_AND_WAIT_ROUTE"
-            elif production_route_ready:
-                status = "PRODUCTION_ROUTE_READY"
+            elif production_ready:
+                status = "FORMAL_COMPONENT_READY"
                 next_action = "SCAN_PRODUCTION_CANDIDATES"
             elif research_recommendation_ready:
-                status = "RESEARCH_RECOMMENDATION_ROUTE_READY"
+                status = "OBSERVATION_COMPONENT_READY"
                 next_action = "SCAN_RESEARCH_TRIAL_CANDIDATES"
-            elif trial_route_ready:
-                status = "TRIAL_ROUTE_READY"
+            elif trial_ready:
+                status = "TRIAL_COMPONENT_READY"
                 next_action = "ACCUMULATE_PAPER_FORWARD_SAMPLES"
-            elif research_route_ready:
-                status = "RESEARCH_OBSERVATION_ROUTE_READY"
+            elif research_ready:
+                status = "RESEARCH_OBSERVATION_COMPONENT_READY"
                 next_action = "ACCUMULATE_RESEARCH_OBSERVATIONS"
-            elif route_supported:
-                status = "QUALITY_GATE_BLOCKED"
-                next_action = "REPAIR_GATES_OR_KEEP_SHADOW"
-            elif any(strategy["production_ready"] for strategy in strategies):
-                status = "PRODUCTION_OFF_ROUTE"
-                next_action = "WAIT_MATCHING_ROUTE"
-            elif any(strategy["trial_candidate"] for strategy in strategies):
-                status = "TRIAL_OFF_ROUTE"
-                next_action = "WAIT_MATCHING_ROUTE"
             else:
-                status = "SHADOW_OR_RESEARCH_ONLY"
+                status = "QUALITY_GATE_BLOCKED" if route_supported else "SHADOW_OR_RESEARCH_ONLY"
                 next_action = "RUN_REPLAY_OR_FORWARD_TRIAL"
             sleeves.append(
                 {
@@ -12779,27 +10047,49 @@ class DailyPlanService:
                 sector_pct[position.sector] = sector_pct.get(position.sector, 0.0) + float(position.position_pct or 0)
         remaining_slots = max(0, MAX_POSITIONS - len(open_positions))
         available_pct = max(0.0, 100.0 - used_position_pct)
+        production_limit = int(self.engine.profile.selection.maximum_recommendations or 0)
+        research_limit = self._research_recommendation_limit()
         recommendation_limit = self._candidate_recommendation_limit(candidates)
         selected = []
         blocked = []
+        selected_production = 0
+        selected_research = 0
         planned_sector_pct = dict(sector_pct)
         for item in sorted(candidates, key=itemgetter(0), reverse=True):
             _, symbol, signal, *_ = item
+            recommendation_tier = item[5] if len(item) >= 6 else "PRODUCTION"
+            is_research_trial = recommendation_tier == "RESEARCH_TRIAL"
             planned_pct = self._planned_position_pct(signal)
             reason = None
             if symbol.symbol in held_symbols:
                 reason = "已持有该标的，优先执行持仓动作"
-            elif len(selected) >= min(recommendation_limit, remaining_slots):
+            elif is_research_trial and selected_research >= research_limit:
+                reason = "观察验证候选已达当日展示上限"
+            elif not is_research_trial and selected_production >= min(production_limit, remaining_slots):
                 reason = "持仓数量已达当日可新增上限"
-            elif planned_pct > available_pct - sum(self._planned_position_pct(row[2]) for row in selected):
+            elif not is_research_trial and planned_pct > available_pct - sum(
+                self._planned_position_pct(row[2])
+                for row in selected
+                if len(row) < 6 or row[5] != "RESEARCH_TRIAL"
+            ):
                 reason = "剩余可用仓位不足"
-            elif symbol.industry_board and planned_sector_pct.get(symbol.industry_board, 0.0) + planned_pct > MAX_SECTOR_POSITION_PCT:
+            elif (
+                not is_research_trial
+                and symbol.industry_board
+                and planned_sector_pct.get(symbol.industry_board, 0.0) + planned_pct > MAX_SECTOR_POSITION_PCT
+            ):
                 reason = "同板块仓位将超过上限"
+            elif len(selected) >= recommendation_limit:
+                reason = "今日候选展示数量已达上限"
             if reason:
                 blocked.append((reason, *item))
                 continue
             selected.append(item)
-            if symbol.industry_board:
+            if is_research_trial:
+                selected_research += 1
+            else:
+                selected_production += 1
+            if symbol.industry_board and not is_research_trial:
                 planned_sector_pct[symbol.industry_board] = planned_sector_pct.get(symbol.industry_board, 0.0) + planned_pct
         strategy_gates = strategy_gates or self._strategy_quality_gates()
         return selected, blocked, {
@@ -12811,6 +10101,8 @@ class DailyPlanService:
             "daily_recommendation_limit": recommendation_limit,
             "production_recommendation_limit": self.engine.profile.selection.maximum_recommendations,
             "research_recommendation_limit": self._research_recommendation_limit(),
+            "selected_production_count": selected_production,
+            "selected_research_count": selected_research,
             "max_single_position_pct": MAX_SINGLE_POSITION_PCT,
             "max_sector_position_pct": MAX_SECTOR_POSITION_PCT,
             "hold_scores": [self._hold_score(position, strategy_gates=strategy_gates) for position in open_positions],
@@ -12822,18 +10114,17 @@ class DailyPlanService:
         if not candidates:
             return production_limit
         has_production = any(len(item) >= 6 and item[5] == "PRODUCTION" for item in candidates)
+        has_research_trial = any(len(item) >= 6 and item[5] == "RESEARCH_TRIAL" for item in candidates)
+        if has_production and has_research_trial:
+            return production_limit + self._research_recommendation_limit()
         if has_production:
             return production_limit
-        has_research_trial = any(len(item) >= 6 and item[5] == "RESEARCH_TRIAL" for item in candidates)
         if has_research_trial:
-            return max(production_limit, self._research_recommendation_limit())
+            return self._research_recommendation_limit()
         return production_limit
 
     def _research_recommendation_limit(self) -> int:
-        return max(
-            int(self.engine.profile.selection.maximum_recommendations or 0),
-            self.RESEARCH_TRIAL_RECOMMENDATION_LIMIT,
-        )
+        return self.RESEARCH_TRIAL_RECOMMENDATION_LIMIT
 
     def _capital_actions_for_candidates(self, selected: list[tuple], portfolio_gate: dict) -> dict[str, dict]:
         switch_by_symbol = {
@@ -12843,9 +10134,13 @@ class DailyPlanService:
         remaining_slots = int(portfolio_gate.get("remaining_slots") or 0)
         output: dict[str, dict] = {}
         for adjusted_score, symbol, signal, *_ in selected:
+            recommendation_tier = _[2] if len(_) >= 3 else "PRODUCTION"
             planned_pct = self._planned_position_pct(signal)
             switch = switch_by_symbol.get(symbol.symbol)
-            if switch and switch.get("verdict") == "REVIEW_SWITCH":
+            if recommendation_tier == "RESEARCH_TRIAL":
+                action = "OBSERVE_ONLY"
+                message = "观察验证候选，不作为正式买入建议"
+            elif switch and switch.get("verdict") == "REVIEW_SWITCH":
                 action = "REVIEW_SWITCH"
                 message = f"相对持仓 {switch.get('against_symbol')} 有优势，需人工评估换仓"
             elif switch and switch.get("verdict") == "WATCH_SWITCH":
@@ -13263,7 +10558,7 @@ class DailyPlanService:
                 gate=gate,
                 blocked_by=reason,
                 observation_gate=observation_gate,
-                note=f"市场总闸{reason}拦截，记录为纸面观察样本",
+                note=f"市场状态{reason}仅作诊断，记录为纸面观察样本",
                 trial_matches=trial_matches,
             ):
                 created += 1
@@ -13994,7 +11289,7 @@ class DailyPlanService:
             }
             for row in complementarity.get("strategies") or []
         }
-        for row in research.strategy_research_summary():
+        for row in research.strategy_research():
             gates.setdefault(row["strategy_key"], {})
             gates[row["strategy_key"]].update(
                 {
@@ -14630,6 +11925,24 @@ class DailyPlanService:
         holding_window_policy = features.get("holding_window_policy") or {}
         holding_window_decision = features.get("holding_window_decision") or {}
         holding_window_thesis = self._thesis_holding_window_thesis(row, features)
+        recommendation_tier = features.get("recommendation_tier") or "PRODUCTION"
+        candidate_layer = row.candidate_layer or features.get("candidate_layer")
+        component_key = row.component_strategy_key or features.get("component_strategy_key") or row.strategy_key
+        component = ComboExecutionEngine.component_by_key().get(str(component_key))
+        if not candidate_layer:
+            candidate_layer = "OBSERVATION" if recommendation_tier == "RESEARCH_TRIAL" else "FORMAL"
+        # A component is an observation input only when it is the emitted
+        # recommendation itself.  A formal row emitted by the main combo keeps
+        # the component as provenance and must not be downgraded on readback.
+        is_main_combo_row = row.strategy_key == ComboExecutionEngine.CURRENT_COMBO_KEY
+        if component and component.candidate_layer == "OBSERVATION" and not is_main_combo_row:
+            candidate_layer = "OBSERVATION"
+        execution_combo_key = row.execution_combo_key or features.get("execution_combo_key") or ComboExecutionEngine.CURRENT_COMBO_KEY
+        execution_combo_version = (
+            row.execution_combo_version
+            or features.get("execution_combo_version")
+            or ComboExecutionEngine.CURRENT_COMBO_VERSION
+        )
         return {
             key: getattr(row, key)
             for key in (
@@ -14658,10 +11971,25 @@ class DailyPlanService:
                 "historical_win_rate",
                 "max_holding_days",
                 "valid_until",
-                "reasons_json",
-                "counter_evidence_json",
             )
         } | {
+            "reasons_json": self._project_current_theme_reasons(row.reasons_json),
+            "counter_evidence_json": self._project_current_theme_reasons(row.counter_evidence_json),
+            "candidate_layer": candidate_layer,
+            "execution_combo_key": execution_combo_key,
+            "execution_combo_version": execution_combo_version,
+            "execution_combo_name": features.get("execution_combo_name") or ComboExecutionEngine.CURRENT_COMBO_NAME,
+            "component_strategy_key": component_key,
+            "component_strategy_name": features.get("component_strategy_name")
+            or (component.name if component else component_key),
+            "component_role": row.component_role or features.get("component_role") or (component.role if component else None),
+            "selection_policy": row.selection_policy
+            or features.get("selection_policy")
+            or "CURRENT_MAIN_COMBO_COMPONENT_QUALITY_RANKING",
+            "selection_rank": row.selection_rank or features.get("selection_rank"),
+            "execution_spec_version": features.get("execution_spec_version"),
+            "selection_input_time_rule": features.get("selection_input_time_rule"),
+            "component_source_keys": features.get("component_source_keys") or [component_key],
             "capital_action": features.get("capital_action")
             or {
                 "action": "NO_CAPITAL_CONTEXT",
@@ -14678,7 +12006,7 @@ class DailyPlanService:
                 "disabled_exit_rules": len(holding_window_policy.get("disabled_exit_rules") or []),
                 "full_window_preferred": len(holding_window_policy.get("full_window_preferred") or []),
             },
-            "recommendation_tier": features.get("recommendation_tier") or "PRODUCTION",
+            "recommendation_tier": recommendation_tier,
             "research_sleeve": features.get("research_sleeve"),
             "research_gate": features.get("research_gate") or {},
             "intraday_actionability": features.get("intraday_actionability") or {},
@@ -14687,6 +12015,28 @@ class DailyPlanService:
             "forward_validation_source": features.get("forward_validation_source"),
             "forward_validation_note": features.get("forward_validation_note"),
         }
+
+    def _project_current_theme_reasons(self, values: list[str] | None) -> list[str]:
+        reasons = list(values or [])
+        if not any(self._is_theme_reason(item) for item in reasons):
+            return reasons
+        if self._daily_plan_theme_names_cache is None:
+            self._daily_plan_theme_names_cache = self.themes.daily_plan_eligible_theme_names()
+        return [
+            item
+            for item in reasons
+            if not self._is_theme_reason(item)
+            or self._theme_reason_name(item) in self._daily_plan_theme_names_cache
+        ]
+
+    @classmethod
+    def _is_theme_reason(cls, value: object) -> bool:
+        return isinstance(value, str) and value.startswith(cls.THEME_REASON_PREFIXES)
+
+    @classmethod
+    def _theme_reason_name(cls, value: str) -> str:
+        payload = next((value[len(prefix) :] for prefix in cls.THEME_REASON_PREFIXES if value.startswith(prefix)), "")
+        return re.split(r"[：:]", payload, maxsplit=1)[0].strip()
 
     def _thesis_holding_window_thesis(self, row, features: dict) -> dict:
         if isinstance(features, dict):
@@ -14730,11 +12080,11 @@ class DailyPlanService:
             },
             {
                 "key": "events",
-                "title": "新闻事件刷新",
+                "title": "主题跟踪刷新",
                 "status": "SUCCESS" if not events.get("failed") else "WARNING",
                 "detail": (
-                    f"新增 {events.get('created', 0)} 条，"
-                    f"风险复核 {(events.get('summary') or {}).get('hard_risks', 0)} 条"
+                    f"新增 {events.get('created', 0)} 条证据，"
+                    f"跟踪主题 {(events.get('summary') or {}).get('theme_count', 0)} 个"
                 ),
             },
             {
@@ -14769,7 +12119,7 @@ class DailyPlanService:
     def _scan_report(self, scan: dict) -> str:
         if scan.get("blocked"):
             reason = (scan.get("explanation") or {}).get("primary_reason")
-            return f"市场总闸拦截：{reason or scan.get('reason', '未知原因')}"
+            return f"扫描暂停：{reason or scan.get('reason', '未知原因')}"
         return (
             f"可扫描 {scan.get('eligible', 0)} 只，匹配 {scan.get('matched', 0)} 只，输出 {scan.get('selected', 0)} 只"
         )
@@ -14777,12 +12127,12 @@ class DailyPlanService:
     def _market_gate_explanation(self, regime) -> dict:
         evidence = regime.evidence_json or {}
         reasons = evidence.get("block_reasons") or []
-        primary = reasons[0]["label"] if reasons else "市场状态触发新增买入保护"
+        primary = reasons[0]["label"] if reasons else "市场状态诊断"
         return {
             "primary_reason": primary,
             "stage": "MARKET_GATE",
             "headline": f"{regime.regime}：{primary}",
-            "message": "市场总闸只暂停新增买入，持仓管理与事件证据仍继续更新。",
+            "message": "市场状态当前只作诊断归因；正式候选由主组合组件质量和个股信号决定。",
             "metrics": {
                 "breadth": regime.breadth,
                 "limit_up_count": regime.limit_up_count,
@@ -14805,8 +12155,8 @@ class DailyPlanService:
     ) -> dict:
         route_regime = (route or {}).get("route_regime")
         if route_blocked:
-            headline = f"当前{route_regime or '未知'}路由未启用正式策略"
-            primary = "生产策略路由不匹配"
+            headline = f"当前{route_regime or '未知'}诊断路由未产生正式候选"
+            primary = "组件质量或个股信号未通过"
             stage = "SELECTION_ROUTE"
         elif selected:
             headline = f"策略扫描输出 {selected} 只候选"
@@ -14817,7 +12167,7 @@ class DailyPlanService:
             primary = "排序或后续校验后未输出"
             stage = "STRATEGY_FILTER"
         elif eligible:
-            headline = "市场未拦截，但策略条件没有命中"
+            headline = "策略条件没有命中"
             primary = "策略形态未满足"
             stage = "STRATEGY_FILTER"
         else:
@@ -14828,7 +12178,7 @@ class DailyPlanService:
             "primary_reason": primary,
             "stage": stage,
             "headline": headline,
-            "message": "该阶段由市场状态路由和策略条件共同决定，不代表硬风险是荐股前置步骤。",
+            "message": "市场状态和策略路由仅作诊断归因；候选由主组合组件质量、个股信号和组合排序决定。",
             "metrics": {
                 "eligible": eligible,
                 "matched": matched,
